@@ -62,6 +62,12 @@ jobs:
       - run: cd apps/api && uv run ruff format --check app tests alembic
       - run: cd apps/api && uv run ruff check app tests alembic
       - run: cd apps/api && uv run mypy app
+      - name: Validate Coop due-date handler and exact security test path
+        run: |
+          uv run --project apps/api ruff format --check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
+          uv run --project apps/api ruff check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
+          uv run --project apps/api mypy --strict scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
+          uv run --project apps/api pytest -q scripts/tests/test_coop_due_date_calendar.py
       - name: Attest PostgreSQL service address
         env:
           POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}

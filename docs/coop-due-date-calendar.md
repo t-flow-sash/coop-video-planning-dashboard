@@ -1,129 +1,131 @@
-# Coop-Termin-Handler (Review-Kandidat)
+# Coop-Termin-Handler (Security-/Release-Review-Kandidat)
 
-Der One-shot-Handler `scripts/coop_due_date_calendar.py` setzt einen von Sascha selbst
-konkret genannten Coop-Termin in Vikunja und Google Calendar um. Er ist absichtlich
-**nicht** an einen Cronjob, Gmail-Import oder semantischen Worker angebunden.
+`scripts/coop_due_date_calendar.py` ist ein expliziter One-shot-Handler. Er ist an keinen
+Cronjob, Importer oder semantischen Worker angebunden. Ein produktiver Lauf ist bis zur
+separaten read-only Abnahme des exakten Kandidaten-SHA gesperrt.
 
-## Autorisierungsgrenze
+## Vertrauenswürdige Autorisierung
 
-Ein Execute-Input muss alle folgenden Felder enthalten:
-
-- stabile, eindeutige `case_id`;
-- positive `vikunja_task_id`;
-- `authorization.actor` exakt `sascha` (Groß-/Kleinschreibung wird normalisiert);
-- nichtleere `authorization.evidence_id` und Saschas konkrete `statement`;
-- `start` als ISO-Datum oder ISO-Datum/Uhrzeit;
-- `summary`; optional `description`, `attendees` und explizites `end`.
-
-Partner-Mail, vorhandenes Vikunja-Due-Date oder Agenten-Inferenz sind kein zulässiger
-Input. `--execute` ist ein expliziter separater Schalter; ohne ihn gibt es keinen Write.
-
-Beispiel nur für einen lokalen Dry-run mit Testdaten:
+Ein Execute-Input enthält nur eine Discord-Referenz, niemals selbst attestierte
+`actor`-, `statement`- oder Task-ID-Felder:
 
 ```json
 {
-  "case_id": "example-case",
-  "vikunja_task_id": 42,
+  "case_id": "coop-case-123",
   "authorization": {
-    "actor": "sascha",
-    "evidence_id": "example-user-message",
-    "statement": "Beispieltermin für den Dry-run"
+    "guild_id": "123456789012345678",
+    "channel_id": "234567890123456789",
+    "message_id": "345678901234567890"
   },
-  "summary": "Beispiel-Coop",
-  "description": "Nur Testdaten",
+  "summary": "Coop-Abgabe Example Brand",
+  "description": "Interne Notiz",
   "start": "2030-01-15",
   "attendees": []
 }
 ```
 
-```bash
-python scripts/coop_due_date_calendar.py --dry-run --input /path/to/request.json
+Bei `--execute` lädt der Resolver die Nachricht live über Discord REST v10. Er akzeptiert
+sie ausschließlich, wenn Guild und Channel den fest konfigurierten IDs entsprechen,
+`author.id` der fest gepinnten Sascha-User-ID entspricht, Nachrichten-ID und Timestamp
+valide sind und `edited_timestamp` leer ist. Natürlicher oder mehrdeutiger Text wird
+fail closed abgelehnt. Zulässig ist exakt:
+
+```text
+/coop-termin case=<fall-id> start=<ISO-Datum-oder-Datetime> [end=<ISO-Datum-oder-Datetime>]
 ```
 
-Der Dry-run führt keine Netzwerk- oder Schreiboperation aus und zeigt ausschließlich
-redigierte Payloads. Insbesondere werden Fall-ID, Task-ID, Autorisierungstext,
-Evidence-ID, Zusammenfassung, Beschreibung und Teilnehmer nicht ausgegeben.
+Fall, Start und Ende im Arbeits-Payload müssen exakt dem live gelesenen Command
+entsprechen. Ein Replay derselben Nachricht ist nur für dieselbe Bindung idempotent;
+widersprüchliche Daten werden abgelehnt. Die Vikunja-Task-ID darf nicht im Payload
+stehen. Sie kommt aus einer separaten Mode-0600-JSON-Datei `COOP_CASE_TASK_MAP_FILE`,
+die Fall-ID auf Task-ID abbildet.
 
 ## Zeitsemantik
 
-- Zeitzone ist fest `Europe/Berlin`.
-- Nur Datum: echtes Google-Ganztagsevent mit `start.date` und exklusivem `end.date`;
-  Vikunja erhält 23:59:59 Uhr des lokalen Fälligkeitstags als UTC-Zeitpunkt.
-- Datum/Uhrzeit ohne Ende: 30-Minuten-Marker.
-- Explizites Ende: wird unverändert in Berlin normalisiert und muss nach dem Start liegen.
-- Nicht existierende lokale DST-Zeiten werden abgelehnt. Mehrdeutige lokale DST-Zeiten
-  benötigen einen expliziten UTC-Offset.
+- feste Zeitzone `Europe/Berlin`;
+- Datum: echtes Ganztagsevent, exklusives `end.date`, Vikunja 23:59:59 lokal als UTC;
+- DateTime ohne Ende: 30-Minuten-Marker;
+- explizites Ende muss nach Start liegen;
+- nicht existierende Berlin-DST-Zeiten werden abgelehnt, mehrdeutige lokale Zeitpunkte
+  benötigen einen Offset.
 
-## Idempotenz und Read-back
+## Race-sicherer Calendar-Upsert
 
-Der private Calendar-Dedupe-Key ist SHA-256 über die kanonische Kombination aus
-`case_id` und `vikunja_task_id`. Die privaten `extendedProperties` enthalten zusätzlich
-die beiden Bindungswerte und die Contract-Version. Vor einem Insert sucht der Handler
-mit `privateExtendedProperty`; genau ein Treffer wird aktualisiert, mehrere Treffer
-werden als `REVIEW` abgebrochen. Ein bereits identischer Termin bleibt unverändert.
+Der Handler leitet aus der kanonischen Fall-/Task-Bindung sowohl einen privaten
+SHA-256-Dedupe-Key als auch eine deterministische Google-Event-ID im zulässigen
+Base32hex-Alphabet (`a-v`, `0-9`) ab. Er arbeitet mit `events.get` und anschließendem
+Insert unter genau dieser ID. HTTP 409 bei parallelem Insert wird mit `events.get`
+aufgelöst. Auch ein Insert-/Update-Lost-ACK wird einmalig per `events.get` reconciled;
+es gibt keinen Blind-Retry. Dadurch können parallele Läufe nur ein Event erzeugen.
 
-Nach jedem Calendar-Pfad erfolgt ein unabhängiges `events.get`. Geprüft werden:
+Nach jedem Pfad ist ein unabhängiges `events.get` zwingend. Verifiziert werden ID,
+Summary, Start/Ende, Teilnehmer, HTTPS-Link und private Properties einschließlich
+Fall-, Task- und Autorisierungsbindung. Abweichungen enden in `REVIEW`.
 
-- expliziter Zielkalender `primary` samt gepinntem Account-Fingerprint;
-- Event-ID, Start, Ende, Ganztag-/Zeitform, `Europe/Berlin`;
-- Teilnehmer, HTTPS-Link und private Dedupe-/Fallbindung.
+## Vikunja-Lost-ACK
 
-Vikunja wird vor und nach einem eventuellen `POST /api/v1/tasks/{id}` unabhängig mit
-einem separaten Read-Token gelesen. Ein bereits identisches Due-Date löst keinen Write
-aus. Der Update-Token benötigt nur `tasks:update` und darf unabhängig rotierbar sein.
+Vor dem Dispatch wird der Status `UPDATE_ATTEMPTED` gesetzt. Bei Timeout oder anderem
+unklarem Write-Fehler folgt zwingend ein Read-back:
 
-Calendar wird zuerst vollständig verifiziert. Schlägt danach Vikunja fehl, lautet der
-Status `PARTIAL`; ein erneuter expliziter Lauf findet das Event über den stabilen Key,
-führt keinen doppelten Insert aus und konvergiert auf das Due-Date. Unsichere oder
-abweichende Write-Antworten werden niemals blind wiederholt.
+- Zielwert vorhanden: `UPDATE_RECONCILED`, anschließend nochmals normaler Read-back;
+- Zielwert nicht vorhanden oder Read-back unklar: `PARTIAL` mit `WRITE_UNCERTAIN`;
+- nach möglichem Dispatch wird niemals `NOT_ATTEMPTED` gemeldet.
 
-## Credential-Contract
+Ein bereits identischer Due-Wert bleibt ohne Write `UNCHANGED`.
 
-Secrets kommen ausschließlich aus der Prozessumgebung oder einer expliziten
-`--env-file`, die exakt Mode `0600` haben muss. Der Handler loggt keine Tokens,
-Authorization-Header, Client-Secrets oder Klartext-Account-ID.
+## Credential- und Scope-Gate
 
-Erforderliche Variablen:
+Secrets kommen nur aus der Umgebung oder einer Mode-0600-`--env-file`; Tokenwerte oder
+Hashes von Tokenwerten werden nicht geloggt. Erforderlich sind:
 
 ```text
+DISCORD_BOT_TOKEN
+DISCORD_GUILD_ID
+DISCORD_AUTHORIZATION_CHANNEL_ID
+DISCORD_SASCHA_USER_ID
+COOP_CASE_TASK_MAP_FILE
 GOOGLE_CALENDAR_CLIENT_ID
 GOOGLE_CALENDAR_CLIENT_SECRET
 GOOGLE_CALENDAR_REFRESH_TOKEN
-GOOGLE_CALENDAR_ACCOUNT_SHA256
+GOOGLE_ACCOUNT_SHA256
+GOOGLE_CALENDAR_ID_SHA256
+GOOGLE_APPROVED_SCOPES
 VIKUNJA_URL
 VIKUNJA_TASK_READ_TOKEN
 VIKUNJA_TASK_UPDATE_TOKEN
 ```
 
-`GOOGLE_CALENDAR_ACCOUNT_SHA256` ist der SHA-256-Fingerprint der vom
-Calendar-API-Endpunkt für `primary` gelieferten, getrimmten und kleingeschriebenen
-Calendar-ID. Der Live-Read-back muss außerdem `Europe/Berlin` liefern. Die OAuth-Freigabe
-muss den Calendar-Write-Scope besitzen; ein Scope ist keine Aktionsautorisierung.
+Google wird providerseitig über `oauth2.googleapis.com/tokeninfo` geprüft: tatsächlich
+gewährte Scopes müssen innerhalb `GOOGLE_APPROVED_SCOPES` liegen und mindestens
+`calendar` oder `calendar.events` enthalten. Die gelieferte Account-E-Mail muss zum
+gepinnten `GOOGLE_ACCOUNT_SHA256` passen. Zusätzlich wird `primary` live gelesen und
+gegen `GOOGLE_CALENDAR_ID_SHA256` sowie `Europe/Berlin` geprüft. Ein bestehender
+Gmail+Calendar-Grant ist zulässig, wenn alle gewährten Scopes explizit in der Allowlist
+stehen. Scope ist weiterhin keine Aktionsautorisierung.
 
-Read-only Calendar-Preflight (kein Task-/Event-Write):
+Vikunja Read- und Update-Token müssen verschieden sein. Der Handler liest `/api/v1/routes`
+mit beiden Tokens und verlangt die dort veröffentlichten `tasks.read_all`- und
+`tasks.update`-Routen. **Wichtig:** Vikunja 2.8 veröffentlicht über `/routes` nur den
+allgemeinen Berechtigungskatalog, nicht die tatsächlich dem aufrufenden API-Token
+erteilten Scopes. Deshalb behauptet der Handler keine nicht belegbare Least-Privilege-
+Attestation: `--execute` blockiert fail closed mit
+`vikunja_granted_scopes_not_provider_verifiable`, bevor irgendein Write erfolgt. Erst
+eine authentische providerseitige Token-Metadatenquelle, die Read-Token = nur nötige
+Reads und Update-Token = exakt `tasks.update` beweist, darf dieses Gate ersetzen.
+
+## Modi
 
 ```bash
+# Rein lokal: keine Netzwerkzugriffe und keine Writes
+python scripts/coop_due_date_calendar.py --dry-run --input request.json
+
+# Read-only Google-Grant-, Account- und Primary-Calendar-Prüfung
 python scripts/coop_due_date_calendar.py --preflight --env-file /mode-0600/calendar.env
+
+# Bleibt wegen des dokumentierten Vikunja-2.8-Nachweislimits fail closed
+python scripts/coop_due_date_calendar.py --execute \
+  --env-file /mode-0600/coop-due-date.env --input /mode-0600/request.json
 ```
 
-Produktiver One-shot-Aufruf erst mit einer realen, aktuell von Sascha genannten
-Terminangabe:
-
-```bash
-python scripts/coop_due_date_calendar.py \
-  --execute \
-  --env-file /mode-0600/coop-due-date.env \
-  --input /mode-0600/authorized-request.json
-```
-
-## Statuswerte
-
-- `SUCCESS`: Calendar und Vikunja unabhängig rückgelesen und verifiziert.
-- `DRY_RUN`: keine Writes/Netzwerkzugriffe, redigierte Payload-Vorschau.
-- `PREFLIGHT_OK`: read-only Primary-Calendar-Bindung verifiziert.
-- `PARTIAL`: genau ausgewiesener Teilzustand; kein Blind-Retry.
-- `REVIEW`: Dedupe-/Read-back-Abweichung; keine nachgelagerten Writes.
-- `FAILED`: kein bestätigter sicherer Gesamtzustand.
-
-Bis zum separaten read-only Security-/Release-Review des exakten Kandidaten-SHA ist
-dieser Handler nicht zur produktiven Nutzung freigegeben.
+Statuswerte: `SUCCESS`, `DRY_RUN`, `PREFLIGHT_OK`, `PARTIAL`, `REVIEW`, `FAILED`.
+`PARTIAL`/`REVIEW` lösen keinen automatischen Retry aus.

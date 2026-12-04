@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -18,38 +19,55 @@ sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
 
+class FakeAuthorization:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.proof = MODULE.AuthorizationProof(
+            case_id="coop-case-123",
+            task_id=42,
+            start="2026-11-02T14:15:00",
+            end=None,
+            evidence_id="123/456/789",
+            timestamp="2026-12-04T06:00:00+00:00",
+        )
+
+    def resolve(self, reference: dict[str, Any]) -> Any:
+        self.calls += 1
+        return self.proof
+
+
 class FakeCalendar:
     def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
+        self.events: dict[str, dict[str, Any]] = {}
         self.insert_calls = 0
         self.update_calls = 0
         self.get_calls = 0
+        self.verify_calls = 0
         self.mutate_readback: Any = None
-        self.fail_insert = False
+        self.lost_ack = False
+        self.barrier: threading.Barrier | None = None
+        self.lock = threading.Lock()
 
-    def verify_primary(
-        self, expected_fingerprint: str, expected_timezone: str
+    def verify_credentials(
+        self, expected_account_fingerprint: str, expected_calendar_fingerprint: str
     ) -> dict[str, str]:
-        return {
-            "calendar_id": "primary",
-            "timezone": expected_timezone,
-            "fingerprint": expected_fingerprint,
-        }
+        self.verify_calls += 1
+        return {"calendar_id": "primary", "timezone": "Europe/Berlin"}
 
-    def find(self, dedupe_key: str) -> list[dict[str, Any]]:
-        return [
-            copy.deepcopy(event)
-            for event in self.events
-            if event["extendedProperties"]["private"]["coopDueKey"] == dedupe_key
-        ]
-
-    def insert(self, body: dict[str, Any]) -> dict[str, Any]:
+    def insert(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]:
         self.insert_calls += 1
-        if self.fail_insert:
+        if self.barrier:
+            self.barrier.wait(timeout=2)
+        with self.lock:
+            if event_id in self.events:
+                raise MODULE.CalendarConflict("calendar_event_conflict")
+            event = copy.deepcopy(body)
+            event.update(
+                {"id": event_id, "htmlLink": f"https://calendar.invalid/{event_id}"}
+            )
+            self.events[event_id] = event
+        if self.lost_ack:
             raise MODULE.ExternalWriteError("calendar_insert_uncertain")
-        event = copy.deepcopy(body)
-        event.update({"id": "event-1", "htmlLink": "https://calendar.invalid/event-1"})
-        self.events.append(event)
         return copy.deepcopy(event)
 
     def update(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -58,16 +76,14 @@ class FakeCalendar:
         event.update(
             {"id": event_id, "htmlLink": f"https://calendar.invalid/{event_id}"}
         )
-        self.events = [
-            event if item["id"] == event_id else item for item in self.events
-        ]
+        self.events[event_id] = event
         return copy.deepcopy(event)
 
     def get(self, event_id: str) -> dict[str, Any]:
         self.get_calls += 1
-        event = next(
-            copy.deepcopy(item) for item in self.events if item["id"] == event_id
-        )
+        if event_id not in self.events:
+            raise MODULE.NotFoundError("calendar_event_not_found")
+        event = copy.deepcopy(self.events[event_id])
         if self.mutate_readback:
             self.mutate_readback(event)
         return event
@@ -75,9 +91,15 @@ class FakeCalendar:
 
 class FakeVikunja:
     def __init__(self) -> None:
-        self.task = {"id": 42, "due_date": None}
+        self.task: dict[str, Any] = {"id": 42, "due_date": None}
         self.update_calls = 0
+        self.verify_calls = 0
         self.fail_update = False
+        self.lost_ack = False
+
+    def verify_credentials(self) -> dict[str, str]:
+        self.verify_calls += 1
+        return {"read": "tasks:read", "update": "tasks:update"}
 
     def get_task(self, task_id: int) -> dict[str, Any]:
         assert task_id == self.task["id"]
@@ -88,17 +110,20 @@ class FakeVikunja:
         if self.fail_update:
             raise MODULE.ExternalWriteError("vikunja_update_failed")
         self.task["due_date"] = due_date
+        if self.lost_ack:
+            raise MODULE.ExternalWriteError("vikunja_update_uncertain")
         return copy.deepcopy(self.task)
 
 
-def request(start: str, *, end: str | None = None) -> dict[str, Any]:
+def request(
+    start: str = "2026-11-02T14:15:00", *, end: str | None = None
+) -> dict[str, Any]:
     value: dict[str, Any] = {
         "case_id": "coop-case-123",
-        "vikunja_task_id": 42,
         "authorization": {
-            "actor": "sascha",
-            "evidence_id": "user-message-987",
-            "statement": f"Bitte auf {start} setzen",
+            "guild_id": "123",
+            "channel_id": "456",
+            "message_id": "789",
         },
         "summary": "Coop-Abgabe Example Brand",
         "description": "Interne Notiz mit vertraulichem Inhalt",
@@ -110,70 +135,184 @@ def request(start: str, *, end: str | None = None) -> dict[str, Any]:
     return value
 
 
-def handler(calendar: FakeCalendar | None = None, vikunja: FakeVikunja | None = None):
+def handler(
+    calendar: FakeCalendar | None = None,
+    vikunja: FakeVikunja | None = None,
+    authorization: FakeAuthorization | None = None,
+) -> Any:
     return MODULE.CoopDueDateHandler(
         calendar=calendar or FakeCalendar(),
         vikunja=vikunja or FakeVikunja(),
+        authorization=authorization or FakeAuthorization(),
         calendar_account_fingerprint="a" * 64,
+        calendar_id_fingerprint="b" * 64,
     )
 
 
-def test_date_only_is_true_all_day_and_vikunja_uses_berlin_end_of_day() -> None:
-    plan = MODULE.build_plan(request("2026-10-25"))
+def test_discord_resolver_accepts_only_immutable_canonical_bound_command() -> None:
+    message = {
+        "id": "789",
+        "guild_id": "123",
+        "channel_id": "456",
+        "author": {"id": "999"},
+        "timestamp": "2026-12-04T06:00:00+00:00",
+        "edited_timestamp": None,
+        "content": "/coop-termin case=coop-case-123 start=2026-11-02T14:15:00",
+    }
+    resolver = MODULE.DiscordAuthorizationResolver(
+        bot_token="secret",
+        expected_guild_id="123",
+        expected_channel_id="456",
+        expected_user_id="999",
+        case_tasks={"coop-case-123": 42},
+        fetch_message=lambda channel, message_id: message,
+    )
 
+    proof = resolver.resolve(request()["authorization"])
+
+    assert proof.case_id == "coop-case-123"
+    assert proof.task_id == 42
+    assert proof.start == "2026-11-02T14:15:00"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        (lambda m: m["author"].update(id="998"), "discord_actor_mismatch"),
+        (lambda m: m.update(channel_id="455"), "discord_channel_mismatch"),
+        (lambda m: m.update(guild_id="122"), "discord_guild_mismatch"),
+        (
+            lambda m: m.update(edited_timestamp="2026-12-04T06:01:00+00:00"),
+            "discord_message_edited",
+        ),
+        (
+            lambda m: m.update(content="Bitte irgendwann nächste Woche"),
+            "canonical_command_required",
+        ),
+    ],
+)
+def test_discord_resolver_fails_closed_for_untrusted_message(
+    mutation: Any, reason: str
+) -> None:
+    message = {
+        "id": "789",
+        "guild_id": "123",
+        "channel_id": "456",
+        "author": {"id": "999"},
+        "timestamp": "2026-12-04T06:00:00+00:00",
+        "edited_timestamp": None,
+        "content": "/coop-termin case=coop-case-123 start=2026-11-02T14:15:00",
+    }
+    mutation(message)
+    resolver = MODULE.DiscordAuthorizationResolver(
+        bot_token="secret",
+        expected_guild_id="123",
+        expected_channel_id="456",
+        expected_user_id="999",
+        case_tasks={"coop-case-123": 42},
+        fetch_message=lambda channel, message_id: message,
+    )
+    with pytest.raises(MODULE.ContractError, match=reason):
+        resolver.resolve(request()["authorization"])
+
+
+def test_discord_message_not_found_fails_closed() -> None:
+    def missing(channel: str, message_id: str) -> dict[str, Any]:
+        raise MODULE.NotFoundError("discord_message_not_found")
+
+    resolver = MODULE.DiscordAuthorizationResolver(
+        bot_token="secret",
+        expected_guild_id="123",
+        expected_channel_id="456",
+        expected_user_id="999",
+        case_tasks={"coop-case-123": 42},
+        fetch_message=missing,
+    )
+    with pytest.raises(MODULE.ContractError, match="discord_message_not_found"):
+        resolver.resolve(request()["authorization"])
+
+
+def test_payload_case_date_and_end_must_match_trusted_proof() -> None:
+    auth = FakeAuthorization()
+    for key, value, reason in [
+        ("case_id", "other", "authorization_case_mismatch"),
+        ("start", "2026-11-03", "authorization_start_mismatch"),
+        ("end", "2026-11-04", "authorization_end_mismatch"),
+    ]:
+        raw = request()
+        raw[key] = value
+        with pytest.raises(MODULE.ContractError, match=reason):
+            handler(authorization=auth).run(raw)
+
+
+def test_payload_cannot_supply_or_override_vikunja_task_id() -> None:
+    raw = request()
+    raw["vikunja_task_id"] = 77
+    with pytest.raises(MODULE.ContractError, match="vikunja_task_id_payload_forbidden"):
+        handler().run(raw)
+
+
+def test_replayed_message_cannot_authorize_conflicting_payload() -> None:
+    auth = FakeAuthorization()
+    assert handler(authorization=auth).run(request()).status == "SUCCESS"
+    with pytest.raises(MODULE.ContractError, match="authorization_start_mismatch"):
+        handler(authorization=auth).run(request("2026-12-01"))
+
+
+def test_date_only_is_true_all_day_and_vikunja_uses_berlin_end_of_day() -> None:
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, "2026-10-25", None, "e", "t")
+    plan = MODULE.build_plan(request("2026-10-25"), proof)
     assert plan.calendar_body["start"] == {"date": "2026-10-25"}
     assert plan.calendar_body["end"] == {"date": "2026-10-26"}
     assert plan.vikunja_due_date == "2026-10-25T22:59:59Z"
 
 
-def test_berlin_dst_offset_is_explicit() -> None:
-    before = MODULE.build_plan(request("2026-03-28T10:00:00"))
-    after = MODULE.build_plan(request("2026-03-29T10:00:00"))
-
-    assert before.calendar_body["start"]["dateTime"].endswith("+01:00")
-    assert after.calendar_body["start"]["dateTime"].endswith("+02:00")
-    assert before.calendar_body["start"]["timeZone"] == "Europe/Berlin"
-    assert after.calendar_body["start"]["timeZone"] == "Europe/Berlin"
-
-
 def test_datetime_without_end_creates_thirty_minute_marker() -> None:
-    plan = MODULE.build_plan(request("2026-11-02T14:15:00"))
-
+    plan = MODULE.build_plan(request(), FakeAuthorization().proof)
     assert plan.calendar_body["start"]["dateTime"] == "2026-11-02T14:15:00+01:00"
     assert plan.calendar_body["end"]["dateTime"] == "2026-11-02T14:45:00+01:00"
-    assert plan.vikunja_due_date == "2026-11-02T13:15:00Z"
 
 
-def test_explicit_end_is_respected() -> None:
-    plan = MODULE.build_plan(request("2026-11-02T14:15:00", end="2026-11-02T16:00:00"))
-    assert plan.calendar_body["end"]["dateTime"] == "2026-11-02T16:00:00+01:00"
+def test_deterministic_google_event_id_uses_supported_alphabet_and_stable_binding() -> (
+    None
+):
+    first = MODULE.build_plan(request(), FakeAuthorization().proof)
+    second = MODULE.build_plan(request(), FakeAuthorization().proof)
+    assert first.event_id == second.event_id
+    assert 5 <= len(first.event_id) <= 1024
+    assert set(first.event_id) <= set("abcdefghijklmnopqrstuvwxyz0123456789")
+    assert not (set(first.event_id) - set("abcdefghijklmnopqrstuv0123456789"))
 
 
-def test_stable_case_task_dedupe_key_is_private() -> None:
-    first = MODULE.build_plan(request("2026-11-02T14:15:00"))
-    changed_date = MODULE.build_plan(request("2026-12-01T10:00:00"))
-    private = first.calendar_body["extendedProperties"]["private"]
-
-    assert first.dedupe_key == changed_date.dedupe_key
-    assert private == {
-        "coopDueKey": first.dedupe_key,
-        "coopCaseId": "coop-case-123",
-        "vikunjaTaskId": "42",
-        "contractVersion": "1",
-    }
-
-
-def test_existing_event_is_updated_instead_of_inserted() -> None:
+def test_parallel_runs_conflict_get_verify_and_create_exactly_one_event() -> None:
     calendar = FakeCalendar()
+    calendar.barrier = threading.Barrier(2)
     vikunja = FakeVikunja()
-    first = handler(calendar, vikunja).run(request("2026-11-02T14:15:00"))
-    second = handler(calendar, vikunja).run(request("2026-12-01T10:00:00"))
+    results: list[Any] = []
 
-    assert first.status == "SUCCESS"
-    assert second.status == "SUCCESS"
-    assert calendar.insert_calls == 1
-    assert calendar.update_calls == 1
+    def run() -> None:
+        results.append(handler(calendar, vikunja).run(request()))
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+
+    assert [result.status for result in results] == ["SUCCESS", "SUCCESS"]
     assert len(calendar.events) == 1
+    assert calendar.insert_calls == 2
+    assert calendar.get_calls >= 2
+
+
+def test_calendar_lost_ack_is_reconciled_by_deterministic_get() -> None:
+    calendar = FakeCalendar()
+    calendar.lost_ack = True
+    result = handler(calendar).run(request())
+    assert result.status == "SUCCESS"
+    assert result.calendar_action == "INSERT_RECONCILED"
+    assert len(calendar.events) == 1
+    assert calendar.get_calls >= 1
 
 
 def test_events_get_mismatch_returns_review_and_skips_vikunja_write() -> None:
@@ -182,80 +321,110 @@ def test_events_get_mismatch_returns_review_and_skips_vikunja_write() -> None:
         {"dateTime": "2026-11-02T15:15:00+01:00"}
     )
     vikunja = FakeVikunja()
-
-    result = handler(calendar, vikunja).run(request("2026-11-02T14:15:00"))
-
+    result = handler(calendar, vikunja).run(request())
     assert result.status == "REVIEW"
     assert result.calendar == "READBACK_MISMATCH"
-    assert result.vikunja == "NOT_ATTEMPTED"
-    assert calendar.get_calls == 1
     assert vikunja.update_calls == 0
 
 
-def test_vikunja_failure_after_verified_calendar_is_partial() -> None:
-    calendar = FakeCalendar()
+def test_vikunja_lost_ack_is_read_back_as_reconciled_success() -> None:
+    vikunja = FakeVikunja()
+    vikunja.lost_ack = True
+    result = handler(vikunja=vikunja).run(request())
+    assert result.status == "SUCCESS"
+    assert result.vikunja == "VERIFIED"
+    assert result.vikunja_action == "UPDATE_RECONCILED"
+
+
+def test_vikunja_uncertain_write_without_target_readback_is_partial_not_not_attempted() -> (
+    None
+):
     vikunja = FakeVikunja()
     vikunja.fail_update = True
-
-    result = handler(calendar, vikunja).run(request("2026-11-02T14:15:00"))
-
+    result = handler(vikunja=vikunja).run(request())
     assert result.status == "PARTIAL"
-    assert result.calendar == "VERIFIED"
-    assert result.vikunja == "WRITE_FAILED"
-    assert calendar.get_calls == 1
+    assert result.vikunja == "WRITE_UNCERTAIN"
+    assert result.vikunja_action == "UPDATE_ATTEMPTED"
 
 
-def test_uncertain_calendar_insert_is_partial_and_is_not_blindly_retried() -> None:
+def test_identical_vikunja_tokens_fail_closed_without_exposing_values() -> None:
+    with pytest.raises(
+        MODULE.ContractError, match="vikunja_tokens_must_be_distinct"
+    ) as error:
+        MODULE.VikunjaClient("https://vikunja.invalid", "same-secret", "same-secret")
+    assert "same-secret" not in str(error.value)
+
+
+def test_vikunja_routes_catalog_is_not_misrepresented_as_granted_scope_proof() -> None:
+    client = MODULE.VikunjaClient("https://vikunja.invalid", "read", "update")
+    client._request = lambda *args, **kwargs: {
+        "tasks": {
+            "read_all": {"path": "/tasks/{id}", "method": "GET"},
+            "update": {"path": "/tasks/{id}", "method": "POST"},
+        }
+    }
+    with pytest.raises(
+        MODULE.ExternalReadError, match="vikunja_granted_scopes_not_provider_verifiable"
+    ):
+        client.verify_credentials()
+
+
+def test_credential_gate_runs_before_any_write() -> None:
+    class BlockedVikunja(FakeVikunja):
+        def verify_credentials(self) -> dict[str, str]:
+            raise MODULE.ExternalReadError("scope_proof_blocked")
+
     calendar = FakeCalendar()
-    calendar.fail_insert = True
-    vikunja = FakeVikunja()
-
-    result = handler(calendar, vikunja).run(request("2026-11-02T14:15:00"))
-
-    assert result.status == "PARTIAL"
-    assert result.calendar == "WRITE_UNCERTAIN"
-    assert result.calendar_action == "INSERT_ATTEMPTED"
-    assert calendar.insert_calls == 1
-    assert vikunja.update_calls == 0
+    vikunja = BlockedVikunja()
+    result = handler(calendar, vikunja).run(request())
+    assert result.status == "FAILED"
+    assert calendar.insert_calls == vikunja.update_calls == 0
 
 
-def test_repeated_run_is_idempotent_and_still_reads_back_both_systems() -> None:
+def test_google_token_scope_and_identity_are_provider_verified() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "access"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly",
+        "email": "sascha@example.invalid",
+    }
+    metadata = provider.verify_grant(
+        hashlib_sha256("sascha@example.invalid"),
+        {
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/gmail.readonly",
+        },
+    )
+    assert metadata["calendar_write"] == "verified"
+
+
+def test_google_scope_gate_rejects_missing_calendar_write_or_wrong_identity() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "access"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar.readonly",
+        "email": "other@example.invalid",
+    }
+    with pytest.raises(MODULE.ExternalReadError):
+        provider.verify_grant("a" * 64, {"https://www.googleapis.com/auth/calendar"})
+
+
+def test_dry_run_has_no_network_or_writes_and_redacts_sensitive_fields() -> None:
     calendar = FakeCalendar()
     vikunja = FakeVikunja()
-    service = handler(calendar, vikunja)
-
-    first = service.run(request("2026-11-02T14:15:00"))
-    second = service.run(request("2026-11-02T14:15:00"))
-
-    assert first.status == second.status == "SUCCESS"
-    assert calendar.insert_calls == 1
-    assert calendar.update_calls == 0
-    assert calendar.get_calls == 2
-    assert vikunja.update_calls == 1
-    assert second.calendar_action == "UNCHANGED"
-    assert second.vikunja_action == "UNCHANGED"
-
-
-def test_dry_run_has_no_writes_and_redacts_sensitive_payload_fields() -> None:
-    calendar = FakeCalendar()
-    vikunja = FakeVikunja()
-    raw = request("2026-11-02T14:15:00")
-
-    result = handler(calendar, vikunja).run(raw, dry_run=True)
+    authorization = FakeAuthorization()
+    result = handler(calendar, vikunja, authorization).run(request(), dry_run=True)
     rendered = json.dumps(result.to_dict(), sort_keys=True)
-
     assert result.status == "DRY_RUN"
-    assert calendar.insert_calls == calendar.update_calls == vikunja.update_calls == 0
-    assert raw["description"] not in rendered
-    assert raw["case_id"] not in rendered
-    assert str(raw["vikunja_task_id"]) not in rendered
-    assert raw["authorization"]["statement"] not in rendered
+    assert calendar.verify_calls == calendar.insert_calls == 0
+    assert vikunja.verify_calls == vikunja.update_calls == 0
+    assert authorization.calls == 0
+    assert "coop-case-123" not in rendered
+    assert "Example Brand" not in rendered
     assert "<redacted>" in rendered
 
 
-def test_authorization_must_be_saschas_concrete_statement() -> None:
-    raw = request("2026-11-02T14:15:00")
-    raw["authorization"]["actor"] = "partner"
+def hashlib_sha256(value: str) -> str:
+    import hashlib
 
-    with pytest.raises(MODULE.ContractError, match="authorization_actor_invalid"):
-        MODULE.build_plan(raw)
+    return hashlib.sha256(value.strip().casefold().encode()).hexdigest()

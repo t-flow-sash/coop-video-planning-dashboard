@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Explicit, user-authorized Coop due-date to Vikunja/Google Calendar handler.
-
-This is deliberately a one-shot CLI. It is not imported by, or wired to, a scheduler.
-"""
+"""One-shot, Discord-authorized Coop due-date Calendar/Vikunja handler."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -16,17 +14,29 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
 BERLIN = ZoneInfo("Europe/Berlin")
 CALENDAR_ID = "primary"
-CONTRACT_VERSION = "1"
+CONTRACT_VERSION = "2"
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+SNOWFLAKE_RE = re.compile(r"[0-9]{1,20}\Z")
+CASE_RE = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}"
+TIME_VALUE_RE = r"[^\s]+"
+COMMAND_RE = re.compile(
+    rf"/coop-termin case=(?P<case>{CASE_RE}) start=(?P<start>{TIME_VALUE_RE})"
+    rf"(?: end=(?P<end>{TIME_VALUE_RE}))?\Z"
+)
+GOOGLE_CALENDAR_WRITE_SCOPES = {
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.events",
+}
 
 
 class ContractError(ValueError):
@@ -41,24 +51,22 @@ class ExternalWriteError(RuntimeError):
     pass
 
 
-class CalendarProtocol(Protocol):
-    def verify_primary(
-        self, expected_fingerprint: str, expected_timezone: str
-    ) -> dict[str, str]: ...
-
-    def find(self, dedupe_key: str) -> list[dict[str, Any]]: ...
-
-    def insert(self, body: dict[str, Any]) -> dict[str, Any]: ...
-
-    def update(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]: ...
-
-    def get(self, event_id: str) -> dict[str, Any]: ...
+class NotFoundError(ExternalReadError):
+    pass
 
 
-class VikunjaProtocol(Protocol):
-    def get_task(self, task_id: int) -> dict[str, Any]: ...
+class CalendarConflict(ExternalWriteError):
+    pass
 
-    def update_due(self, task_id: int, due_date: str) -> dict[str, Any]: ...
+
+@dataclass(frozen=True)
+class AuthorizationProof:
+    case_id: str
+    task_id: int
+    start: str
+    end: str | None
+    evidence_id: str
+    timestamp: str
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,7 @@ class DuePlan:
     task_id: int
     evidence_id: str
     dedupe_key: str
+    event_id: str
     calendar_body: dict[str, Any]
     vikunja_due_date: str
 
@@ -86,6 +95,30 @@ class RunResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {key: value for key, value in asdict(self).items() if value is not None}
+
+
+class AuthorizationProtocol(Protocol):
+    def resolve(self, reference: dict[str, Any]) -> AuthorizationProof: ...
+
+
+class CalendarProtocol(Protocol):
+    def verify_credentials(
+        self, expected_account_fingerprint: str, expected_calendar_fingerprint: str
+    ) -> dict[str, str]: ...
+
+    def insert(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]: ...
+
+    def update(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]: ...
+
+    def get(self, event_id: str) -> dict[str, Any]: ...
+
+
+class VikunjaProtocol(Protocol):
+    def verify_credentials(self) -> dict[str, str]: ...
+
+    def get_task(self, task_id: int) -> dict[str, Any]: ...
+
+    def update_due(self, task_id: int, due_date: str) -> dict[str, Any]: ...
 
 
 def _required_text(mapping: dict[str, Any], key: str, error: str) -> str:
@@ -112,7 +145,6 @@ def _berlin_datetime(value: str, error: str) -> datetime:
         raise ContractError(error) from exc
     if parsed.tzinfo is not None:
         return parsed.astimezone(BERLIN).replace(microsecond=0)
-
     parsed = parsed.replace(microsecond=0)
     fold_zero = parsed.replace(tzinfo=BERLIN, fold=0)
     fold_one = parsed.replace(tzinfo=BERLIN, fold=1)
@@ -138,36 +170,47 @@ def _utc_z(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _dedupe_key(case_id: str, task_id: int) -> str:
-    canonical = json.dumps(
+def _binding(case_id: str, task_id: int) -> bytes:
+    return json.dumps(
         {"case_id": case_id, "vikunja_task_id": task_id},
         sort_keys=True,
         separators=(",", ":"),
-    )
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    ).encode()
 
 
-def build_plan(raw: dict[str, Any]) -> DuePlan:
+def _dedupe_key(case_id: str, task_id: int) -> str:
+    return hashlib.sha256(_binding(case_id, task_id)).hexdigest()
+
+
+def _event_id(case_id: str, task_id: int) -> str:
+    # Google permits lower-case base32hex (a-v, 0-9), length 5..1024.
+    encoded = base64.b32hexencode(hashlib.sha256(_binding(case_id, task_id)).digest())
+    return "coop" + encoded.decode("ascii").lower().rstrip("=")[:48]
+
+
+def _validate_authorized_payload(
+    raw: dict[str, Any], proof: AuthorizationProof
+) -> None:
+    if "vikunja_task_id" in raw:
+        raise ContractError("vikunja_task_id_payload_forbidden")
+    if _required_text(raw, "case_id", "case_id_required") != proof.case_id:
+        raise ContractError("authorization_case_mismatch")
+    if _required_text(raw, "start", "start_required") != proof.start:
+        raise ContractError("authorization_start_mismatch")
+    supplied_end = raw.get("end")
+    if supplied_end is not None and not isinstance(supplied_end, str):
+        raise ContractError("end_invalid")
+    normalized_end = supplied_end.strip() if isinstance(supplied_end, str) else None
+    if normalized_end != proof.end:
+        raise ContractError("authorization_end_mismatch")
+
+
+def build_plan(raw: dict[str, Any], proof: AuthorizationProof) -> DuePlan:
     if not isinstance(raw, dict):
         raise ContractError("input_invalid")
-    case_id = _required_text(raw, "case_id", "case_id_required")
-    if len(case_id) > 200:
-        raise ContractError("case_id_invalid")
-    task_id = raw.get("vikunja_task_id")
-    if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
-        raise ContractError("vikunja_task_id_invalid")
-
-    authorization = raw.get("authorization")
-    if not isinstance(authorization, dict):
-        raise ContractError("authorization_required")
-    actor = _required_text(authorization, "actor", "authorization_actor_required")
-    if actor.casefold() != "sascha":
-        raise ContractError("authorization_actor_invalid")
-    evidence_id = _required_text(
-        authorization, "evidence_id", "authorization_evidence_required"
-    )
-    _required_text(authorization, "statement", "authorization_statement_required")
-
+    _validate_authorized_payload(raw, proof)
+    if proof.task_id <= 0:
+        raise ContractError("trusted_task_mapping_invalid")
     summary = _required_text(raw, "summary", "summary_required")
     description = raw.get("description", "")
     if not isinstance(description, str):
@@ -177,23 +220,18 @@ def build_plan(raw: dict[str, Any]) -> DuePlan:
         not isinstance(item, str) or not item.strip() for item in attendees
     ):
         raise ContractError("attendees_invalid")
-    normalized_attendees = sorted({item.strip().casefold() for item in attendees})
-
-    start_value = _required_text(raw, "start", "start_required")
-    end_value = raw.get("end")
-    if end_value is not None and (
-        not isinstance(end_value, str) or not end_value.strip()
-    ):
-        raise ContractError("end_invalid")
-
+    normalized_attendees = sorted(
+        {cast(str, item).strip().casefold() for item in attendees}
+    )
+    start_value = proof.start
+    end_value = proof.end
     if DATE_RE.fullmatch(start_value):
         start_date = _parse_date(start_value, "start_invalid")
-        if end_value is None:
-            end_date = start_date + timedelta(days=1)
-        elif DATE_RE.fullmatch(end_value):
-            end_date = _parse_date(end_value, "end_invalid")
-        else:
-            raise ContractError("all_day_end_must_be_date")
+        end_date = (
+            start_date + timedelta(days=1)
+            if end_value is None
+            else _parse_date(end_value, "end_invalid")
+        )
         if end_date <= start_date:
             raise ContractError("end_must_be_after_start")
         calendar_start: dict[str, str] = {"date": start_date.isoformat()}
@@ -201,20 +239,20 @@ def build_plan(raw: dict[str, Any]) -> DuePlan:
         local_due = datetime.combine(start_date, time(23, 59, 59), tzinfo=BERLIN)
     else:
         start_at = _berlin_datetime(start_value, "start_invalid")
-        if end_value is None:
-            end_at = start_at + timedelta(minutes=30)
-        elif DATE_RE.fullmatch(end_value):
-            raise ContractError("timed_end_must_be_datetime")
-        else:
-            end_at = _berlin_datetime(end_value, "end_invalid")
+        end_at = (
+            start_at + timedelta(minutes=30)
+            if end_value is None
+            else _berlin_datetime(end_value, "end_invalid")
+        )
         if end_at <= start_at:
             raise ContractError("end_must_be_after_start")
         calendar_start = _google_datetime(start_at)
         calendar_end = _google_datetime(end_at)
         local_due = start_at
-
-    dedupe_key = _dedupe_key(case_id, task_id)
+    dedupe_key = _dedupe_key(proof.case_id, proof.task_id)
+    event_id = _event_id(proof.case_id, proof.task_id)
     body: dict[str, Any] = {
+        "id": event_id,
         "summary": summary,
         "description": description,
         "start": calendar_start,
@@ -223,44 +261,166 @@ def build_plan(raw: dict[str, Any]) -> DuePlan:
         "extendedProperties": {
             "private": {
                 "coopDueKey": dedupe_key,
-                "coopCaseId": case_id,
-                "vikunjaTaskId": str(task_id),
+                "coopCaseId": proof.case_id,
+                "vikunjaTaskId": str(proof.task_id),
+                "authorizationEvidence": proof.evidence_id,
+                "authorizationTimestamp": proof.timestamp,
                 "contractVersion": CONTRACT_VERSION,
             }
         },
     }
     return DuePlan(
-        case_id=case_id,
-        task_id=task_id,
-        evidence_id=evidence_id,
+        case_id=proof.case_id,
+        task_id=proof.task_id,
+        evidence_id=proof.evidence_id,
         dedupe_key=dedupe_key,
+        event_id=event_id,
         calendar_body=body,
         vikunja_due_date=_utc_z(local_due),
     )
 
 
+class DiscordAuthorizationResolver:
+    def __init__(
+        self,
+        *,
+        bot_token: str,
+        expected_guild_id: str,
+        expected_channel_id: str,
+        expected_user_id: str,
+        case_tasks: dict[str, int],
+        fetch_message: Callable[[str, str], dict[str, Any]] | None = None,
+    ) -> None:
+        values = (bot_token, expected_guild_id, expected_channel_id, expected_user_id)
+        if not all(values):
+            raise ContractError("discord_configuration_missing")
+        if not all(SNOWFLAKE_RE.fullmatch(value) for value in values[1:]):
+            raise ContractError("discord_identity_configuration_invalid")
+        if not case_tasks or any(
+            not re.fullmatch(CASE_RE, case_id)
+            or not isinstance(task_id, int)
+            or isinstance(task_id, bool)
+            or task_id <= 0
+            for case_id, task_id in case_tasks.items()
+        ):
+            raise ContractError("case_task_mapping_invalid")
+        self._bot_token = bot_token
+        self._guild_id = expected_guild_id
+        self._channel_id = expected_channel_id
+        self._user_id = expected_user_id
+        self._case_tasks = dict(case_tasks)
+        self._fetch_message = fetch_message or self._discord_get
+
+    def _discord_get(self, channel_id: str, message_id: str) -> dict[str, Any]:
+        quoted_channel = urllib.parse.quote(channel_id, safe="")
+        quoted_message = urllib.parse.quote(message_id, safe="")
+        request = urllib.request.Request(
+            f"https://discord.com/api/v10/channels/{quoted_channel}/messages/{quoted_message}",
+            headers={
+                "Authorization": f"Bot {self._bot_token}",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                value = json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise NotFoundError("discord_message_not_found") from exc
+            raise ExternalReadError("discord_message_read_failed") from exc
+        except (OSError, ValueError) as exc:
+            raise ExternalReadError("discord_message_read_failed") from exc
+        if not isinstance(value, dict):
+            raise ExternalReadError("discord_message_response_invalid")
+        return value
+
+    def resolve(self, reference: dict[str, Any]) -> AuthorizationProof:
+        if not isinstance(reference, dict):
+            raise ContractError("authorization_reference_required")
+        allowed = {"guild_id", "channel_id", "message_id"}
+        if set(reference) != allowed:
+            raise ContractError("authorization_reference_fields_invalid")
+        guild_id = _required_text(reference, "guild_id", "discord_guild_required")
+        channel_id = _required_text(reference, "channel_id", "discord_channel_required")
+        message_id = _required_text(reference, "message_id", "discord_message_required")
+        if guild_id != self._guild_id:
+            raise ContractError("discord_guild_mismatch")
+        if channel_id != self._channel_id:
+            raise ContractError("discord_channel_mismatch")
+        if not SNOWFLAKE_RE.fullmatch(message_id):
+            raise ContractError("discord_message_id_invalid")
+        try:
+            message = self._fetch_message(self._channel_id, message_id)
+        except NotFoundError as exc:
+            raise ContractError("discord_message_not_found") from exc
+        if message.get("id") != message_id:
+            raise ContractError("discord_message_id_mismatch")
+        if message.get("guild_id") != self._guild_id:
+            raise ContractError("discord_guild_mismatch")
+        if message.get("channel_id") != self._channel_id:
+            raise ContractError("discord_channel_mismatch")
+        author = message.get("author")
+        if not isinstance(author, dict) or author.get("id") != self._user_id:
+            raise ContractError("discord_actor_mismatch")
+        if message.get("edited_timestamp") is not None:
+            raise ContractError("discord_message_edited")
+        timestamp = message.get("timestamp")
+        if not isinstance(timestamp, str):
+            raise ContractError("discord_timestamp_invalid")
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp)
+        except ValueError as exc:
+            raise ContractError("discord_timestamp_invalid") from exc
+        if parsed_timestamp.tzinfo is None:
+            raise ContractError("discord_timestamp_invalid")
+        content = message.get("content")
+        match = COMMAND_RE.fullmatch(content) if isinstance(content, str) else None
+        if match is None:
+            raise ContractError("canonical_command_required")
+        case_id = match.group("case")
+        task_id = self._case_tasks.get(case_id)
+        if task_id is None:
+            raise ContractError("trusted_case_task_mapping_missing")
+        # Parsing validates the exact authorized temporal values before they bind the plan.
+        start = match.group("start")
+        end = match.group("end")
+        if DATE_RE.fullmatch(start):
+            _parse_date(start, "authorized_start_invalid")
+            if end is not None:
+                _parse_date(end, "authorized_end_invalid")
+        else:
+            _berlin_datetime(start, "authorized_start_invalid")
+            if end is not None:
+                _berlin_datetime(end, "authorized_end_invalid")
+        return AuthorizationProof(
+            case_id=case_id,
+            task_id=task_id,
+            start=start,
+            end=end,
+            evidence_id=f"{self._guild_id}/{self._channel_id}/{message_id}",
+            timestamp=parsed_timestamp.astimezone(UTC).isoformat(timespec="seconds"),
+        )
+
+
 def _event_matches(event: dict[str, Any], body: dict[str, Any]) -> bool:
-    for key in ("summary", "start", "end", "extendedProperties"):
+    for key in ("id", "summary", "start", "end", "extendedProperties"):
         if event.get(key) != body.get(key):
             return False
     if event.get("description", "") != body.get("description", ""):
         return False
-    current_attendees = sorted(
+    current = sorted(
         str(item.get("email", "")).casefold() for item in event.get("attendees", [])
     )
-    desired_attendees = sorted(item["email"].casefold() for item in body["attendees"])
-    return current_attendees == desired_attendees
+    desired = sorted(str(item["email"]).casefold() for item in body["attendees"])
+    return current == desired
 
 
-def _verify_event(event: dict[str, Any], event_id: str, plan: DuePlan) -> str:
-    if event.get("id") != event_id or not _event_matches(event, plan.calendar_body):
+def _verify_event(event: dict[str, Any], plan: DuePlan) -> str:
+    if not _event_matches(event, plan.calendar_body):
         raise ExternalReadError("calendar_event_readback_mismatch")
     link = event.get("htmlLink")
     if not isinstance(link, str) or not link.startswith("https://"):
         raise ExternalReadError("calendar_event_link_invalid")
-    private = event.get("extendedProperties", {}).get("private", {})
-    if private.get("coopDueKey") != plan.dedupe_key:
-        raise ExternalReadError("calendar_dedupe_readback_mismatch")
     return link
 
 
@@ -270,166 +430,224 @@ class CoopDueDateHandler:
         *,
         calendar: CalendarProtocol,
         vikunja: VikunjaProtocol,
+        authorization: AuthorizationProtocol,
         calendar_account_fingerprint: str,
+        calendar_id_fingerprint: str,
     ) -> None:
         if not SHA256_RE.fullmatch(calendar_account_fingerprint):
             raise ContractError("calendar_account_fingerprint_invalid")
+        if not SHA256_RE.fullmatch(calendar_id_fingerprint):
+            raise ContractError("calendar_id_fingerprint_invalid")
         self.calendar = calendar
         self.vikunja = vikunja
+        self.authorization = authorization
         self.calendar_account_fingerprint = calendar_account_fingerprint
+        self.calendar_id_fingerprint = calendar_id_fingerprint
 
     def run(self, raw: dict[str, Any], *, dry_run: bool = False) -> RunResult:
-        plan = build_plan(raw)
         if dry_run:
+            return _dry_run(raw)
+        reference = raw.get("authorization")
+        if not isinstance(reference, dict):
+            raise ContractError("authorization_reference_required")
+        proof = self.authorization.resolve(reference)
+        plan = build_plan(raw, proof)
+        try:
+            calendar_contract = self.calendar.verify_credentials(
+                self.calendar_account_fingerprint, self.calendar_id_fingerprint
+            )
+            if calendar_contract != {
+                "calendar_id": "primary",
+                "timezone": "Europe/Berlin",
+            }:
+                raise ExternalReadError("calendar_credential_contract_mismatch")
+            self.vikunja.verify_credentials()
+        except ExternalReadError as exc:
             return RunResult(
-                status="DRY_RUN",
+                status="FAILED",
                 calendar="NOT_ATTEMPTED",
                 vikunja="NOT_ATTEMPTED",
-                calendar_action="WOULD_UPSERT",
-                vikunja_action="WOULD_UPDATE",
+                calendar_action="NOT_ATTEMPTED",
+                vikunja_action="NOT_ATTEMPTED",
                 dedupe_key=plan.dedupe_key,
-                payloads=_redacted_payloads(plan, raw),
+                reason=str(exc),
             )
+        calendar_result = self._upsert_calendar(plan)
+        if calendar_result.status != "SUCCESS":
+            return calendar_result
+        return self._update_vikunja(plan, calendar_result)
 
-        event_id: str | None = None
-        event_link: str | None = None
-        calendar_action = "NOT_ATTEMPTED"
-        calendar_write_attempted = False
+    def _upsert_calendar(self, plan: DuePlan) -> RunResult:
+        action = "NOT_ATTEMPTED"
         try:
-            contract = self.calendar.verify_primary(
-                self.calendar_account_fingerprint, "Europe/Berlin"
-            )
-            if contract.get("calendar_id") != CALENDAR_ID:
-                raise ExternalReadError("calendar_id_mismatch")
-            matches = self.calendar.find(plan.dedupe_key)
-            if len(matches) > 1:
-                return RunResult(
-                    status="REVIEW",
-                    calendar="DEDUPE_AMBIGUOUS",
-                    vikunja="NOT_ATTEMPTED",
-                    calendar_action="NOT_ATTEMPTED",
-                    vikunja_action="NOT_ATTEMPTED",
-                    dedupe_key=plan.dedupe_key,
-                    reason="multiple_calendar_events",
-                )
-            if not matches:
-                calendar_write_attempted = True
-                calendar_action = "INSERT_ATTEMPTED"
-                created = self.calendar.insert(plan.calendar_body)
-                calendar_action = "INSERTED"
-                event_id = created.get("id")
+            try:
+                existing = self.calendar.get(plan.event_id)
+            except NotFoundError:
+                existing = None
+            if existing is None:
+                action = "INSERT_ATTEMPTED"
+                try:
+                    self.calendar.insert(plan.event_id, plan.calendar_body)
+                    action = "INSERTED"
+                except CalendarConflict:
+                    action = "INSERT_CONFLICT_RECONCILED"
+                except ExternalWriteError:
+                    action = "INSERT_RECONCILE_ATTEMPTED"
+                    readback = self.calendar.get(plan.event_id)
+                    link = _verify_event(readback, plan)
+                    return self._calendar_success(plan, "INSERT_RECONCILED", link)
+            elif _event_matches(existing, plan.calendar_body):
+                action = "UNCHANGED"
             else:
-                event_id = matches[0].get("id")
-                if not isinstance(event_id, str) or not event_id:
-                    raise ExternalReadError("calendar_event_id_invalid")
-                if _event_matches(matches[0], plan.calendar_body):
-                    calendar_action = "UNCHANGED"
-                else:
-                    calendar_write_attempted = True
-                    calendar_action = "UPDATE_ATTEMPTED"
-                    updated = self.calendar.update(event_id, plan.calendar_body)
-                    calendar_action = "UPDATED"
-                    event_id = updated.get("id")
-            if not isinstance(event_id, str) or not event_id:
-                raise ExternalReadError("calendar_event_id_invalid")
-            readback = self.calendar.get(event_id)
-            event_link = _verify_event(readback, event_id, plan)
+                action = "UPDATE_ATTEMPTED"
+                try:
+                    self.calendar.update(plan.event_id, plan.calendar_body)
+                    action = "UPDATED"
+                except ExternalWriteError:
+                    action = "UPDATE_RECONCILE_ATTEMPTED"
+                    readback = self.calendar.get(plan.event_id)
+                    link = _verify_event(readback, plan)
+                    return self._calendar_success(plan, "UPDATE_RECONCILED", link)
+            readback = self.calendar.get(plan.event_id)
+            link = _verify_event(readback, plan)
+            return self._calendar_success(plan, action, link)
         except ExternalReadError as exc:
             return RunResult(
                 status="REVIEW",
                 calendar="READBACK_MISMATCH",
                 vikunja="NOT_ATTEMPTED",
-                calendar_action=calendar_action,
+                calendar_action=action,
                 vikunja_action="NOT_ATTEMPTED",
                 dedupe_key=plan.dedupe_key,
-                event_id=event_id,
+                event_id=plan.event_id,
                 reason=str(exc),
             )
         except ExternalWriteError as exc:
             return RunResult(
-                status="PARTIAL" if calendar_write_attempted else "FAILED",
-                calendar=(
-                    "WRITE_UNCERTAIN" if calendar_write_attempted else "WRITE_FAILED"
-                ),
+                status="PARTIAL",
+                calendar="WRITE_UNCERTAIN",
                 vikunja="NOT_ATTEMPTED",
-                calendar_action=calendar_action,
+                calendar_action=action,
                 vikunja_action="NOT_ATTEMPTED",
                 dedupe_key=plan.dedupe_key,
-                event_id=event_id,
+                event_id=plan.event_id,
                 reason=str(exc),
             )
 
-        vikunja_action = "NOT_ATTEMPTED"
+    @staticmethod
+    def _calendar_success(plan: DuePlan, action: str, link: str) -> RunResult:
+        return RunResult(
+            status="SUCCESS",
+            calendar="VERIFIED",
+            vikunja="NOT_ATTEMPTED",
+            calendar_action=action,
+            vikunja_action="NOT_ATTEMPTED",
+            dedupe_key=plan.dedupe_key,
+            event_id=plan.event_id,
+            event_link=link,
+        )
+
+    def _update_vikunja(self, plan: DuePlan, calendar_result: RunResult) -> RunResult:
+        action = "NOT_ATTEMPTED"
         try:
             before = self.vikunja.get_task(plan.task_id)
             if before.get("id") != plan.task_id:
                 raise ExternalReadError("vikunja_task_binding_mismatch")
             if before.get("due_date") == plan.vikunja_due_date:
-                vikunja_action = "UNCHANGED"
+                action = "UNCHANGED"
             else:
-                self.vikunja.update_due(plan.task_id, plan.vikunja_due_date)
-                vikunja_action = "UPDATED"
+                action = "UPDATE_ATTEMPTED"
+                try:
+                    self.vikunja.update_due(plan.task_id, plan.vikunja_due_date)
+                    action = "UPDATED"
+                except ExternalWriteError as write_error:
+                    # A dispatch may have reached Vikunja. It is never reported NOT_ATTEMPTED.
+                    try:
+                        after_uncertain = self.vikunja.get_task(plan.task_id)
+                    except ExternalReadError:
+                        return self._vikunja_partial(
+                            plan, calendar_result, action, write_error
+                        )
+                    if (
+                        after_uncertain.get("id") == plan.task_id
+                        and after_uncertain.get("due_date") == plan.vikunja_due_date
+                    ):
+                        action = "UPDATE_RECONCILED"
+                    else:
+                        return self._vikunja_partial(
+                            plan, calendar_result, action, write_error
+                        )
             after = self.vikunja.get_task(plan.task_id)
             if (
                 after.get("id") != plan.task_id
                 or after.get("due_date") != plan.vikunja_due_date
             ):
                 raise ExternalReadError("vikunja_readback_mismatch")
-        except ExternalWriteError as exc:
-            return RunResult(
-                status="PARTIAL",
-                calendar="VERIFIED",
-                vikunja="WRITE_FAILED",
-                calendar_action=calendar_action,
-                vikunja_action=vikunja_action,
-                dedupe_key=plan.dedupe_key,
-                event_id=event_id,
-                event_link=event_link,
-                reason=str(exc),
-            )
         except ExternalReadError as exc:
             return RunResult(
                 status="PARTIAL",
                 calendar="VERIFIED",
                 vikunja="READBACK_MISMATCH",
-                calendar_action=calendar_action,
-                vikunja_action=vikunja_action,
+                calendar_action=calendar_result.calendar_action,
+                vikunja_action=action,
                 dedupe_key=plan.dedupe_key,
-                event_id=event_id,
-                event_link=event_link,
+                event_id=plan.event_id,
+                event_link=calendar_result.event_link,
                 reason=str(exc),
             )
-
         return RunResult(
             status="SUCCESS",
             calendar="VERIFIED",
             vikunja="VERIFIED",
-            calendar_action=calendar_action,
-            vikunja_action=vikunja_action,
+            calendar_action=calendar_result.calendar_action,
+            vikunja_action=action,
             dedupe_key=plan.dedupe_key,
-            event_id=event_id,
-            event_link=event_link,
+            event_id=plan.event_id,
+            event_link=calendar_result.event_link,
+        )
+
+    @staticmethod
+    def _vikunja_partial(
+        plan: DuePlan,
+        calendar_result: RunResult,
+        action: str,
+        error: ExternalWriteError,
+    ) -> RunResult:
+        return RunResult(
+            status="PARTIAL",
+            calendar="VERIFIED",
+            vikunja="WRITE_UNCERTAIN",
+            calendar_action=calendar_result.calendar_action,
+            vikunja_action=action,
+            dedupe_key=plan.dedupe_key,
+            event_id=plan.event_id,
+            event_link=calendar_result.event_link,
+            reason=str(error),
         )
 
 
-def _redacted_payloads(plan: DuePlan, raw: dict[str, Any]) -> dict[str, Any]:
-    calendar = json.loads(json.dumps(plan.calendar_body))
-    calendar["summary"] = "<redacted>"
-    calendar["description"] = "<redacted>"
-    calendar["attendees"] = ["<redacted>" for _ in calendar["attendees"]]
-    private = calendar["extendedProperties"]["private"]
-    private["coopCaseId"] = "<redacted>"
-    private["vikunjaTaskId"] = "<redacted>"
-    authorization = {
-        "actor": raw["authorization"]["actor"],
-        "evidence_id": "<redacted>",
-        "statement": "<redacted>",
-    }
-    return {
-        "authorization": authorization,
-        "calendar": {"calendarId": CALENDAR_ID, "body": calendar},
-        "vikunja": {"task_id": "<redacted>", "due_date": plan.vikunja_due_date},
-    }
+def _dry_run(raw: dict[str, Any]) -> RunResult:
+    if not isinstance(raw, dict):
+        raise ContractError("input_invalid")
+    _required_text(raw, "case_id", "case_id_required")
+    _required_text(raw, "start", "start_required")
+    _required_text(raw, "summary", "summary_required")
+    reference = raw.get("authorization")
+    if not isinstance(reference, dict):
+        raise ContractError("authorization_reference_required")
+    return RunResult(
+        status="DRY_RUN",
+        calendar="NOT_ATTEMPTED",
+        vikunja="NOT_ATTEMPTED",
+        calendar_action="WOULD_UPSERT_AFTER_LIVE_AUTHORIZATION",
+        vikunja_action="WOULD_UPDATE_AFTER_SCOPE_PROOF",
+        dedupe_key="<redacted>",
+        payloads={
+            "authorization": {"discord_reference": "<redacted>"},
+            "calendar": {"calendarId": CALENDAR_ID, "body": "<redacted>"},
+            "vikunja": {"task_id": "<trusted-mapping>", "due_date": "<redacted>"},
+        },
+    )
 
 
 class OAuthTokenProvider:
@@ -440,6 +658,7 @@ class OAuthTokenProvider:
         self._client_secret = client_secret
         self._refresh_token = refresh_token
         self._access_token: str | None = None
+        self._token_info_loader: Callable[[str], dict[str, Any]] = self._load_token_info
 
     def access_token(self) -> str:
         if self._access_token is not None:
@@ -469,31 +688,69 @@ class OAuthTokenProvider:
         self._access_token = token
         return token
 
+    @staticmethod
+    def _load_token_info(token: str) -> dict[str, Any]:
+        query = urllib.parse.urlencode({"access_token": token})
+        request = urllib.request.Request(
+            f"https://oauth2.googleapis.com/tokeninfo?{query}",
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                value = json.load(response)
+        except (OSError, ValueError, urllib.error.HTTPError) as exc:
+            raise ExternalReadError("google_tokeninfo_failed") from exc
+        if not isinstance(value, dict):
+            raise ExternalReadError("google_tokeninfo_invalid")
+        return value
+
+    def verify_grant(
+        self, expected_identity_fingerprint: str, allowed_scopes: set[str]
+    ) -> dict[str, str]:
+        if not SHA256_RE.fullmatch(expected_identity_fingerprint):
+            raise ContractError("google_account_fingerprint_invalid")
+        metadata = self._token_info_loader(self.access_token())
+        scope_value = metadata.get("scope")
+        email = metadata.get("email")
+        if not isinstance(scope_value, str) or not isinstance(email, str):
+            raise ExternalReadError("google_grant_metadata_incomplete")
+        granted = set(scope_value.split())
+        if not (granted & GOOGLE_CALENDAR_WRITE_SCOPES):
+            raise ExternalReadError("google_calendar_write_scope_missing")
+        if not granted <= allowed_scopes:
+            raise ExternalReadError("google_oauth_scope_not_approved")
+        fingerprint = hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+        if fingerprint != expected_identity_fingerprint:
+            raise ExternalReadError("google_account_identity_mismatch")
+        return {
+            "calendar_write": "verified",
+            "account": "verified",
+            "scopes": "verified",
+        }
+
 
 class GoogleCalendarClient:
-    def __init__(self, token_provider: OAuthTokenProvider) -> None:
+    def __init__(
+        self,
+        token_provider: OAuthTokenProvider,
+        allowed_scopes: set[str],
+    ) -> None:
         self._tokens = token_provider
+        self._allowed_scopes = allowed_scopes
 
     def _request(
         self,
         method: str,
         path: str,
         *,
-        query: dict[str, str] | None = None,
         body: dict[str, Any] | None = None,
         write: bool = False,
     ) -> dict[str, Any]:
-        url = f"https://www.googleapis.com/calendar/v3/{path.lstrip('/')}"
-        if query:
-            url += "?" + urllib.parse.urlencode(query)
-        data = (
-            json.dumps(body, separators=(",", ":")).encode()
-            if body is not None
-            else None
-        )
         request = urllib.request.Request(
-            url,
-            data=data,
+            f"https://www.googleapis.com/calendar/v3/{path.lstrip('/')}",
+            data=json.dumps(body, separators=(",", ":")).encode()
+            if body is not None
+            else None,
             method=method,
             headers={
                 "Authorization": f"Bearer {self._tokens.access_token()}",
@@ -504,7 +761,16 @@ class GoogleCalendarClient:
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 value = json.load(response)
-        except (OSError, ValueError, urllib.error.HTTPError) as exc:
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 and not write:
+                raise NotFoundError("calendar_event_not_found") from exc
+            if exc.code == 409 and write:
+                raise CalendarConflict("calendar_event_conflict") from exc
+            error = ExternalWriteError if write else ExternalReadError
+            raise error(
+                f"google_calendar_{'write' if write else 'read'}_failed"
+            ) from exc
+        except (OSError, ValueError) as exc:
             error = ExternalWriteError if write else ExternalReadError
             raise error(
                 f"google_calendar_{'write' if write else 'read'}_failed"
@@ -514,48 +780,27 @@ class GoogleCalendarClient:
             raise error("google_calendar_response_invalid")
         return value
 
-    def verify_primary(
-        self, expected_fingerprint: str, expected_timezone: str
+    def verify_credentials(
+        self, expected_account_fingerprint: str, expected_calendar_fingerprint: str
     ) -> dict[str, str]:
+        self._tokens.verify_grant(expected_account_fingerprint, self._allowed_scopes)
         value = self._request("GET", "users/me/calendarList/primary")
         calendar_id = value.get("id")
-        zone = value.get("timeZone")
-        if not isinstance(calendar_id, str) or not calendar_id:
-            raise ExternalReadError("primary_calendar_id_invalid")
-        if not isinstance(zone, str):
-            raise ExternalReadError("primary_calendar_timezone_invalid")
+        timezone = value.get("timeZone")
+        if not isinstance(calendar_id, str) or not isinstance(timezone, str):
+            raise ExternalReadError("primary_calendar_metadata_invalid")
         fingerprint = hashlib.sha256(
             calendar_id.strip().casefold().encode()
         ).hexdigest()
-        if fingerprint != expected_fingerprint:
-            raise ExternalReadError("primary_calendar_account_mismatch")
-        if zone != expected_timezone:
+        if fingerprint != expected_calendar_fingerprint:
+            raise ExternalReadError("primary_calendar_identity_mismatch")
+        if timezone != "Europe/Berlin":
             raise ExternalReadError("primary_calendar_timezone_mismatch")
-        return {
-            "calendar_id": CALENDAR_ID,
-            "timezone": zone,
-            "fingerprint": fingerprint,
-        }
+        return {"calendar_id": CALENDAR_ID, "timezone": timezone}
 
-    def find(self, dedupe_key: str) -> list[dict[str, Any]]:
-        value = self._request(
-            "GET",
-            "calendars/primary/events",
-            query={
-                "privateExtendedProperty": f"coopDueKey={dedupe_key}",
-                "showDeleted": "false",
-                "singleEvents": "true",
-                "maxResults": "3",
-            },
-        )
-        items = value.get("items", [])
-        if not isinstance(items, list) or any(
-            not isinstance(item, dict) for item in items
-        ):
-            raise ExternalReadError("calendar_search_response_invalid")
-        return items
-
-    def insert(self, body: dict[str, Any]) -> dict[str, Any]:
+    def insert(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        if body.get("id") != event_id:
+            raise ContractError("calendar_event_id_body_mismatch")
         return self._request("POST", "calendars/primary/events", body=body, write=True)
 
     def update(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -580,6 +825,8 @@ class VikunjaClient:
             raise ContractError("vikunja_url_must_use_https")
         if not parsed.netloc or not read_token or not update_token:
             raise ContractError("vikunja_configuration_missing")
+        if read_token == update_token:
+            raise ContractError("vikunja_tokens_must_be_distinct")
         self._base_url = base_url.rstrip("/")
         self._read_token = read_token
         self._update_token = update_token
@@ -593,14 +840,11 @@ class VikunjaClient:
         body: dict[str, Any] | None = None,
         write: bool = False,
     ) -> dict[str, Any]:
-        data = (
-            json.dumps(body, separators=(",", ":")).encode()
-            if body is not None
-            else None
-        )
         request = urllib.request.Request(
             f"{self._base_url}/api/v1/{path.lstrip('/')}",
-            data=data,
+            data=json.dumps(body, separators=(",", ":")).encode()
+            if body is not None
+            else None,
             method=method,
             headers={
                 "Authorization": f"Bearer {token}",
@@ -619,6 +863,19 @@ class VikunjaClient:
             raise error("vikunja_response_invalid")
         return value
 
+    def verify_credentials(self) -> dict[str, str]:
+        read_catalog = self._request("GET", "routes", self._read_token)
+        update_catalog = self._request("GET", "routes", self._update_token)
+        tasks = read_catalog.get("tasks")
+        update_tasks = update_catalog.get("tasks")
+        if not isinstance(tasks, dict) or "read_all" not in tasks:
+            raise ExternalReadError("vikunja_tasks_read_route_unavailable")
+        if not isinstance(update_tasks, dict) or "update" not in update_tasks:
+            raise ExternalReadError("vikunja_tasks_update_route_unavailable")
+        # Vikunja 2.8 /routes advertises available permission names, not the current
+        # token's granted permissions. It cannot prove exact least privilege.
+        raise ExternalReadError("vikunja_granted_scopes_not_provider_verifiable")
+
     def get_task(self, task_id: int) -> dict[str, Any]:
         return self._request("GET", f"tasks/{task_id}", self._read_token)
 
@@ -632,9 +889,17 @@ class VikunjaClient:
         )
 
 
+def _load_secret_json(path: Path) -> dict[str, Any]:
+    if stat.S_IMODE(path.stat().st_mode) != 0o600:
+        raise ContractError("secret_file_mode_must_be_0600")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ContractError("secret_json_invalid")
+    return value
+
+
 def _load_env_file(path: Path) -> None:
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode != 0o600:
+    if stat.S_IMODE(path.stat().st_mode) != 0o600:
         raise ContractError("env_file_mode_must_be_0600")
     for number, line in enumerate(
         path.read_text(encoding="utf-8").splitlines(), start=1
@@ -661,68 +926,71 @@ def _required_env(name: str) -> str:
     return value
 
 
-def _calendar_from_env() -> tuple[GoogleCalendarClient, str]:
-    fingerprint = _required_env("GOOGLE_CALENDAR_ACCOUNT_SHA256")
+def _calendar_from_env() -> tuple[GoogleCalendarClient, str, str]:
+    scopes = {item for item in _required_env("GOOGLE_APPROVED_SCOPES").split() if item}
     tokens = OAuthTokenProvider(
         _required_env("GOOGLE_CALENDAR_CLIENT_ID"),
         _required_env("GOOGLE_CALENDAR_CLIENT_SECRET"),
         _required_env("GOOGLE_CALENDAR_REFRESH_TOKEN"),
     )
-    return GoogleCalendarClient(tokens), fingerprint
+    return (
+        GoogleCalendarClient(tokens, scopes),
+        _required_env("GOOGLE_ACCOUNT_SHA256"),
+        _required_env("GOOGLE_CALENDAR_ID_SHA256"),
+    )
 
 
-def _clients_from_env() -> tuple[GoogleCalendarClient, VikunjaClient, str]:
-    calendar, fingerprint = _calendar_from_env()
+def _execute_clients_from_env() -> tuple[
+    GoogleCalendarClient, VikunjaClient, DiscordAuthorizationResolver, str, str
+]:
+    calendar, account_fingerprint, calendar_fingerprint = _calendar_from_env()
+    case_tasks_raw = _load_secret_json(Path(_required_env("COOP_CASE_TASK_MAP_FILE")))
+    case_tasks: dict[str, int] = {}
+    for key, value in case_tasks_raw.items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(value, int)
+            or isinstance(value, bool)
+        ):
+            raise ContractError("case_task_mapping_invalid")
+        case_tasks[key] = value
+    authorization = DiscordAuthorizationResolver(
+        bot_token=_required_env("DISCORD_BOT_TOKEN"),
+        expected_guild_id=_required_env("DISCORD_GUILD_ID"),
+        expected_channel_id=_required_env("DISCORD_AUTHORIZATION_CHANNEL_ID"),
+        expected_user_id=_required_env("DISCORD_SASCHA_USER_ID"),
+        case_tasks=case_tasks,
+    )
     vikunja = VikunjaClient(
         _required_env("VIKUNJA_URL"),
         _required_env("VIKUNJA_TASK_READ_TOKEN"),
         _required_env("VIKUNJA_TASK_UPDATE_TOKEN"),
     )
-    return calendar, vikunja, fingerprint
+    return calendar, vikunja, authorization, account_fingerprint, calendar_fingerprint
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--input", type=Path, help="JSON request containing Sascha's authorization"
-    )
-    parser.add_argument(
-        "--env-file", type=Path, help="optional mode-0600 environment file"
-    )
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--env-file", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--dry-run", action="store_true", help="validate and render redacted payloads"
-    )
-    mode.add_argument(
-        "--preflight",
-        action="store_true",
-        help="read-only primary-calendar contract check",
-    )
-    mode.add_argument(
-        "--execute", action="store_true", help="perform the explicit one-shot upsert"
-    )
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
-
     try:
         if args.env_file:
             _load_env_file(args.env_file)
+        if args.input is None and not args.preflight:
+            raise ContractError("input_required")
+        raw = json.loads(args.input.read_text(encoding="utf-8")) if args.input else {}
         if args.dry_run:
-            if args.input is None:
-                raise ContractError("input_required")
-            raw = json.loads(args.input.read_text(encoding="utf-8"))
-            plan = build_plan(raw)
-            result = RunResult(
-                status="DRY_RUN",
-                calendar="NOT_ATTEMPTED",
-                vikunja="NOT_ATTEMPTED",
-                calendar_action="WOULD_UPSERT",
-                vikunja_action="WOULD_UPDATE",
-                dedupe_key=plan.dedupe_key,
-                payloads=_redacted_payloads(plan, raw),
-            )
+            result = _dry_run(raw)
         elif args.preflight:
-            calendar, fingerprint = _calendar_from_env()
-            contract = calendar.verify_primary(fingerprint, "Europe/Berlin")
+            calendar, account_fingerprint, calendar_fingerprint = _calendar_from_env()
+            contract = calendar.verify_credentials(
+                account_fingerprint, calendar_fingerprint
+            )
             result = RunResult(
                 status="PREFLIGHT_OK",
                 calendar="VERIFIED",
@@ -733,14 +1001,19 @@ def main(argv: list[str] | None = None) -> int:
                 payloads={"calendar": contract},
             )
         else:
-            calendar, vikunja, fingerprint = _clients_from_env()
-            if args.input is None:
-                raise ContractError("input_required")
-            raw = json.loads(args.input.read_text(encoding="utf-8"))
+            (
+                calendar,
+                vikunja,
+                authorization,
+                account_fingerprint,
+                calendar_fingerprint,
+            ) = _execute_clients_from_env()
             result = CoopDueDateHandler(
                 calendar=calendar,
                 vikunja=vikunja,
-                calendar_account_fingerprint=fingerprint,
+                authorization=authorization,
+                calendar_account_fingerprint=account_fingerprint,
+                calendar_id_fingerprint=calendar_fingerprint,
             ).run(raw)
         print(json.dumps(result.to_dict(), sort_keys=True, separators=(",", ":")))
         return 0 if result.status in {"SUCCESS", "DRY_RUN", "PREFLIGHT_OK"} else 2
