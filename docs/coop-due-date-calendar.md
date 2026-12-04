@@ -24,11 +24,20 @@ Ein Execute-Input enthält nur eine Discord-Referenz, niemals selbst attestierte
 }
 ```
 
-Bei `--execute` lädt der Resolver die Nachricht live über Discord REST v10. Er akzeptiert
-sie ausschließlich, wenn Guild und Channel den fest konfigurierten IDs entsprechen,
-`author.id` der fest gepinnten Sascha-User-ID entspricht, Nachrichten-ID und Timestamp
-valide sind und `edited_timestamp` leer ist. Natürlicher oder mehrdeutiger Text wird
-fail closed abgelehnt. Zulässig ist exakt:
+Bei `--execute` lädt der Resolver die Nachricht live über Discord REST v10. Alle
+Discord-REST-Reads tragen den konstanten, nicht sensitiven Discord-konformen User-Agent
+`DiscordBot (https://github.com/t-flow-sash/coop-video-planning-dashboard, 1.0)`; der
+User-Agent kann nicht durch Input oder Konfiguration überschrieben werden. Der Transport
+erlaubt ausschließlich `GET /channels/{configured_channel_id}/messages/{message_id}` und
+`GET /channels/{configured_channel_id}`. Nach dem Message-GET werden Nachrichten-ID,
+`channel_id` und `author.id` verifiziert. Weil das Message-Objekt an diesem Endpoint kein
+`guild_id` enthalten muss, bindet ein zusätzlicher Channel-GET den zurückgelieferten
+Channel exakt an die konfigurierte Channel-ID und dessen `guild_id` an die gepinnte
+Guild. Ein vorhandenes abweichendes Message-`guild_id`, eine fehlende oder abweichende
+Guild im Channel-Objekt, eine abweichende Channel-ID und damit insbesondere ein DM-
+Channel werden fail closed abgelehnt. Nachrichten-ID und Timestamp müssen valide und
+`edited_timestamp` leer sein. Natürlicher oder mehrdeutiger Text wird fail closed
+abgelehnt. Zulässig ist exakt:
 
 ```text
 /coop-termin case=<fall-id> start=<ISO-Datum-oder-Datetime> [end=<ISO-Datum-oder-Datetime>]
@@ -148,13 +157,29 @@ VIKUNJA_TOKEN_MODE
 VIKUNJA_TASK_CREATE_APPROVAL_ID
 ```
 
-Google wird providerseitig über `oauth2.googleapis.com/tokeninfo` geprüft: tatsächlich
-gewährte Scopes müssen innerhalb `GOOGLE_APPROVED_SCOPES` liegen und mindestens
-`calendar` oder `calendar.events` enthalten. Die gelieferte Account-E-Mail muss zum
-gepinnten `GOOGLE_ACCOUNT_SHA256` passen. Zusätzlich wird `primary` live gelesen und
-gegen `GOOGLE_CALENDAR_ID_SHA256` sowie `Europe/Berlin` geprüft. Ein bestehender
-Gmail+Calendar-Grant ist zulässig, wenn alle gewährten Scopes explizit in der Allowlist
-stehen. Scope ist weiterhin keine Aktionsautorisierung.
+Google wird providerseitig zuerst über `oauth2.googleapis.com/tokeninfo` geprüft:
+tatsächlich gewährte Scopes müssen innerhalb `GOOGLE_APPROVED_SCOPES` liegen, mindestens
+`calendar` oder `calendar.events` enthalten und zusätzlich eine für Gmail
+`users.getProfile` geeignete Gmail-Capability gewähren. Ist `tokeninfo.email` vorhanden,
+muss sie exakt zum gepinnten `GOOGLE_ACCOUNT_SHA256` passen; bei Abweichung gibt es
+keinen Fallback. Fehlt das Feld, liest der Handler mit **demselben Access-Token** exakt
+`GET https://gmail.googleapis.com/gmail/v1/users/me/profile` und verifiziert
+`emailAddress` gegen denselben Account-Pin. Fehlende, abweichende oder nicht lesbare
+Profilidentität blockiert fail closed. Das Prüfergebnis dokumentiert
+`identity_source=tokeninfo|gmail_profile`. Zusätzlich wird Calendar `primary` live
+gelesen und gegen `GOOGLE_CALENDAR_ID_SHA256` sowie `Europe/Berlin` geprüft. Ein
+bestehender Gmail+Calendar-Grant ist zulässig, wenn alle gewährten Scopes explizit in der
+Allowlist stehen. Wegen der kombinierten Grant-Capabilities wird keine
+Least-Privilege-Eigenschaft behauptet; Scope ist weiterhin keine Aktionsautorisierung.
+
+Alle Handler-Requests, die Credentials oder sensitive Werte tragen (Discord-Bot-Token,
+Google OAuth-Refresh, `tokeninfo`, Gmail-Profil, Calendar sowie Vikunja), verwenden dieselbe
+zentrale No-Redirect-Transportprimitive. Sie behandelt jeden HTTP-Status von 300 bis 399
+fail closed und erzeugt keine Folgeanfrage. Das gilt unabhängig davon, ob `Location` auf
+einen anderen Host, einen anderen Pfad desselben Hosts, eine relative URL oder einen
+HTTPS→HTTP-Downgrade zeigt; auch 307/308 dürfen Methode, Body oder Authorization nicht
+wiederholen. Redirect-Fehler bleiben generisch und enthalten weder `Location` noch deren
+Query-Parameter.
 
 `VIKUNJA_URL_SHA256` ist der SHA-256 der normalisierten Basis-URL ohne abschließenden
 Slash. `VIKUNJA_IDENTITY_SHA256` ist der SHA-256 der dezimalen, von `GET /api/v1/user`
