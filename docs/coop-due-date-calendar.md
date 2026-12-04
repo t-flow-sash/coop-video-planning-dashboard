@@ -91,8 +91,9 @@ GOOGLE_ACCOUNT_SHA256
 GOOGLE_CALENDAR_ID_SHA256
 GOOGLE_APPROVED_SCOPES
 VIKUNJA_URL
-VIKUNJA_TASK_READ_TOKEN
-VIKUNJA_TASK_UPDATE_TOKEN
+VIKUNJA_URL_SHA256
+VIKUNJA_IDENTITY_SHA256
+VIKUNJA_TOKEN_MODE
 ```
 
 Google wird providerseitig über `oauth2.googleapis.com/tokeninfo` geprüft: tatsächlich
@@ -103,15 +104,34 @@ gegen `GOOGLE_CALENDAR_ID_SHA256` sowie `Europe/Berlin` geprüft. Ein bestehende
 Gmail+Calendar-Grant ist zulässig, wenn alle gewährten Scopes explizit in der Allowlist
 stehen. Scope ist weiterhin keine Aktionsautorisierung.
 
-Vikunja Read- und Update-Token müssen verschieden sein. Der Handler liest `/api/v1/routes`
-mit beiden Tokens und verlangt die dort veröffentlichten `tasks.read_all`- und
-`tasks.update`-Routen. **Wichtig:** Vikunja 2.8 veröffentlicht über `/routes` nur den
-allgemeinen Berechtigungskatalog, nicht die tatsächlich dem aufrufenden API-Token
-erteilten Scopes. Deshalb behauptet der Handler keine nicht belegbare Least-Privilege-
-Attestation: `--execute` blockiert fail closed mit
-`vikunja_granted_scopes_not_provider_verifiable`, bevor irgendein Write erfolgt. Erst
-eine authentische providerseitige Token-Metadatenquelle, die Read-Token = nur nötige
-Reads und Update-Token = exakt `tasks.update` beweist, darf dieses Gate ersetzen.
+`VIKUNJA_URL_SHA256` ist der SHA-256 der normalisierten Basis-URL ohne abschließenden
+Slash. `VIKUNJA_IDENTITY_SHA256` ist der SHA-256 der dezimalen, von `GET /api/v1/user`
+gelieferten User-ID. URL-Pin und API-Identität werden vor jedem Write geprüft.
+
+Es gibt genau zwei explizite Token-Modi:
+
+1. **Bevorzugt: `VIKUNJA_TOKEN_MODE=separate_narrow`** mit
+   `VIKUNJA_TASK_READ_TOKEN` und `VIKUNJA_TASK_UPDATE_TOKEN`. Die Tokens müssen
+   verschieden sein. Der Handler prüft beide live über `/user` gegen dieselbe gepinnte
+   Identität und prüft im `/routes`-Katalog das Vorhandensein der benötigten Task-Routen.
+   Weil Vikunja 2.8 über `/routes` nur den allgemeinen Berechtigungskatalog und nicht die
+   tatsächlich gewährten Token-Scopes liefert, lautet die Attestation bewusst
+   `operator-provisioned-not-provider-attested` und behauptet keinen providerseitigen
+   Minimal-Scope-Nachweis.
+2. **Bewusst genehmigt: `VIKUNJA_TOKEN_MODE=approved_full_access`** mit
+   `VIKUNJA_FULL_ACCESS_TOKEN` und
+   `VIKUNJA_FULL_ACCESS_APPROVAL_ID=1578463495840595970`. Die ID ist im Code
+   unveränderlich auf Saschas explizite Discord-Autorisierungsnachricht gepinnt. Fehlender
+   Modus, fehlende ID oder jede andere ID blockiert fail closed. In diesem Modus wird
+   derselbe Token für Read und Update verwendet; das Ergebnis behauptet ausdrücklich
+   `least_privilege=not_claimed`.
+
+Die größere Credential-Fähigkeit erweitert **nicht** die Aktionsautorisierung. Der
+Vikunja-Transport besitzt eine harte Allowlist: `GET /user`, `GET /routes`,
+`GET /tasks/{positive-id}` und `POST /tasks/{positive-id}` mit einem Body, der exakt nur
+`due_date` enthält. Andere Methoden, Endpunkte oder Task-Felder werden vor jedem
+Netzwerkzugriff abgelehnt; Create/Delete/Admin-Aufrufe existieren nicht. Der Task stammt
+weiterhin ausschließlich aus der vertrauenswürdigen Fall→Task-Zuordnung.
 
 ## Modi
 
@@ -122,7 +142,8 @@ python scripts/coop_due_date_calendar.py --dry-run --input request.json
 # Read-only Google-Grant-, Account- und Primary-Calendar-Prüfung
 python scripts/coop_due_date_calendar.py --preflight --env-file /mode-0600/calendar.env
 
-# Bleibt wegen des dokumentierten Vikunja-2.8-Nachweislimits fail closed
+# Produktiver One-shot-Pfad erst nach exakter unabhängiger SHA-Abnahme;
+# der gewählte Vikunja-Modus muss vollständig und explizit konfiguriert sein
 python scripts/coop_due_date_calendar.py --execute \
   --env-file /mode-0600/coop-due-date.env --input /mode-0600/request.json
 ```

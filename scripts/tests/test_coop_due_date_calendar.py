@@ -6,7 +6,7 @@ import json
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -452,18 +452,250 @@ def test_identical_vikunja_tokens_fail_closed_without_exposing_values() -> None:
     assert "same-secret" not in str(error.value)
 
 
-def test_vikunja_routes_catalog_is_not_misrepresented_as_granted_scope_proof() -> None:
-    client = MODULE.VikunjaClient("https://vikunja.invalid", "read", "update")
-    client._request = lambda *args, **kwargs: {
-        "tasks": {
-            "read_all": {"path": "/tasks/{id}", "method": "GET"},
-            "update": {"path": "/tasks/{id}", "method": "POST"},
-        }
-    }
+def test_full_access_vikunja_token_without_approval_pin_fails_closed() -> None:
     with pytest.raises(
-        MODULE.ExternalReadError, match="vikunja_granted_scopes_not_provider_verifiable"
+        MODULE.ContractError, match="vikunja_full_access_approval_required"
     ):
-        client.verify_credentials()
+        MODULE.VikunjaClient(
+            "https://vikunja.invalid",
+            "full-access-secret",
+            "full-access-secret",
+            token_mode="approved_full_access",
+            full_access_approval_id=None,
+            expected_identity_fingerprint="a" * 64,
+            expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+        )
+
+
+def test_full_access_vikunja_token_with_wrong_approval_pin_fails_closed() -> None:
+    with pytest.raises(
+        MODULE.ContractError, match="vikunja_full_access_approval_required"
+    ):
+        MODULE.VikunjaClient(
+            "https://vikunja.invalid",
+            "full-access-secret",
+            "full-access-secret",
+            token_mode="approved_full_access",
+            full_access_approval_id="1578463495840595971",
+            expected_identity_fingerprint="a" * 64,
+            expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+        )
+
+
+def test_separate_narrow_mode_verifies_both_token_identities_without_scope_claim() -> (
+    None
+):
+    client = MODULE.VikunjaClient(
+        "https://vikunja.invalid",
+        "read",
+        "update",
+        expected_identity_fingerprint=hashlib_sha256("42"),
+        expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+    )
+    calls: list[tuple[str, str, str]] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        calls.append((method, path, token))
+        if path == "user":
+            return {"id": 42}
+        return {
+            "tasks": {
+                "read_all": {"path": "/tasks/{id}", "method": "GET"},
+                "update": {"path": "/tasks/{id}", "method": "POST"},
+            }
+        }
+
+    client._request = request_stub
+
+    assert client.verify_credentials() == {
+        "mode": "separate_narrow",
+        "approval": "not-required",
+        "identity": "verified",
+        "url": "verified",
+        "least_privilege": "operator-provisioned-not-provider-attested",
+    }
+    assert calls == [
+        ("GET", "user", "read"),
+        ("GET", "user", "update"),
+        ("GET", "routes", "read"),
+        ("GET", "routes", "update"),
+    ]
+
+
+def test_approved_full_access_mode_verifies_identity_without_claiming_minimal_scope() -> (
+    None
+):
+    client = MODULE.VikunjaClient(
+        "https://vikunja.invalid",
+        "full-access-secret",
+        "full-access-secret",
+        token_mode="approved_full_access",
+        full_access_approval_id="1578463495840595970",
+        expected_identity_fingerprint=hashlib_sha256("42"),
+        expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+    )
+    calls: list[tuple[str, str, str]] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        calls.append((method, path, token))
+        if path == "user":
+            return {"id": 42, "username": "sascha"}
+        return {
+            "tasks": {
+                "read_all": {"path": "/tasks/{id}", "method": "GET"},
+                "update": {"path": "/tasks/{id}", "method": "POST"},
+            }
+        }
+
+    client._request = request_stub
+
+    contract = client.verify_credentials()
+
+    assert contract == {
+        "mode": "approved_full_access",
+        "approval": "1578463495840595970",
+        "identity": "verified",
+        "url": "verified",
+        "least_privilege": "not_claimed",
+    }
+    assert calls == [
+        ("GET", "user", "full-access-secret"),
+        ("GET", "routes", "full-access-secret"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("DELETE", "tasks/42", None),
+        ("POST", "projects", {"title": "forbidden"}),
+        ("PUT", "tasks/42", {"due_date": "2030-01-01T00:00:00Z"}),
+        ("GET", "tasks/42/comments", None),
+        ("POST", "tasks/42", {"title": "forbidden"}),
+    ],
+)
+def test_vikunja_transport_rejects_every_non_due_date_operation_before_network(
+    method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "full-access-secret"
+    client = MODULE.VikunjaClient(
+        "https://vikunja.invalid",
+        secret,
+        secret,
+        token_mode="approved_full_access",
+        full_access_approval_id="1578463495840595970",
+        expected_identity_fingerprint=hashlib_sha256("42"),
+        expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+    )
+    network_calls = 0
+
+    def forbidden_network(*args: Any, **kwargs: Any) -> Any:
+        nonlocal network_calls
+        network_calls += 1
+        raise AssertionError("network must not be reached")
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", forbidden_network)
+
+    with pytest.raises(
+        MODULE.ContractError, match="vikunja_operation_forbidden"
+    ) as error:
+        client._request(method, path, secret, body=body, write=method != "GET")
+
+    assert network_calls == 0
+    assert secret not in str(error.value)
+
+
+def test_vikunja_full_access_env_requires_explicit_mode_and_exact_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = {
+        "VIKUNJA_URL": "https://vikunja.invalid",
+        "VIKUNJA_TOKEN_MODE": "approved_full_access",
+        "VIKUNJA_FULL_ACCESS_TOKEN": "full-access-secret",
+        "VIKUNJA_IDENTITY_SHA256": hashlib_sha256("42"),
+        "VIKUNJA_URL_SHA256": hashlib_sha256("https://vikunja.invalid"),
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("VIKUNJA_FULL_ACCESS_APPROVAL_ID", raising=False)
+    monkeypatch.delenv("VIKUNJA_TOKEN_MODE")
+
+    with pytest.raises(MODULE.ContractError, match="vikunja_token_mode_missing"):
+        MODULE._vikunja_from_env()
+
+    monkeypatch.setenv("VIKUNJA_TOKEN_MODE", "approved_full_access")
+    with pytest.raises(
+        MODULE.ContractError, match="vikunja_full_access_approval_id_missing"
+    ):
+        MODULE._vikunja_from_env()
+
+    monkeypatch.setenv("VIKUNJA_FULL_ACCESS_APPROVAL_ID", "1578463495840595971")
+    with pytest.raises(
+        MODULE.ContractError, match="vikunja_full_access_approval_required"
+    ):
+        MODULE._vikunja_from_env()
+
+    monkeypatch.setenv("VIKUNJA_FULL_ACCESS_APPROVAL_ID", "1578463495840595970")
+    client = MODULE._vikunja_from_env()
+    assert client._token_mode == "approved_full_access"
+    assert client._read_token == client._update_token == "full-access-secret"
+
+
+def test_approved_full_access_transport_uses_only_identity_routes_and_due_date_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MODULE.VikunjaClient(
+        "https://vikunja.invalid",
+        "full-access-secret",
+        "full-access-secret",
+        token_mode="approved_full_access",
+        full_access_approval_id="1578463495840595970",
+        expected_identity_fingerprint=hashlib_sha256("42"),
+        expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+    )
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    class Response:
+        def __init__(self, value: dict[str, Any]) -> None:
+            self.value = value
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, *args: Any) -> bytes:
+            return json.dumps(self.value).encode()
+
+    def urlopen(req: Any, timeout: int) -> Response:
+        body = json.loads(req.data) if req.data is not None else None
+        calls.append((req.get_method(), req.full_url, body))
+        if req.full_url.endswith("/user"):
+            return Response({"id": 42})
+        if req.full_url.endswith("/routes"):
+            return Response({"tasks": {"read_all": {}, "update": {}}})
+        return Response({"id": 42, "due_date": "2030-01-01T00:00:00Z"})
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", urlopen)
+
+    assert client.verify_credentials()["least_privilege"] == "not_claimed"
+    assert client.get_task(42)["id"] == 42
+    assert client.update_due(42, "2030-01-01T00:00:00Z")["id"] == 42
+    assert calls == [
+        ("GET", "https://vikunja.invalid/api/v1/user", None),
+        ("GET", "https://vikunja.invalid/api/v1/routes", None),
+        ("GET", "https://vikunja.invalid/api/v1/tasks/42", None),
+        (
+            "POST",
+            "https://vikunja.invalid/api/v1/tasks/42",
+            {"due_date": "2030-01-01T00:00:00Z"},
+        ),
+    ]
 
 
 def test_credential_gate_runs_before_any_write() -> None:

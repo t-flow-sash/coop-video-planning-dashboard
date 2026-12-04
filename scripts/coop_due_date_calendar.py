@@ -37,6 +37,8 @@ GOOGLE_CALENDAR_WRITE_SCOPES = {
     "https://www.googleapis.com/auth/calendar",
     "https://www.googleapis.com/auth/calendar.events",
 }
+VIKUNJA_TOKEN_MODES = {"separate_narrow", "approved_full_access"}
+VIKUNJA_FULL_ACCESS_APPROVAL_ID = "1578463495840595970"
 
 
 class ContractError(ValueError):
@@ -653,7 +655,7 @@ def _dry_run(raw: dict[str, Any]) -> RunResult:
         calendar="NOT_ATTEMPTED",
         vikunja="NOT_ATTEMPTED",
         calendar_action="WOULD_UPSERT_AFTER_LIVE_AUTHORIZATION",
-        vikunja_action="WOULD_UPDATE_AFTER_SCOPE_PROOF",
+        vikunja_action="WOULD_UPDATE_AFTER_CREDENTIAL_POLICY_GATE",
         dedupe_key="<redacted>",
         payloads={
             "authorization": {"discord_reference": "<redacted>"},
@@ -828,7 +830,17 @@ class GoogleCalendarClient:
 
 
 class VikunjaClient:
-    def __init__(self, base_url: str, read_token: str, update_token: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        read_token: str,
+        update_token: str,
+        *,
+        token_mode: str = "separate_narrow",
+        full_access_approval_id: str | None = None,
+        expected_identity_fingerprint: str | None = None,
+        expected_url_fingerprint: str | None = None,
+    ) -> None:
         parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
         if parsed.scheme != "https" and parsed.hostname not in {
             "127.0.0.1",
@@ -836,13 +848,31 @@ class VikunjaClient:
             "::1",
         }:
             raise ContractError("vikunja_url_must_use_https")
-        if not parsed.netloc or not read_token or not update_token:
+        if (
+            not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+            or not read_token
+            or not update_token
+        ):
             raise ContractError("vikunja_configuration_missing")
-        if read_token == update_token:
+        if token_mode not in VIKUNJA_TOKEN_MODES:
+            raise ContractError("vikunja_token_mode_invalid")
+        if token_mode == "approved_full_access" and (
+            full_access_approval_id != VIKUNJA_FULL_ACCESS_APPROVAL_ID
+        ):
+            raise ContractError("vikunja_full_access_approval_required")
+        if token_mode == "separate_narrow" and read_token == update_token:
             raise ContractError("vikunja_tokens_must_be_distinct")
         self._base_url = base_url.rstrip("/")
         self._read_token = read_token
         self._update_token = update_token
+        self._token_mode = token_mode
+        self._expected_identity_fingerprint = expected_identity_fingerprint
+        self._expected_url_fingerprint = expected_url_fingerprint
 
     def _request(
         self,
@@ -853,6 +883,33 @@ class VikunjaClient:
         body: dict[str, Any] | None = None,
         write: bool = False,
     ) -> dict[str, Any]:
+        task_match = re.fullmatch(r"tasks/([1-9][0-9]*)", path)
+        metadata_read = (
+            method == "GET"
+            and path in {"user", "routes"}
+            and body is None
+            and not write
+            and token in {self._read_token, self._update_token}
+        )
+        task_read = (
+            method == "GET"
+            and task_match is not None
+            and body is None
+            and not write
+            and token == self._read_token
+        )
+        due_update = (
+            method == "POST"
+            and task_match is not None
+            and isinstance(body, dict)
+            and set(body) == {"due_date"}
+            and isinstance(body.get("due_date"), str)
+            and bool(body["due_date"])
+            and write
+            and token == self._update_token
+        )
+        if not (metadata_read or task_read or due_update):
+            raise ContractError("vikunja_operation_forbidden")
         request = urllib.request.Request(
             f"{self._base_url}/api/v1/{path.lstrip('/')}",
             data=json.dumps(body, separators=(",", ":")).encode()
@@ -876,18 +933,57 @@ class VikunjaClient:
             raise error("vikunja_response_invalid")
         return value
 
+    def _verify_pins(self) -> None:
+        if not SHA256_RE.fullmatch(self._expected_identity_fingerprint or ""):
+            raise ContractError("vikunja_identity_fingerprint_invalid")
+        if not SHA256_RE.fullmatch(self._expected_url_fingerprint or ""):
+            raise ContractError("vikunja_url_fingerprint_invalid")
+        actual_url_fingerprint = hashlib.sha256(self._base_url.encode()).hexdigest()
+        if actual_url_fingerprint != self._expected_url_fingerprint:
+            raise ExternalReadError("vikunja_url_identity_mismatch")
+
+    def _verify_user(self, token: str) -> None:
+        user = self._request("GET", "user", token)
+        user_id = user.get("id")
+        if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+            raise ExternalReadError("vikunja_user_identity_invalid")
+        identity_fingerprint = hashlib.sha256(str(user_id).encode()).hexdigest()
+        if identity_fingerprint != self._expected_identity_fingerprint:
+            raise ExternalReadError("vikunja_user_identity_mismatch")
+
+    @staticmethod
+    def _verify_routes(catalog: dict[str, Any], permission: str) -> None:
+        tasks = catalog.get("tasks")
+        if not isinstance(tasks, dict) or permission not in tasks:
+            raise ExternalReadError(f"vikunja_tasks_{permission}_route_unavailable")
+
     def verify_credentials(self) -> dict[str, str]:
+        self._verify_pins()
+        self._verify_user(self._read_token)
+        if self._token_mode == "approved_full_access":
+            catalog = self._request("GET", "routes", self._read_token)
+            self._verify_routes(catalog, "read_all")
+            self._verify_routes(catalog, "update")
+            return {
+                "mode": self._token_mode,
+                "approval": VIKUNJA_FULL_ACCESS_APPROVAL_ID,
+                "identity": "verified",
+                "url": "verified",
+                "least_privilege": "not_claimed",
+            }
+
+        self._verify_user(self._update_token)
         read_catalog = self._request("GET", "routes", self._read_token)
         update_catalog = self._request("GET", "routes", self._update_token)
-        tasks = read_catalog.get("tasks")
-        update_tasks = update_catalog.get("tasks")
-        if not isinstance(tasks, dict) or "read_all" not in tasks:
-            raise ExternalReadError("vikunja_tasks_read_route_unavailable")
-        if not isinstance(update_tasks, dict) or "update" not in update_tasks:
-            raise ExternalReadError("vikunja_tasks_update_route_unavailable")
-        # Vikunja 2.8 /routes advertises available permission names, not the current
-        # token's granted permissions. It cannot prove exact least privilege.
-        raise ExternalReadError("vikunja_granted_scopes_not_provider_verifiable")
+        self._verify_routes(read_catalog, "read_all")
+        self._verify_routes(update_catalog, "update")
+        return {
+            "mode": self._token_mode,
+            "approval": "not-required",
+            "identity": "verified",
+            "url": "verified",
+            "least_privilege": "operator-provisioned-not-provider-attested",
+        }
 
     def get_task(self, task_id: int) -> dict[str, Any]:
         return self._request("GET", f"tasks/{task_id}", self._read_token)
@@ -953,6 +1049,33 @@ def _calendar_from_env() -> tuple[GoogleCalendarClient, str, str]:
     )
 
 
+def _vikunja_from_env() -> VikunjaClient:
+    mode = _required_env("VIKUNJA_TOKEN_MODE")
+    common = {
+        "expected_identity_fingerprint": _required_env("VIKUNJA_IDENTITY_SHA256"),
+        "expected_url_fingerprint": _required_env("VIKUNJA_URL_SHA256"),
+    }
+    if mode == "approved_full_access":
+        token = _required_env("VIKUNJA_FULL_ACCESS_TOKEN")
+        return VikunjaClient(
+            _required_env("VIKUNJA_URL"),
+            token,
+            token,
+            token_mode=mode,
+            full_access_approval_id=_required_env("VIKUNJA_FULL_ACCESS_APPROVAL_ID"),
+            **common,
+        )
+    if mode == "separate_narrow":
+        return VikunjaClient(
+            _required_env("VIKUNJA_URL"),
+            _required_env("VIKUNJA_TASK_READ_TOKEN"),
+            _required_env("VIKUNJA_TASK_UPDATE_TOKEN"),
+            token_mode=mode,
+            **common,
+        )
+    raise ContractError("vikunja_token_mode_invalid")
+
+
 def _execute_clients_from_env() -> tuple[
     GoogleCalendarClient, VikunjaClient, DiscordAuthorizationResolver, str, str
 ]:
@@ -974,11 +1097,7 @@ def _execute_clients_from_env() -> tuple[
         expected_user_id=_required_env("DISCORD_SASCHA_USER_ID"),
         case_tasks=case_tasks,
     )
-    vikunja = VikunjaClient(
-        _required_env("VIKUNJA_URL"),
-        _required_env("VIKUNJA_TASK_READ_TOKEN"),
-        _required_env("VIKUNJA_TASK_UPDATE_TOKEN"),
-    )
+    vikunja = _vikunja_from_env()
     return calendar, vikunja, authorization, account_fingerprint, calendar_fingerprint
 
 
