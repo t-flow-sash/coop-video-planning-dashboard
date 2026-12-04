@@ -58,7 +58,11 @@ class FakeCalendar:
         self, expected_account_fingerprint: str, expected_calendar_fingerprint: str
     ) -> dict[str, str]:
         self.verify_calls += 1
-        return {"calendar_id": "primary", "timezone": "Europe/Berlin"}
+        return {
+            "calendar_id": "primary",
+            "timezone": "Europe/Berlin",
+            "identity_source": "tokeninfo",
+        }
 
     def insert(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]:
         self.insert_calls += 1
@@ -171,6 +175,141 @@ def handler(
     )
 
 
+def discord_message(**overrides: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "id": "789",
+        "channel_id": "456",
+        "author": {"id": "999"},
+        "timestamp": "2026-12-04T06:00:00+00:00",
+        "edited_timestamp": None,
+        "content": "/coop-termin case=coop-case-123 start=2026-11-02T14:15:00",
+    }
+    value.update(overrides)
+    return value
+
+
+def discord_resolver(
+    message: dict[str, Any] | None = None,
+    channel: dict[str, Any] | None = None,
+) -> Any:
+    return MODULE.DiscordAuthorizationResolver(
+        bot_token="secret",
+        expected_guild_id="123",
+        expected_channel_id="456",
+        expected_user_id="999",
+        case_tasks={"coop-case-123": 42},
+        fetch_message=lambda channel_id, message_id: message or discord_message(),
+        fetch_channel=lambda channel_id: channel or {"id": "456", "guild_id": "123"},
+    )
+
+
+def test_discord_rest_uses_constant_discord_user_agent_and_allows_live_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str, str | None]] = []
+
+    class Response:
+        def __init__(self, value: dict[str, Any]) -> None:
+            self.value = value
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, *args: Any) -> bytes:
+            return json.dumps(self.value).encode()
+
+    def discord(req: Any, timeout: int) -> Response:
+        user_agent = req.get_header("User-agent")
+        calls.append((req.get_method(), req.full_url, user_agent))
+        if user_agent != MODULE.DISCORD_USER_AGENT:
+            raise MODULE.urllib.error.HTTPError(
+                req.full_url, 403, "Forbidden", {}, None
+            )
+        if req.full_url.endswith("/messages/789"):
+            return Response(discord_message())
+        if req.full_url.endswith("/channels/456"):
+            return Response({"id": "456", "guild_id": "123", "type": 0})
+        raise AssertionError("unexpected Discord endpoint")
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", discord)
+    without_user_agent = MODULE.urllib.request.Request(
+        "https://discord.com/api/v10/channels/456/messages/789",
+        headers={"Authorization": "Bot secret", "Accept": "application/json"},
+    )
+    with pytest.raises(MODULE.urllib.error.HTTPError) as forbidden:
+        MODULE.urllib.request.urlopen(without_user_agent, timeout=30)
+    assert forbidden.value.code == 403
+    calls.clear()
+    resolver = MODULE.DiscordAuthorizationResolver(
+        bot_token="secret",
+        expected_guild_id="123",
+        expected_channel_id="456",
+        expected_user_id="999",
+        case_tasks={"coop-case-123": 42},
+    )
+
+    assert resolver.resolve(request()["authorization"]).case_id == "coop-case-123"
+    assert calls == [
+        (
+            "GET",
+            "https://discord.com/api/v10/channels/456/messages/789",
+            MODULE.DISCORD_USER_AGENT,
+        ),
+        (
+            "GET",
+            "https://discord.com/api/v10/channels/456",
+            MODULE.DISCORD_USER_AGENT,
+        ),
+    ]
+    assert MODULE.DISCORD_USER_AGENT.startswith("DiscordBot (")
+    assert "secret" not in MODULE.DISCORD_USER_AGENT
+
+
+def test_discord_message_without_guild_is_bound_by_verified_channel_get() -> None:
+    assert (
+        discord_resolver().resolve(request()["authorization"]).case_id
+        == "coop-case-123"
+    )
+
+
+@pytest.mark.parametrize(
+    ("channel", "reason"),
+    [
+        ({"id": "455", "guild_id": "123", "type": 0}, "discord_channel_mismatch"),
+        ({"id": "456", "guild_id": "122", "type": 0}, "discord_guild_mismatch"),
+        ({"id": "456", "guild_id": "123", "type": 1}, "discord_guild_mismatch"),
+    ],
+)
+def test_discord_channel_binding_fails_closed(
+    channel: dict[str, Any], reason: str
+) -> None:
+    with pytest.raises(MODULE.ContractError, match=reason):
+        discord_resolver(channel=channel).resolve(request()["authorization"])
+
+
+def test_discord_transport_rejects_all_other_endpoints_before_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolver = discord_resolver()
+    network_calls = 0
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        nonlocal network_calls
+        network_calls += 1
+        raise AssertionError("network must not be reached")
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", forbidden)
+    for path in ("guilds/123", "channels/455", "channels/456/messages", "users/@me"):
+        with pytest.raises(MODULE.ContractError, match="discord_operation_forbidden"):
+            resolver._discord_request("GET", path)
+    with pytest.raises(MODULE.ContractError, match="discord_operation_forbidden"):
+        resolver._discord_request("POST", "channels/456")
+    assert network_calls == 0
+
+
 def test_discord_resolver_accepts_only_immutable_canonical_bound_command() -> None:
     message = {
         "id": "789",
@@ -188,6 +327,7 @@ def test_discord_resolver_accepts_only_immutable_canonical_bound_command() -> No
         expected_user_id="999",
         case_tasks={"coop-case-123": 42},
         fetch_message=lambda channel, message_id: message,
+        fetch_channel=lambda channel: {"id": "456", "guild_id": "123"},
     )
 
     proof = resolver.resolve(request()["authorization"])
@@ -233,6 +373,7 @@ def test_discord_resolver_fails_closed_for_untrusted_message(
         expected_user_id="999",
         case_tasks={"coop-case-123": 42},
         fetch_message=lambda channel, message_id: message,
+        fetch_channel=lambda channel: {"id": "456", "guild_id": "123"},
     )
     with pytest.raises(MODULE.ContractError, match=reason):
         resolver.resolve(request()["authorization"])
@@ -249,6 +390,7 @@ def test_discord_message_not_found_fails_closed() -> None:
         expected_user_id="999",
         case_tasks={"coop-case-123": 42},
         fetch_message=missing,
+        fetch_channel=lambda channel: {"id": "456", "guild_id": "123"},
     )
     with pytest.raises(MODULE.ContractError, match="discord_message_not_found"):
         resolver.resolve(request()["authorization"])
@@ -780,6 +922,204 @@ def test_google_token_scope_and_identity_are_provider_verified() -> None:
         },
     )
     assert metadata["calendar_write"] == "verified"
+    assert metadata["identity_source"] == "tokeninfo"
+
+
+def test_google_identity_falls_back_to_gmail_profile_with_same_access_token() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "same-access-token"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly"
+    }
+    profile_tokens: list[str] = []
+
+    def profile(token: str) -> dict[str, Any]:
+        profile_tokens.append(token)
+        return {"emailAddress": "sascha@example.invalid"}
+
+    provider._gmail_profile_loader = profile
+
+    metadata = provider.verify_grant(
+        hashlib_sha256("sascha@example.invalid"),
+        {
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/gmail.readonly",
+        },
+    )
+
+    assert metadata == {
+        "calendar_write": "verified",
+        "account": "verified",
+        "scopes": "verified",
+        "identity_source": "gmail_profile",
+    }
+    assert profile_tokens == ["same-access-token"]
+
+
+@pytest.mark.parametrize(
+    ("profile", "reason"),
+    [
+        ({"emailAddress": "other@example.invalid"}, "google_account_identity_mismatch"),
+        ({}, "google_gmail_profile_email_missing"),
+    ],
+)
+def test_google_gmail_profile_fallback_fails_closed(
+    profile: dict[str, Any], reason: str
+) -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "access-secret"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly"
+    }
+    provider._gmail_profile_loader = lambda token: profile
+
+    with pytest.raises(MODULE.ExternalReadError, match=reason) as error:
+        provider.verify_grant(
+            hashlib_sha256("sascha@example.invalid"),
+            {
+                "https://www.googleapis.com/auth/calendar",
+                "https://www.googleapis.com/auth/gmail.readonly",
+            },
+        )
+    assert "access-secret" not in str(error.value)
+
+
+def test_google_gmail_profile_failure_blocks_without_secret_leak() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "access-secret"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly"
+    }
+
+    def failed(token: str) -> dict[str, Any]:
+        raise MODULE.ExternalReadError("google_gmail_profile_failed")
+
+    provider._gmail_profile_loader = failed
+    with pytest.raises(
+        MODULE.ExternalReadError, match="google_gmail_profile_failed"
+    ) as error:
+        provider.verify_grant(
+            hashlib_sha256("sascha@example.invalid"),
+            {
+                "https://www.googleapis.com/auth/calendar",
+                "https://www.googleapis.com/auth/gmail.readonly",
+            },
+        )
+    assert "access-secret" not in str(error.value)
+
+
+def test_google_tokeninfo_identity_mismatch_never_uses_fallback() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "access"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly",
+        "email": "other@example.invalid",
+    }
+    fallback_calls = 0
+
+    def forbidden_fallback(token: str) -> dict[str, Any]:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        raise AssertionError("mismatched tokeninfo identity must not fall back")
+
+    provider._gmail_profile_loader = forbidden_fallback
+    with pytest.raises(
+        MODULE.ExternalReadError, match="google_account_identity_mismatch"
+    ):
+        provider.verify_grant(
+            hashlib_sha256("sascha@example.invalid"),
+            {
+                "https://www.googleapis.com/auth/calendar",
+                "https://www.googleapis.com/auth/gmail.readonly",
+            },
+        )
+    assert fallback_calls == 0
+
+
+def test_google_fallback_requires_gmail_profile_scope_capability() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "access"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar"
+    }
+    provider._gmail_profile_loader = lambda token: {
+        "emailAddress": "sascha@example.invalid"
+    }
+    with pytest.raises(
+        MODULE.ExternalReadError, match="google_gmail_profile_scope_missing"
+    ):
+        provider.verify_grant(
+            hashlib_sha256("sascha@example.invalid"),
+            {"https://www.googleapis.com/auth/calendar"},
+        )
+
+
+def test_google_gmail_profile_transport_is_exact_read_only_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str, str | None]] = []
+
+    class Response:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, *args: Any) -> bytes:
+            return b'{"emailAddress":"sascha@example.invalid"}'
+
+    def urlopen(req: Any, timeout: int) -> Response:
+        calls.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+        return Response()
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", urlopen)
+    assert MODULE.OAuthTokenProvider._load_gmail_profile("same-token") == {
+        "emailAddress": "sascha@example.invalid"
+    }
+    assert calls == [
+        (
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            "Bearer same-token",
+        )
+    ]
+
+
+def test_google_identity_fallback_still_requires_primary_berlin_calendar() -> None:
+    provider = MODULE.OAuthTokenProvider("client", "secret", "refresh")
+    provider._access_token = "same-token"
+    provider._token_info_loader = lambda token: {
+        "scope": "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly"
+    }
+    provider._gmail_profile_loader = lambda token: {
+        "emailAddress": "sascha@example.invalid"
+    }
+    client = MODULE.GoogleCalendarClient(
+        provider,
+        {
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/gmail.readonly",
+        },
+    )
+    calendar_reads: list[tuple[str, str]] = []
+
+    def calendar(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        calendar_reads.append((method, path))
+        return {"id": "sascha@example.invalid", "timeZone": "Europe/Berlin"}
+
+    client._request = calendar
+    result = client.verify_credentials(
+        hashlib_sha256("sascha@example.invalid"),
+        hashlib_sha256("sascha@example.invalid"),
+    )
+
+    assert result == {
+        "calendar_id": "primary",
+        "timezone": "Europe/Berlin",
+        "identity_source": "gmail_profile",
+    }
+    assert calendar_reads == [("GET", "users/me/calendarList/primary")]
 
 
 def test_google_scope_gate_rejects_missing_calendar_write_or_wrong_identity() -> None:

@@ -40,6 +40,16 @@ GOOGLE_CALENDAR_WRITE_SCOPES = {
     "https://www.googleapis.com/auth/calendar",
     "https://www.googleapis.com/auth/calendar.events",
 }
+GOOGLE_GMAIL_PROFILE_SCOPES = {
+    "https://mail.google.com/",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.metadata",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.readonly",
+}
+DISCORD_USER_AGENT = (
+    "DiscordBot (https://github.com/t-flow-sash/coop-video-planning-dashboard, 1.0)"
+)
 VIKUNJA_TOKEN_MODES = {"separate_narrow", "approved_full_access"}
 VIKUNJA_FULL_ACCESS_APPROVAL_ID = "1578463495840595970"
 VIKUNJA_CREATE_APPROVAL_ID = "1578472313781878958"
@@ -332,6 +342,7 @@ class DiscordAuthorizationResolver:
         expected_user_id: str,
         case_tasks: dict[str, int | dict[str, Any]],
         fetch_message: Callable[[str, str], dict[str, Any]] | None = None,
+        fetch_channel: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         values = (bot_token, expected_guild_id, expected_channel_id, expected_user_id)
         if not all(values):
@@ -394,30 +405,50 @@ class DiscordAuthorizationResolver:
         self._channel_id = expected_channel_id
         self._user_id = expected_user_id
         self._case_tasks = normalized
-        self._fetch_message = fetch_message or self._discord_get
+        self._fetch_message = fetch_message or self._fetch_discord_message
+        self._fetch_channel = fetch_channel or self._fetch_discord_channel
 
-    def _discord_get(self, channel_id: str, message_id: str) -> dict[str, Any]:
-        quoted_channel = urllib.parse.quote(channel_id, safe="")
-        quoted_message = urllib.parse.quote(message_id, safe="")
+    def _discord_request(self, method: str, path: str) -> dict[str, Any]:
+        message_path = re.fullmatch(
+            rf"channels/{re.escape(self._channel_id)}/messages/([0-9]{{1,20}})", path
+        )
+        channel_path = path == f"channels/{self._channel_id}"
+        if method != "GET" or (message_path is None and not channel_path):
+            raise ContractError("discord_operation_forbidden")
         request = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{quoted_channel}/messages/{quoted_message}",
+            f"https://discord.com/api/v10/{path}",
+            method=method,
             headers={
                 "Authorization": f"Bot {self._bot_token}",
                 "Accept": "application/json",
+                "User-Agent": DISCORD_USER_AGENT,
             },
         )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 value = json.load(response)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            if exc.code == 404 and message_path is not None:
                 raise NotFoundError("discord_message_not_found") from exc
-            raise ExternalReadError("discord_message_read_failed") from exc
+            raise ExternalReadError("discord_read_failed") from exc
         except (OSError, ValueError) as exc:
-            raise ExternalReadError("discord_message_read_failed") from exc
+            raise ExternalReadError("discord_read_failed") from exc
         if not isinstance(value, dict):
-            raise ExternalReadError("discord_message_response_invalid")
+            raise ExternalReadError("discord_response_invalid")
         return value
+
+    def _fetch_discord_message(
+        self, channel_id: str, message_id: str
+    ) -> dict[str, Any]:
+        quoted_channel = urllib.parse.quote(channel_id, safe="")
+        quoted_message = urllib.parse.quote(message_id, safe="")
+        return self._discord_request(
+            "GET", f"channels/{quoted_channel}/messages/{quoted_message}"
+        )
+
+    def _fetch_discord_channel(self, channel_id: str) -> dict[str, Any]:
+        quoted_channel = urllib.parse.quote(channel_id, safe="")
+        return self._discord_request("GET", f"channels/{quoted_channel}")
 
     def resolve(self, reference: dict[str, Any]) -> AuthorizationProof:
         if not isinstance(reference, dict):
@@ -440,7 +471,8 @@ class DiscordAuthorizationResolver:
             raise ContractError("discord_message_not_found") from exc
         if message.get("id") != message_id:
             raise ContractError("discord_message_id_mismatch")
-        if message.get("guild_id") != self._guild_id:
+        message_guild_id = message.get("guild_id")
+        if message_guild_id is not None and message_guild_id != self._guild_id:
             raise ContractError("discord_guild_mismatch")
         if message.get("channel_id") != self._channel_id:
             raise ContractError("discord_channel_mismatch")
@@ -462,6 +494,11 @@ class DiscordAuthorizationResolver:
         match = COMMAND_RE.fullmatch(content) if isinstance(content, str) else None
         if match is None:
             raise ContractError("canonical_command_required")
+        channel = self._fetch_channel(self._channel_id)
+        if channel.get("id") != self._channel_id:
+            raise ContractError("discord_channel_mismatch")
+        if channel.get("guild_id") != self._guild_id or channel.get("type") in {1, 3}:
+            raise ContractError("discord_guild_mismatch")
         case_id = match.group("case")
         mapping = self._case_tasks.get(case_id)
         if mapping is None:
@@ -546,10 +583,14 @@ class CoopDueDateHandler:
             calendar_contract = self.calendar.verify_credentials(
                 self.calendar_account_fingerprint, self.calendar_id_fingerprint
             )
-            if calendar_contract != {
-                "calendar_id": "primary",
-                "timezone": "Europe/Berlin",
-            }:
+            if (
+                calendar_contract.get("calendar_id") != "primary"
+                or calendar_contract.get("timezone") != "Europe/Berlin"
+                or calendar_contract.get("identity_source")
+                not in {"tokeninfo", "gmail_profile"}
+                or set(calendar_contract)
+                != {"calendar_id", "timezone", "identity_source"}
+            ):
                 raise ExternalReadError("calendar_credential_contract_mismatch")
             self.vikunja.verify_credentials()
         except ExternalReadError as exc:
@@ -776,6 +817,9 @@ class OAuthTokenProvider:
         self._refresh_token = refresh_token
         self._access_token: str | None = None
         self._token_info_loader: Callable[[str], dict[str, Any]] = self._load_token_info
+        self._gmail_profile_loader: Callable[[str], dict[str, Any]] = (
+            self._load_gmail_profile
+        )
 
     def access_token(self) -> str:
         if self._access_token is not None:
@@ -821,21 +865,53 @@ class OAuthTokenProvider:
             raise ExternalReadError("google_tokeninfo_invalid")
         return value
 
+    @staticmethod
+    def _load_gmail_profile(token: str) -> dict[str, Any]:
+        request = urllib.request.Request(
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                value = json.load(response)
+        except (OSError, ValueError, urllib.error.HTTPError) as exc:
+            raise ExternalReadError("google_gmail_profile_failed") from exc
+        if not isinstance(value, dict):
+            raise ExternalReadError("google_gmail_profile_invalid")
+        return value
+
     def verify_grant(
         self, expected_identity_fingerprint: str, allowed_scopes: set[str]
     ) -> dict[str, str]:
         if not SHA256_RE.fullmatch(expected_identity_fingerprint):
             raise ContractError("google_account_fingerprint_invalid")
-        metadata = self._token_info_loader(self.access_token())
+        access_token = self.access_token()
+        metadata = self._token_info_loader(access_token)
         scope_value = metadata.get("scope")
-        email = metadata.get("email")
-        if not isinstance(scope_value, str) or not isinstance(email, str):
+        if not isinstance(scope_value, str):
             raise ExternalReadError("google_grant_metadata_incomplete")
         granted = set(scope_value.split())
         if not (granted & GOOGLE_CALENDAR_WRITE_SCOPES):
             raise ExternalReadError("google_calendar_write_scope_missing")
+        if not (granted & GOOGLE_GMAIL_PROFILE_SCOPES):
+            raise ExternalReadError("google_gmail_profile_scope_missing")
         if not granted <= allowed_scopes:
             raise ExternalReadError("google_oauth_scope_not_approved")
+        if "email" in metadata:
+            email = metadata["email"]
+            if not isinstance(email, str) or not email.strip():
+                raise ExternalReadError("google_tokeninfo_email_invalid")
+            identity_source = "tokeninfo"
+        else:
+            profile = self._gmail_profile_loader(access_token)
+            email = profile.get("emailAddress")
+            if not isinstance(email, str) or not email.strip():
+                raise ExternalReadError("google_gmail_profile_email_missing")
+            identity_source = "gmail_profile"
         fingerprint = hashlib.sha256(email.strip().casefold().encode()).hexdigest()
         if fingerprint != expected_identity_fingerprint:
             raise ExternalReadError("google_account_identity_mismatch")
@@ -843,6 +919,7 @@ class OAuthTokenProvider:
             "calendar_write": "verified",
             "account": "verified",
             "scopes": "verified",
+            "identity_source": identity_source,
         }
 
 
@@ -900,7 +977,9 @@ class GoogleCalendarClient:
     def verify_credentials(
         self, expected_account_fingerprint: str, expected_calendar_fingerprint: str
     ) -> dict[str, str]:
-        self._tokens.verify_grant(expected_account_fingerprint, self._allowed_scopes)
+        grant = self._tokens.verify_grant(
+            expected_account_fingerprint, self._allowed_scopes
+        )
         value = self._request("GET", "users/me/calendarList/primary")
         calendar_id = value.get("id")
         timezone = value.get("timeZone")
@@ -913,7 +992,11 @@ class GoogleCalendarClient:
             raise ExternalReadError("primary_calendar_identity_mismatch")
         if timezone != "Europe/Berlin":
             raise ExternalReadError("primary_calendar_timezone_mismatch")
-        return {"calendar_id": CALENDAR_ID, "timezone": timezone}
+        return {
+            "calendar_id": CALENDAR_ID,
+            "timezone": timezone,
+            "identity_source": grant["identity_source"],
+        }
 
     def insert(self, event_id: str, body: dict[str, Any]) -> dict[str, Any]:
         if body.get("id") != event_id:
