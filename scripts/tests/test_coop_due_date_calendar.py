@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -897,6 +898,7 @@ def test_vikunja_search_paginates_before_reusing_or_creating(tmp_path: Path) -> 
                     {
                         **trusted_task(1000 + number),
                         "title": f"unrelated {number}",
+                        "description": f"unrelated description {number}",
                     }
                     for number in range(50)
                 ]
@@ -1092,6 +1094,274 @@ def test_vikunja_create_readback_failure_is_review(tmp_path: Path) -> None:
         MODULE.ExternalReviewError, match="vikunja_created_task_readback_unavailable"
     ):
         client.resolve_task(unmapped_proof())
+
+
+def claim_state_path(claim_dir: Path, proof: Any | None = None) -> Path:
+    import hashlib
+
+    value = proof or unmapped_proof()
+    key = hashlib.sha256(
+        f"{value.project_id}\0{value.case_id}\0{value.source_url}".encode()
+    ).hexdigest()
+    return claim_dir / f"{key}.claim.json"
+
+
+def test_vikunja_delayed_visibility_across_two_runs_dispatches_create_once(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    created = trusted_task()
+    creates = 0
+    visible = False
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        nonlocal creates
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return [copy.deepcopy(created)] if visible else []
+        if method == "PUT" and path == "projects/7/tasks":
+            creates += 1
+            raise MODULE.ExternalWriteError("lost_ack")
+        if method == "GET" and path == "tasks/42":
+            return copy.deepcopy(created)
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_task_create_write_uncertain"
+    ):
+        client.resolve_task(unmapped_proof())
+
+    state_path = claim_state_path(tmp_path)
+    first_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert first_state["status"] == "WRITE_UNCERTAIN"
+    assert first_state["case_id"] == "coop-case-123"
+    assert first_state["project_id"] == 7
+    assert first_state["dispatch"]["method"] == "PUT"
+    assert "token" not in json.dumps(first_state).casefold()
+
+    visible = True
+    assert client.resolve_task(unmapped_proof())["id"] == 42
+    assert creates == 1
+    assert json.loads(state_path.read_text(encoding="utf-8")) == {
+        **first_state,
+        "status": "RESOLVED",
+        "task_id": 42,
+    }
+
+
+def test_vikunja_requested_task_id_must_equal_get_readback_id(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    proof = MODULE.AuthorizationProof(**{**unmapped_proof().__dict__, "task_id": 42})
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return [trusted_task(42)]
+        if method == "GET" and path == "tasks/42":
+            return trusted_task(99)
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_task_id_readback_mismatch"
+    ):
+        client.resolve_task(proof)
+
+
+def test_vikunja_created_task_id_must_equal_get_readback_id(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return []
+        if method == "PUT" and path == "projects/7/tasks":
+            return trusted_task(42)
+        if method == "GET" and path == "tasks/42":
+            return trusted_task(99)
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_created_task_id_readback_mismatch"
+    ):
+        client.resolve_task(unmapped_proof())
+    assert (
+        json.loads(claim_state_path(tmp_path).read_text(encoding="utf-8"))["status"]
+        == "WRITE_UNCERTAIN"
+    )
+
+
+def test_vikunja_exact_plus_contradictory_candidate_blocks_reuse(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    contradictory = {
+        **trusted_task(43),
+        "project_id": 99,
+        "title": "Conflicting title",
+        "description": (
+            "Coop-Case-ID: other-case\nPartner: Other Brand\n"
+            "Source: https://coop.invalid/cases/123"
+        ),
+    }
+    reads = 0
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        nonlocal reads
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return [trusted_task(42), contradictory]
+        if method == "GET" and path.startswith("tasks/"):
+            reads += 1
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_task_matches_inconsistent"
+    ):
+        client.resolve_task(unmapped_proof())
+    assert reads == 0
+
+
+def test_vikunja_resolved_claim_still_blocks_new_contradictory_candidate(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    tasks = [trusted_task(42)]
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return copy.deepcopy(tasks)
+        if method == "GET" and path == "tasks/42":
+            return trusted_task(42)
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    assert client.resolve_task(unmapped_proof())["id"] == 42
+    tasks.append(
+        {
+            **trusted_task(43),
+            "title": "Conflicting title",
+            "description": "Coop-Case-ID: coop-case-123\nPartner: Other\nSource: other",
+        }
+    )
+
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_task_matches_inconsistent"
+    ):
+        client.resolve_task(unmapped_proof())
+
+
+def test_vikunja_claim_state_corruption_and_wrong_mode_fail_closed(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    state_path = claim_state_path(tmp_path)
+    state_path.write_text("not-json", encoding="utf-8")
+    state_path.chmod(0o600)
+
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_create_claim_corrupt"
+    ):
+        client.resolve_task(unmapped_proof())
+
+    state_path.write_text("{}", encoding="utf-8")
+    state_path.chmod(0o644)
+    with pytest.raises(MODULE.ContractError, match="vikunja_create_claim_file_invalid"):
+        client.resolve_task(unmapped_proof())
+
+
+def test_vikunja_claim_state_is_atomically_replaced_and_owner_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    tasks: dict[int, dict[str, Any]] = {}
+    replacements: list[tuple[str, str]] = []
+    real_replace = MODULE.os.replace
+
+    def tracked_replace(source: str | Path, destination: str | Path) -> None:
+        replacements.append((str(source), str(destination)))
+        real_replace(source, destination)
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return list(tasks.values())
+        if method == "PUT" and path == "projects/7/tasks":
+            tasks[42] = {**trusted_task(), **kwargs["body"]}
+            return copy.deepcopy(tasks[42])
+        if method == "GET" and path == "tasks/42":
+            return copy.deepcopy(tasks[42])
+        raise AssertionError((method, path, kwargs))
+
+    monkeypatch.setattr(MODULE.os, "replace", tracked_replace)
+    client._request = request_stub
+    assert client.resolve_task(unmapped_proof())["id"] == 42
+
+    state_path = claim_state_path(tmp_path)
+    assert replacements
+    assert all(destination == str(state_path) for _, destination in replacements)
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_vikunja_parallel_uncertain_runs_never_dispatch_second_create(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    creates = 0
+    lock = threading.Lock()
+    outcomes: list[str] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        nonlocal creates
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return []
+        if method == "PUT" and path == "projects/7/tasks":
+            with lock:
+                creates += 1
+            raise MODULE.ExternalWriteError("lost_ack")
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+
+    def run() -> None:
+        try:
+            client.resolve_task(unmapped_proof())
+        except MODULE.ExternalReviewError as error:
+            outcomes.append(str(error))
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+
+    assert creates == 1
+    assert outcomes == [
+        "vikunja_task_create_write_uncertain",
+        "vikunja_task_create_write_uncertain",
+    ]
 
 
 @pytest.mark.parametrize(

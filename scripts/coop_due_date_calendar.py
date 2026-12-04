@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import sys
+import time as time_module
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -42,6 +43,7 @@ GOOGLE_CALENDAR_WRITE_SCOPES = {
 VIKUNJA_TOKEN_MODES = {"separate_narrow", "approved_full_access"}
 VIKUNJA_FULL_ACCESS_APPROVAL_ID = "1578463495840595970"
 VIKUNJA_CREATE_APPROVAL_ID = "1578472313781878958"
+VIKUNJA_RECONCILE_BACKOFF_SECONDS = (0.0, 0.05, 0.1)
 
 
 class ContractError(ValueError):
@@ -1141,6 +1143,8 @@ class VikunjaClient:
         value = self._request("GET", f"tasks/{task_id}", self._read_token)
         if not isinstance(value, dict):
             raise ExternalReadError("vikunja_task_response_invalid")
+        if value.get("id") != task_id:
+            raise ExternalReadError("vikunja_task_id_readback_mismatch")
         return value
 
     @staticmethod
@@ -1163,6 +1167,24 @@ class VikunjaClient:
             and self._normalize_identity(str(task.get("description", "")))
             == self._normalize_identity(self._task_description(proof))
         )
+
+    def _task_is_partial_or_contradictory(
+        self, task: dict[str, Any], proof: AuthorizationProof
+    ) -> bool:
+        title_matches = self._normalize_identity(str(task.get("title", ""))) == (
+            self._normalize_identity(proof.title)
+        )
+        candidate_lines = {
+            self._normalize_identity(line)
+            for line in str(task.get("description", "")).splitlines()
+            if line.strip()
+        }
+        expected_lines = {
+            self._normalize_identity(f"Coop-Case-ID: {proof.case_id}"),
+            self._normalize_identity(f"Partner: {proof.partner}"),
+            self._normalize_identity(f"Source: {proof.source_url}"),
+        }
+        return title_matches or bool(candidate_lines & expected_lines)
 
     def _search_tasks(self, proof: AuthorizationProof) -> list[dict[str, Any]]:
         if proof.project_id <= 0 or not all(
@@ -1202,7 +1224,13 @@ class VikunjaClient:
         matches = [task for task in candidates if self._task_matches(task, proof)]
         if len(matches) > 1:
             raise ExternalReviewError("vikunja_task_matches_ambiguous")
-        if candidates and len(matches) != 1:
+        contradictory = [
+            task
+            for task in candidates
+            if not self._task_matches(task, proof)
+            and self._task_is_partial_or_contradictory(task, proof)
+        ]
+        if contradictory:
             raise ExternalReviewError("vikunja_task_matches_inconsistent")
         if not matches and proof.task_id > 0:
             raise ExternalReviewError("vikunja_trusted_task_id_missing")
@@ -1211,8 +1239,10 @@ class VikunjaClient:
         return matches[0] if matches else None
 
     def _verify_created_task(
-        self, task: dict[str, Any], proof: AuthorizationProof
+        self, task: dict[str, Any], proof: AuthorizationProof, expected_task_id: int
     ) -> dict[str, Any]:
+        if task.get("id") != expected_task_id:
+            raise ExternalReviewError("vikunja_created_task_id_readback_mismatch")
         if (
             not self._task_matches(task, proof)
             or not isinstance(task.get("id"), int)
@@ -1223,11 +1253,140 @@ class VikunjaClient:
             raise ExternalReviewError("vikunja_created_task_readback_mismatch")
         return task
 
+    @staticmethod
+    def _claim_paths(claim_dir: Path, claim_key: str) -> tuple[Path, Path]:
+        return (
+            claim_dir / f"{claim_key}.lock",
+            claim_dir / f"{claim_key}.claim.json",
+        )
+
+    @staticmethod
+    def _claim_state(
+        proof: AuthorizationProof,
+        claim_key: str,
+        *,
+        status: str,
+        task_id: int | None = None,
+    ) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "version": 1,
+            "status": status,
+            "dedupe_key": claim_key,
+            "case_id": proof.case_id,
+            "project_id": proof.project_id,
+            "dispatch": {
+                "method": "PUT",
+                "path": f"projects/{proof.project_id}/tasks",
+                "approval_id": VIKUNJA_CREATE_APPROVAL_ID,
+            },
+        }
+        if task_id is not None:
+            state["task_id"] = task_id
+        return state
+
+    @staticmethod
+    def _write_claim_state(path: Path, state: dict[str, Any]) -> None:
+        payload = (
+            json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode()
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{time_module.monotonic_ns()}.tmp"
+        )
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(temporary, flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            written = 0
+            while written < len(payload):
+                written += os.write(descriptor, payload[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _read_claim_state(
+        path: Path, expected: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        try:
+            path_stat = path.lstat()
+        except FileNotFoundError:
+            return None
+        if (
+            not stat.S_ISREG(path_stat.st_mode)
+            or path_stat.st_uid != os.geteuid()
+            or stat.S_IMODE(path_stat.st_mode) != 0o600
+        ):
+            raise ContractError("vikunja_create_claim_file_invalid")
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ExternalReviewError("vikunja_create_claim_corrupt") from error
+        if (
+            not isinstance(value, dict)
+            or value.get("version") != 1
+            or value.get("status") not in {"WRITE_UNCERTAIN", "RESOLVED"}
+            or any(
+                value.get(key) != expected[key] for key in expected if key != "status"
+            )
+            or set(value) - (set(expected) | {"task_id"})
+        ):
+            raise ExternalReviewError("vikunja_create_claim_corrupt")
+        task_id = value.get("task_id")
+        if value["status"] == "RESOLVED":
+            if (
+                not isinstance(task_id, int)
+                or isinstance(task_id, bool)
+                or task_id <= 0
+            ):
+                raise ExternalReviewError("vikunja_create_claim_corrupt")
+        elif "task_id" in value:
+            raise ExternalReviewError("vikunja_create_claim_corrupt")
+        return value
+
+    def _verified_existing_task(
+        self, task_id: int, proof: AuthorizationProof
+    ) -> dict[str, Any]:
+        try:
+            readback = self.get_task(task_id)
+        except ExternalReadError as error:
+            if str(error) == "vikunja_task_id_readback_mismatch":
+                raise ExternalReviewError(str(error)) from error
+            raise ExternalReviewError(
+                "vikunja_existing_task_readback_unavailable"
+            ) from error
+        if not self._task_matches(readback, proof):
+            raise ExternalReviewError("vikunja_existing_task_readback_mismatch")
+        return readback
+
+    def _reconcile_uncertain_create(
+        self, proof: AuthorizationProof
+    ) -> dict[str, Any] | None:
+        for delay in VIKUNJA_RECONCILE_BACKOFF_SECONDS:
+            if delay:
+                time_module.sleep(delay)
+            match = self._select_match(proof)
+            if match is not None:
+                return self._verified_existing_task(cast(int, match["id"]), proof)
+        return None
+
     def resolve_task(self, proof: AuthorizationProof) -> dict[str, Any]:
         if self._claim_dir is None:
             match = self._select_match(proof)
             if match is not None:
-                return self.get_task(cast(int, match["id"]))
+                return self._verified_existing_task(cast(int, match["id"]), proof)
             raise ExternalReviewError("vikunja_create_claim_directory_missing")
         claim_dir_stat = self._claim_dir.lstat()
         if (
@@ -1239,7 +1398,7 @@ class VikunjaClient:
         claim_key = hashlib.sha256(
             f"{proof.project_id}\0{proof.case_id}\0{proof.source_url}".encode()
         ).hexdigest()
-        claim_path = self._claim_dir / f"{claim_key}.lock"
+        claim_path, state_path = self._claim_paths(self._claim_dir, claim_key)
         open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
         open_flags |= getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(claim_path, open_flags, 0o600)
@@ -1253,11 +1412,44 @@ class VikunjaClient:
             ):
                 raise ContractError("vikunja_create_claim_file_invalid")
             fcntl.flock(descriptor, fcntl.LOCK_EX)
+            uncertain_state = self._claim_state(
+                proof, claim_key, status="WRITE_UNCERTAIN"
+            )
+            claim_state = self._read_claim_state(state_path, uncertain_state)
+            if claim_state is not None:
+                if claim_state["status"] == "RESOLVED":
+                    match = self._select_match(proof)
+                    if match is None or match.get("id") != claim_state["task_id"]:
+                        raise ExternalReviewError(
+                            "vikunja_resolved_claim_task_mismatch"
+                        )
+                    return self._verified_existing_task(
+                        cast(int, claim_state["task_id"]), proof
+                    )
+                reconciled = self._reconcile_uncertain_create(proof)
+                if reconciled is None:
+                    raise ExternalReviewError("vikunja_task_create_write_uncertain")
+                self._write_claim_state(
+                    state_path,
+                    {
+                        **uncertain_state,
+                        "status": "RESOLVED",
+                        "task_id": cast(int, reconciled["id"]),
+                    },
+                )
+                return reconciled
+
             match = self._select_match(proof)
             if match is not None:
-                readback = self.get_task(cast(int, match["id"]))
-                if not self._task_matches(readback, proof):
-                    raise ExternalReviewError("vikunja_existing_task_readback_mismatch")
+                readback = self._verified_existing_task(cast(int, match["id"]), proof)
+                self._write_claim_state(
+                    state_path,
+                    {
+                        **uncertain_state,
+                        "status": "RESOLVED",
+                        "task_id": cast(int, readback["id"]),
+                    },
+                )
                 return readback
             if (
                 self._token_mode != "approved_full_access"
@@ -1266,6 +1458,9 @@ class VikunjaClient:
             ):
                 raise ExternalReviewError("vikunja_task_create_not_approved")
             body = {"title": proof.title, "description": self._task_description(proof)}
+            # This durable no-retry boundary precedes dispatch. Any crash or lost ACK
+            # from here can only reconcile or require review, never create again.
+            self._write_claim_state(state_path, uncertain_state)
             try:
                 created = self._request(
                     "PUT",
@@ -1275,12 +1470,20 @@ class VikunjaClient:
                     write=True,
                 )
             except ExternalWriteError as write_error:
-                reconciled = self._select_match(proof)
+                reconciled = self._reconcile_uncertain_create(proof)
                 if reconciled is None:
                     raise ExternalReviewError(
                         "vikunja_task_create_write_uncertain"
                     ) from write_error
-                created = reconciled
+                self._write_claim_state(
+                    state_path,
+                    {
+                        **uncertain_state,
+                        "status": "RESOLVED",
+                        "task_id": cast(int, reconciled["id"]),
+                    },
+                )
+                return reconciled
             if not isinstance(created, dict):
                 raise ExternalReviewError("vikunja_task_create_response_invalid")
             task_id = created.get("id")
@@ -1293,10 +1496,23 @@ class VikunjaClient:
             try:
                 readback = self.get_task(task_id)
             except ExternalReadError as read_error:
+                if str(read_error) == "vikunja_task_id_readback_mismatch":
+                    raise ExternalReviewError(
+                        "vikunja_created_task_id_readback_mismatch"
+                    ) from read_error
                 raise ExternalReviewError(
                     "vikunja_created_task_readback_unavailable"
                 ) from read_error
-            return self._verify_created_task(readback, proof)
+            verified = self._verify_created_task(readback, proof, task_id)
+            self._write_claim_state(
+                state_path,
+                {
+                    **uncertain_state,
+                    "status": "RESOLVED",
+                    "task_id": task_id,
+                },
+            )
+            return verified
         finally:
             os.close(descriptor)
 

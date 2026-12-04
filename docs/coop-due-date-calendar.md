@@ -100,11 +100,17 @@ beginnt.
 
 `COOP_VIKUNJA_CLAIM_DIR` muss ein persistentes, zwischen parallelen Runnern geteiltes
 Verzeichnis mit Mode `0700` sein. Pro Projekt/Fall/Quelle hält der Handler dort eine
-dauerhafte Mode-`0600`-Claim-Datei und einen exklusiven Lock über Suche, Create und
-Read-back. Nach Timeout/Lost-ACK wird unter demselben Lock **nicht** blind erneut
-erstellt, sondern die vollständige Suche wiederholt. Ein Treffer wird reconciled; kein
-Treffer endet in `REVIEW`. Dadurch erzeugen parallele oder wiederholte Läufe höchstens
-einen Task, sofern alle Writer dasselbe Claim-Verzeichnis verwenden.
+Mode-`0600`-Lockdatei und einen atomar ersetzten, dauerhaften Mode-`0600`-Claim. Noch vor
+dem Create-Dispatch wird darin `WRITE_UNCERTAIN` mit stabilem Dedupe-Key, Fall, Projekt
+und nicht geheimen Dispatch-Metadaten persistiert. Nach Timeout/Lost-ACK oder bei einem
+späteren Lauf wird unter demselben Lock **nicht** erneut erstellt, sondern mit begrenztem
+Backoff und jeweils vollständig paginierter Suche reconciled. Nur ein eindeutig
+konsistenter Treffer und ein `GET /tasks/{id}`, dessen Antwort-ID exakt der angefragten
+ID entspricht, dürfen den Claim atomar auf `RESOLVED` mit Task-ID setzen. Bei weiterhin
+unklarem Ausgang bleibt der Claim dauerhaft `WRITE_UNCERTAIN` und der Lauf endet in
+`REVIEW`; es gibt bewusst kein TTL oder automatisches Expiry-to-Create. Dadurch verwenden
+parallele und wiederholte Läufe denselben verifizierten Task oder blockieren, statt einen
+zweiten Create zu dispatchen.
 
 Für den anschließenden Due-Date-Write gilt weiterhin:
 
