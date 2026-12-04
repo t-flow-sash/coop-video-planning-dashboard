@@ -29,6 +29,11 @@ class FakeAuthorization:
             end=None,
             evidence_id="123/456/789",
             timestamp="2026-12-04T06:00:00+00:00",
+            project_id=7,
+            view_id=11,
+            title="Coop-Abgabe Example Brand",
+            partner="Example Brand",
+            source_url="https://coop.invalid/cases/123",
         )
 
     def resolve(self, reference: dict[str, Any]) -> Any:
@@ -91,8 +96,20 @@ class FakeCalendar:
 
 class FakeVikunja:
     def __init__(self) -> None:
-        self.task: dict[str, Any] = {"id": 42, "due_date": None}
+        self.task: dict[str, Any] = {
+            "id": 42,
+            "project_id": 7,
+            "title": "Coop-Abgabe Example Brand",
+            "description": (
+                "Coop-Case-ID: coop-case-123\nPartner: Example Brand\n"
+                "Source: https://coop.invalid/cases/123"
+            ),
+            "done": False,
+            "due_date": None,
+        }
         self.update_calls = 0
+        self.create_calls = 0
+        self.search_calls = 0
         self.verify_calls = 0
         self.fail_update = False
         self.lost_ack = False
@@ -103,6 +120,10 @@ class FakeVikunja:
 
     def get_task(self, task_id: int) -> dict[str, Any]:
         assert task_id == self.task["id"]
+        return copy.deepcopy(self.task)
+
+    def resolve_task(self, proof: Any) -> dict[str, Any]:
+        self.search_calls += 1
         return copy.deepcopy(self.task)
 
     def update_due(self, task_id: int, due_date: str) -> dict[str, Any]:
@@ -250,6 +271,34 @@ def test_payload_cannot_supply_or_override_vikunja_task_id() -> None:
     raw["vikunja_task_id"] = 77
     with pytest.raises(MODULE.ContractError, match="vikunja_task_id_payload_forbidden"):
         handler().run(raw)
+
+
+@pytest.mark.parametrize(
+    "field", ["project_id", "view_id", "title", "partner", "source_url"]
+)
+def test_payload_cannot_attest_trusted_case_mapping_fields(field: str) -> None:
+    raw = request()
+    raw[field] = "attacker-controlled"
+    with pytest.raises(MODULE.ContractError, match=f"{field}_payload_forbidden"):
+        handler().run(raw)
+
+
+def test_missing_or_incomplete_trusted_case_mapping_fails_closed() -> None:
+    with pytest.raises(MODULE.ContractError, match="case_task_mapping_invalid"):
+        MODULE.DiscordAuthorizationResolver(
+            bot_token="secret",
+            expected_guild_id="123",
+            expected_channel_id="456",
+            expected_user_id="999",
+            case_tasks={
+                "coop-case-123": {
+                    "project_id": 7,
+                    "title": "Coop-Abgabe Example Brand",
+                    "partner": "Example Brand",
+                }
+            },
+            fetch_message=lambda channel, message_id: {},
+        )
 
 
 def test_replayed_message_cannot_authorize_conflicting_payload() -> None:
@@ -548,6 +597,7 @@ def test_approved_full_access_mode_verifies_identity_without_claiming_minimal_sc
             "tasks": {
                 "read_all": {"path": "/tasks/{id}", "method": "GET"},
                 "update": {"path": "/tasks/{id}", "method": "POST"},
+                "create": {"path": "/projects/{id}/tasks", "method": "PUT"},
             }
         }
 
@@ -611,13 +661,17 @@ def test_vikunja_transport_rejects_every_non_due_date_operation_before_network(
 
 def test_vikunja_full_access_env_requires_explicit_mode_and_exact_approval(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    tmp_path.chmod(0o700)
     values = {
         "VIKUNJA_URL": "https://vikunja.invalid",
         "VIKUNJA_TOKEN_MODE": "approved_full_access",
         "VIKUNJA_FULL_ACCESS_TOKEN": "full-access-secret",
         "VIKUNJA_IDENTITY_SHA256": hashlib_sha256("42"),
         "VIKUNJA_URL_SHA256": hashlib_sha256("https://vikunja.invalid"),
+        "VIKUNJA_TASK_CREATE_APPROVAL_ID": "1578472313781878958",
+        "COOP_VIKUNJA_CLAIM_DIR": str(tmp_path),
     }
     for key, value in values.items():
         monkeypatch.setenv(key, value)
@@ -678,7 +732,7 @@ def test_approved_full_access_transport_uses_only_identity_routes_and_due_date_p
         if req.full_url.endswith("/user"):
             return Response({"id": 42})
         if req.full_url.endswith("/routes"):
-            return Response({"tasks": {"read_all": {}, "update": {}}})
+            return Response({"tasks": {"read_all": {}, "update": {}, "create": {}}})
         return Response({"id": 42, "due_date": "2030-01-01T00:00:00Z"})
 
     monkeypatch.setattr(MODULE.urllib.request, "urlopen", urlopen)
@@ -757,3 +811,356 @@ def hashlib_sha256(value: str) -> str:
     import hashlib
 
     return hashlib.sha256(value.strip().casefold().encode()).hexdigest()
+
+
+def unmapped_proof() -> Any:
+    return MODULE.AuthorizationProof(
+        case_id="coop-case-123",
+        task_id=0,
+        start="2026-11-02T14:15:00",
+        end=None,
+        evidence_id="123/456/789",
+        timestamp="2026-12-04T06:00:00+00:00",
+        project_id=7,
+        view_id=11,
+        title="Coop-Abgabe Example Brand",
+        partner="Example Brand",
+        source_url="https://coop.invalid/cases/123",
+    )
+
+
+def full_access_client(claim_dir: Path) -> Any:
+    return MODULE.VikunjaClient(
+        "https://vikunja.invalid",
+        "full-access-secret",
+        "full-access-secret",
+        token_mode="approved_full_access",
+        full_access_approval_id="1578463495840595970",
+        create_approval_id="1578472313781878958",
+        expected_identity_fingerprint=hashlib_sha256("42"),
+        expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+        claim_dir=claim_dir,
+        trusted_project_ids=frozenset({7}),
+    )
+
+
+def trusted_task(task_id: int = 42) -> dict[str, Any]:
+    return {
+        "id": task_id,
+        "project_id": 7,
+        "title": "Coop-Abgabe Example Brand",
+        "description": (
+            "Coop-Case-ID: coop-case-123\nPartner: Example Brand\n"
+            "Source: https://coop.invalid/cases/123"
+        ),
+        "done": False,
+        "due_date": None,
+    }
+
+
+def test_vikunja_existing_deduplicated_match_is_reused_without_create(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        calls.append((method, path, kwargs.get("body")))
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return [trusted_task()]
+        if method == "GET" and path == "tasks/42":
+            return trusted_task()
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    task = client.resolve_task(unmapped_proof())
+    assert task["id"] == 42
+    assert not [call for call in calls if call[0] == "PUT"]
+
+
+def test_vikunja_search_paginates_before_reusing_or_creating(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    requested_pages: list[int] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            page = int(path.split("&page=", 1)[1].split("&", 1)[0])
+            requested_pages.append(page)
+            if page == 1:
+                return [
+                    {
+                        **trusted_task(1000 + number),
+                        "title": f"unrelated {number}",
+                    }
+                    for number in range(50)
+                ]
+            return [trusted_task()]
+        if method == "GET" and path == "tasks/42":
+            return trusted_task()
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    task = client.resolve_task(unmapped_proof())
+    assert task["id"] == 42
+    assert 2 in requested_pages
+
+
+def test_vikunja_pinned_existing_task_missing_never_falls_through_to_create(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    writes = 0
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        nonlocal writes
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return []
+        writes += 1
+        raise AssertionError("a missing pinned task must not be recreated")
+
+    client._request = request_stub
+    proof = MODULE.AuthorizationProof(**{**unmapped_proof().__dict__, "task_id": 42})
+    with pytest.raises(MODULE.ExternalReviewError, match="trusted_task_id_missing"):
+        client.resolve_task(proof)
+    assert writes == 0
+
+
+def test_vikunja_no_match_creates_minimal_task_once_and_repetition_reuses_it(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    tasks: dict[int, dict[str, Any]] = {}
+    create_bodies: list[dict[str, Any]] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return list(tasks.values())
+        if method == "PUT" and path == "projects/7/tasks":
+            body = copy.deepcopy(kwargs["body"])
+            create_bodies.append(body)
+            tasks[42] = {
+                "id": 42,
+                "project_id": 7,
+                "done": False,
+                "due_date": None,
+                **body,
+            }
+            return copy.deepcopy(tasks[42])
+        if method == "GET" and path == "tasks/42":
+            return copy.deepcopy(tasks[42])
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    first = client.resolve_task(unmapped_proof())
+    second = client.resolve_task(unmapped_proof())
+
+    assert first["id"] == second["id"] == 42
+    assert create_bodies == [
+        {
+            "title": "Coop-Abgabe Example Brand",
+            "description": (
+                "Coop-Case-ID: coop-case-123\nPartner: Example Brand\n"
+                "Source: https://coop.invalid/cases/123"
+            ),
+        }
+    ]
+    assert "Interne Notiz" not in json.dumps(create_bodies)
+    assert "full-access-secret" not in json.dumps(create_bodies)
+
+
+def test_vikunja_multiple_or_inconsistent_matches_block_create(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    network_writes = 0
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        nonlocal network_writes
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return [trusted_task(42), trusted_task(43)]
+        network_writes += 1
+        raise AssertionError("must not write")
+
+    client._request = request_stub
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_task_matches_ambiguous"
+    ):
+        client.resolve_task(unmapped_proof())
+    assert network_writes == 0
+
+
+def test_vikunja_create_lost_ack_researches_and_parallel_runs_create_exactly_once(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    tasks: dict[int, dict[str, Any]] = {}
+    lock = threading.Lock()
+    creates = 0
+    results: list[int] = []
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        nonlocal creates
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            with lock:
+                return copy.deepcopy(list(tasks.values()))
+        if method == "PUT" and path == "projects/7/tasks":
+            with lock:
+                creates += 1
+                tasks[42] = {
+                    "id": 42,
+                    "project_id": 7,
+                    "done": False,
+                    "due_date": None,
+                    **kwargs["body"],
+                }
+            raise MODULE.ExternalWriteError("vikunja_write_failed")
+        if method == "GET" and path == "tasks/42":
+            with lock:
+                return copy.deepcopy(tasks[42])
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+
+    def run() -> None:
+        results.append(client.resolve_task(unmapped_proof())["id"])
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+
+    assert results == [42, 42]
+    assert creates == 1
+
+
+def test_vikunja_create_readback_mismatch_is_review(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return []
+        if method == "PUT":
+            return trusted_task()
+        if method == "GET" and path == "tasks/42":
+            return {**trusted_task(), "project_id": 99}
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_created_task_readback_mismatch"
+    ):
+        client.resolve_task(unmapped_proof())
+
+
+def test_vikunja_create_readback_failure_is_review(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+
+    def request_stub(
+        method: str, path: str, token: str, **kwargs: Any
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        if method == "GET" and path.startswith("projects/7/tasks?"):
+            return []
+        if method == "PUT":
+            return trusted_task()
+        if method == "GET" and path == "tasks/42":
+            raise MODULE.ExternalReadError("vikunja_read_failed")
+        raise AssertionError((method, path, kwargs))
+
+    client._request = request_stub
+    with pytest.raises(
+        MODULE.ExternalReviewError, match="vikunja_created_task_readback_unavailable"
+    ):
+        client.resolve_task(unmapped_proof())
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "projects/99/tasks?s=case&page=1&per_page=50", None),
+        ("PUT", "projects/99/tasks", {"title": "x", "description": "y"}),
+        (
+            "PUT",
+            "projects/7/tasks",
+            {"title": "x", "description": "y", "due_date": "x"},
+        ),
+        ("POST", "projects/7/tasks", {"title": "x", "description": "y"}),
+    ],
+)
+def test_vikunja_wrong_project_field_or_endpoint_is_blocked_before_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+) -> None:
+    tmp_path.chmod(0o700)
+    client = full_access_client(tmp_path)
+    calls = 0
+
+    def network(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("network must not be reached")
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", network)
+    with pytest.raises(MODULE.ContractError, match="vikunja_operation_forbidden"):
+        client._request(
+            method, path, client._update_token, body=body, write=method != "GET"
+        )
+    assert calls == 0
+
+
+def test_wrong_create_approval_is_blocked_before_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path.chmod(0o700)
+    client = MODULE.VikunjaClient(
+        "https://vikunja.invalid",
+        "full-access-secret",
+        "full-access-secret",
+        token_mode="approved_full_access",
+        full_access_approval_id="1578463495840595970",
+        create_approval_id="1578472313781878959",
+        expected_identity_fingerprint=hashlib_sha256("42"),
+        expected_url_fingerprint=hashlib_sha256("https://vikunja.invalid"),
+        claim_dir=tmp_path,
+        trusted_project_ids=frozenset({7}),
+    )
+    calls = 0
+
+    def network(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("network must not be reached")
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", network)
+    with pytest.raises(MODULE.ContractError, match="vikunja_operation_forbidden"):
+        client._request(
+            "PUT",
+            "projects/7/tasks",
+            client._update_token,
+            body={"title": "x", "description": "y"},
+            write=True,
+        )
+    assert calls == 0

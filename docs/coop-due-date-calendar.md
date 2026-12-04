@@ -36,9 +36,29 @@ fail closed abgelehnt. Zulässig ist exakt:
 
 Fall, Start und Ende im Arbeits-Payload müssen exakt dem live gelesenen Command
 entsprechen. Ein Replay derselben Nachricht ist nur für dieselbe Bindung idempotent;
-widersprüchliche Daten werden abgelehnt. Die Vikunja-Task-ID darf nicht im Payload
-stehen. Sie kommt aus einer separaten Mode-0600-JSON-Datei `COOP_CASE_TASK_MAP_FILE`,
-die Fall-ID auf Task-ID abbildet.
+widersprüchliche Daten werden abgelehnt. Projekt, View, Task-ID, Titel, Partner und
+Quellenlink dürfen nicht vom Arbeits-Payload attestiert werden. Sie kommen aus der
+separaten Mode-0600-JSON-Datei `COOP_CASE_TASK_MAP_FILE`. Ein optional im Payload
+vorhandenes `summary` muss exakt dem vertrauenswürdigen Titel entsprechen.
+
+Jeder Fall ist vollständig und fest gebunden; `task_id` ist nur bei einer bereits
+bekannten Zuordnung optional:
+
+```json
+{
+  "coop-case-123": {
+    "project_id": 7,
+    "view_id": 11,
+    "task_id": 42,
+    "title": "Coop-Abgabe Example Brand",
+    "partner": "Example Brand",
+    "source_url": "https://coop.example.invalid/cases/123"
+  }
+}
+```
+
+Fehlende, zusätzliche oder typfalsche Mapping-Felder, nicht-positive IDs und ein
+nicht-HTTPS-Quellenlink blockieren vor einem Write.
 
 ## Zeitsemantik
 
@@ -62,7 +82,31 @@ Nach jedem Pfad ist ein unabhängiges `events.get` zwingend. Verifiziert werden 
 Summary, Start/Ende, Teilnehmer, HTTPS-Link und private Properties einschließlich
 Fall-, Task- und Autorisierungsbindung. Abweichungen enden in `REVIEW`.
 
-## Vikunja-Lost-ACK
+## Vikunja-Suche, Create und Lost-ACK
+
+Vor Calendar- oder Due-Date-Writes wird im fest gebundenen Projekt live und jeweils
+dedupliziert nach Fall-ID, normalisiertem Titel, Partner und Quellenlink gesucht. Genau
+ein vollständig konsistenter Treffer wird wiederverwendet. Mehrere Treffer, partielle
+oder widersprüchliche Treffer sowie eine Abweichung von einer optional gepinnten Task-ID
+enden in `REVIEW` ohne Write.
+
+Ohne Treffer darf ausschließlich der approval-gepinnte Full-Access-Modus einen Task über
+`PUT /api/v1/projects/{project_id}/tasks` anlegen. Der Body enthält exakt `title` und eine
+minimale Beschreibung mit Fall-ID, Partner und Quellenlink. Freier Mailtext, Calendar-
+Beschreibung und Secrets werden nie in den Create-Body übernommen. Direkt nach Create
+werden Task-ID, Projekt, offener Status und leeres Due Date über `GET /tasks/{id}`
+rückgelesen; jede Abweichung endet in `REVIEW`, bevor Calendar-/Due-Date-Verarbeitung
+beginnt.
+
+`COOP_VIKUNJA_CLAIM_DIR` muss ein persistentes, zwischen parallelen Runnern geteiltes
+Verzeichnis mit Mode `0700` sein. Pro Projekt/Fall/Quelle hält der Handler dort eine
+dauerhafte Mode-`0600`-Claim-Datei und einen exklusiven Lock über Suche, Create und
+Read-back. Nach Timeout/Lost-ACK wird unter demselben Lock **nicht** blind erneut
+erstellt, sondern die vollständige Suche wiederholt. Ein Treffer wird reconciled; kein
+Treffer endet in `REVIEW`. Dadurch erzeugen parallele oder wiederholte Läufe höchstens
+einen Task, sofern alle Writer dasselbe Claim-Verzeichnis verwenden.
+
+Für den anschließenden Due-Date-Write gilt weiterhin:
 
 Vor dem Dispatch wird der Status `UPDATE_ATTEMPTED` gesetzt. Bei Timeout oder anderem
 unklarem Write-Fehler folgt zwingend ein Read-back:
@@ -84,6 +128,7 @@ DISCORD_GUILD_ID
 DISCORD_AUTHORIZATION_CHANNEL_ID
 DISCORD_SASCHA_USER_ID
 COOP_CASE_TASK_MAP_FILE
+COOP_VIKUNJA_CLAIM_DIR
 GOOGLE_CALENDAR_CLIENT_ID
 GOOGLE_CALENDAR_CLIENT_SECRET
 GOOGLE_CALENDAR_REFRESH_TOKEN
@@ -94,6 +139,7 @@ VIKUNJA_URL
 VIKUNJA_URL_SHA256
 VIKUNJA_IDENTITY_SHA256
 VIKUNJA_TOKEN_MODE
+VIKUNJA_TASK_CREATE_APPROVAL_ID
 ```
 
 Google wird providerseitig über `oauth2.googleapis.com/tokeninfo` geprüft: tatsächlich
@@ -126,12 +172,23 @@ Es gibt genau zwei explizite Token-Modi:
    derselbe Token für Read und Update verwendet; das Ergebnis behauptet ausdrücklich
    `least_privilege=not_claimed`.
 
+Task-Create ist in diesem Modus zusätzlich unveränderlich an
+`VIKUNJA_TASK_CREATE_APPROVAL_ID=1578472313781878958` gebunden. Diese ID verweist auf
+Saschas ausdrückliche Genehmigung der Task-Erstellung. Sie ist kein zweiter
+Bestätigungsschritt: fehlende oder falsche Konfiguration blockiert fail closed. Der
+`separate_narrow`-Modus kann bestehende Tasks suchen/wiederverwenden, darf aber ohne
+einen künftig implementierten und nachweisbar passenden Create-Token-Modus keinen Task
+erstellen.
+
 Die größere Credential-Fähigkeit erweitert **nicht** die Aktionsautorisierung. Der
 Vikunja-Transport besitzt eine harte Allowlist: `GET /user`, `GET /routes`,
-`GET /tasks/{positive-id}` und `POST /tasks/{positive-id}` mit einem Body, der exakt nur
-`due_date` enthält. Andere Methoden, Endpunkte oder Task-Felder werden vor jedem
-Netzwerkzugriff abgelehnt; Create/Delete/Admin-Aufrufe existieren nicht. Der Task stammt
-weiterhin ausschließlich aus der vertrauenswürdigen Fall→Task-Zuordnung.
+`GET /tasks/{positive-id}`, die feste, bis zu einer fail-closed Obergrenze
+vollständig paginierte Projekt-Suche
+`GET /projects/{trusted-project-id}/tasks?s=…&page={positive-page}&per_page=50`,
+`PUT /projects/{trusted-project-id}/tasks` mit exakt `title` und `description` sowie
+`POST /tasks/{positive-id}` mit exakt `due_date`. Projekt-IDs außerhalb der Mapping-
+Allowlist, zusätzliche Felder und alle Delete-/Admin-/Projekt-/User-Writes werden vor
+jedem Netzwerkzugriff abgelehnt.
 
 ## Modi
 

@@ -5,17 +5,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -39,6 +41,7 @@ GOOGLE_CALENDAR_WRITE_SCOPES = {
 }
 VIKUNJA_TOKEN_MODES = {"separate_narrow", "approved_full_access"}
 VIKUNJA_FULL_ACCESS_APPROVAL_ID = "1578463495840595970"
+VIKUNJA_CREATE_APPROVAL_ID = "1578472313781878958"
 
 
 class ContractError(ValueError):
@@ -50,6 +53,10 @@ class ExternalReadError(RuntimeError):
 
 
 class ExternalWriteError(RuntimeError):
+    pass
+
+
+class ExternalReviewError(RuntimeError):
     pass
 
 
@@ -69,12 +76,18 @@ class AuthorizationProof:
     end: str | None
     evidence_id: str
     timestamp: str
+    project_id: int = 0
+    view_id: int | None = None
+    title: str = ""
+    partner: str = ""
+    source_url: str = ""
 
 
 @dataclass(frozen=True)
 class DuePlan:
     case_id: str
     task_id: int
+    project_id: int
     evidence_id: str
     dedupe_key: str
     event_id: str
@@ -119,6 +132,8 @@ class VikunjaProtocol(Protocol):
     def verify_credentials(self) -> dict[str, str]: ...
 
     def get_task(self, task_id: int) -> dict[str, Any]: ...
+
+    def resolve_task(self, proof: AuthorizationProof) -> dict[str, Any]: ...
 
     def update_due(self, task_id: int, due_date: str) -> dict[str, Any]: ...
 
@@ -207,6 +222,9 @@ def _validate_authorized_payload(
 ) -> None:
     if "vikunja_task_id" in raw:
         raise ContractError("vikunja_task_id_payload_forbidden")
+    for forbidden in ("project_id", "view_id", "title", "partner", "source_url"):
+        if forbidden in raw:
+            raise ContractError(f"{forbidden}_payload_forbidden")
     if _required_text(raw, "case_id", "case_id_required") != proof.case_id:
         raise ContractError("authorization_case_mismatch")
     if _required_text(raw, "start", "start_required") != proof.start:
@@ -225,7 +243,13 @@ def build_plan(raw: dict[str, Any], proof: AuthorizationProof) -> DuePlan:
     _validate_authorized_payload(raw, proof)
     if proof.task_id <= 0:
         raise ContractError("trusted_task_mapping_invalid")
-    summary = _required_text(raw, "summary", "summary_required")
+    if not proof.title:
+        summary = _required_text(raw, "summary", "summary_required")
+    else:
+        supplied_summary = raw.get("summary")
+        if supplied_summary is not None and supplied_summary != proof.title:
+            raise ContractError("trusted_title_mismatch")
+        summary = proof.title
     description = raw.get("description", "")
     if not isinstance(description, str):
         raise ContractError("description_invalid")
@@ -287,6 +311,7 @@ def build_plan(raw: dict[str, Any], proof: AuthorizationProof) -> DuePlan:
     return DuePlan(
         case_id=proof.case_id,
         task_id=proof.task_id,
+        project_id=proof.project_id,
         evidence_id=proof.evidence_id,
         dedupe_key=dedupe_key,
         event_id=event_id,
@@ -303,7 +328,7 @@ class DiscordAuthorizationResolver:
         expected_guild_id: str,
         expected_channel_id: str,
         expected_user_id: str,
-        case_tasks: dict[str, int],
+        case_tasks: dict[str, int | dict[str, Any]],
         fetch_message: Callable[[str, str], dict[str, Any]] | None = None,
     ) -> None:
         values = (bot_token, expected_guild_id, expected_channel_id, expected_user_id)
@@ -311,19 +336,62 @@ class DiscordAuthorizationResolver:
             raise ContractError("discord_configuration_missing")
         if not all(SNOWFLAKE_RE.fullmatch(value) for value in values[1:]):
             raise ContractError("discord_identity_configuration_invalid")
-        if not case_tasks or any(
-            not re.fullmatch(CASE_RE, case_id)
-            or not isinstance(task_id, int)
-            or isinstance(task_id, bool)
-            or task_id <= 0
-            for case_id, task_id in case_tasks.items()
-        ):
+        if not case_tasks or any(not re.fullmatch(CASE_RE, key) for key in case_tasks):
             raise ContractError("case_task_mapping_invalid")
+        normalized: dict[str, dict[str, Any]] = {}
+        for case_id, mapping in case_tasks.items():
+            if (
+                isinstance(mapping, int)
+                and not isinstance(mapping, bool)
+                and mapping > 0
+            ):
+                normalized[case_id] = {"task_id": mapping}
+                continue
+            if not isinstance(mapping, dict) or set(mapping) - {
+                "task_id",
+                "project_id",
+                "view_id",
+                "title",
+                "partner",
+                "source_url",
+            }:
+                raise ContractError("case_task_mapping_invalid")
+            task_id = mapping.get("task_id", 0)
+            project_id = mapping.get("project_id")
+            view_id = mapping.get("view_id")
+            if (
+                not isinstance(task_id, int)
+                or isinstance(task_id, bool)
+                or task_id < 0
+                or not isinstance(project_id, int)
+                or isinstance(project_id, bool)
+                or project_id <= 0
+                or (
+                    view_id is not None
+                    and (
+                        not isinstance(view_id, int)
+                        or isinstance(view_id, bool)
+                        or view_id <= 0
+                    )
+                )
+            ):
+                raise ContractError("case_task_mapping_invalid")
+            for field in ("title", "partner", "source_url"):
+                _required_text(mapping, field, "case_task_mapping_invalid")
+            source = urllib.parse.urlsplit(cast(str, mapping["source_url"]))
+            if (
+                source.scheme != "https"
+                or not source.netloc
+                or source.username
+                or source.password
+            ):
+                raise ContractError("case_task_mapping_invalid")
+            normalized[case_id] = dict(mapping)
         self._bot_token = bot_token
         self._guild_id = expected_guild_id
         self._channel_id = expected_channel_id
         self._user_id = expected_user_id
-        self._case_tasks = dict(case_tasks)
+        self._case_tasks = normalized
         self._fetch_message = fetch_message or self._discord_get
 
     def _discord_get(self, channel_id: str, message_id: str) -> dict[str, Any]:
@@ -393,8 +461,8 @@ class DiscordAuthorizationResolver:
         if match is None:
             raise ContractError("canonical_command_required")
         case_id = match.group("case")
-        task_id = self._case_tasks.get(case_id)
-        if task_id is None:
+        mapping = self._case_tasks.get(case_id)
+        if mapping is None:
             raise ContractError("trusted_case_task_mapping_missing")
         # Parsing validates the exact authorized temporal values before they bind the plan.
         start = match.group("start")
@@ -409,11 +477,16 @@ class DiscordAuthorizationResolver:
                 _berlin_datetime(end, "authorized_end_invalid")
         return AuthorizationProof(
             case_id=case_id,
-            task_id=task_id,
+            task_id=cast(int, mapping.get("task_id", 0)),
             start=start,
             end=end,
             evidence_id=f"{self._guild_id}/{self._channel_id}/{message_id}",
             timestamp=parsed_timestamp.astimezone(UTC).isoformat(timespec="seconds"),
+            project_id=cast(int, mapping.get("project_id", 0)),
+            view_id=cast(int | None, mapping.get("view_id")),
+            title=cast(str, mapping.get("title", "")),
+            partner=cast(str, mapping.get("partner", "")),
+            source_url=cast(str, mapping.get("source_url", "")),
         )
 
 
@@ -466,7 +539,7 @@ class CoopDueDateHandler:
         if not isinstance(reference, dict):
             raise ContractError("authorization_reference_required")
         proof = self.authorization.resolve(reference)
-        plan = build_plan(raw, proof)
+        _validate_authorized_payload(raw, proof)
         try:
             calendar_contract = self.calendar.verify_credentials(
                 self.calendar_account_fingerprint, self.calendar_id_fingerprint
@@ -484,7 +557,27 @@ class CoopDueDateHandler:
                 vikunja="NOT_ATTEMPTED",
                 calendar_action="NOT_ATTEMPTED",
                 vikunja_action="NOT_ATTEMPTED",
-                dedupe_key=plan.dedupe_key,
+                dedupe_key="<unresolved>",
+                reason=str(exc),
+            )
+        try:
+            task = self.vikunja.resolve_task(proof)
+            task_id = task.get("id")
+            if (
+                not isinstance(task_id, int)
+                or isinstance(task_id, bool)
+                or task_id <= 0
+            ):
+                raise ExternalReviewError("vikunja_resolved_task_invalid")
+            plan = build_plan(raw, replace(proof, task_id=task_id))
+        except ExternalReviewError as exc:
+            return RunResult(
+                status="REVIEW",
+                calendar="NOT_ATTEMPTED",
+                vikunja="TASK_RESOLUTION_REVIEW",
+                calendar_action="NOT_ATTEMPTED",
+                vikunja_action="CREATE_OR_REUSE_BLOCKED",
+                dedupe_key="<unresolved>",
                 reason=str(exc),
             )
         calendar_result = self._upsert_calendar(plan)
@@ -566,7 +659,12 @@ class CoopDueDateHandler:
         action = "NOT_ATTEMPTED"
         try:
             before = self.vikunja.get_task(plan.task_id)
-            if before.get("id") != plan.task_id:
+            if (
+                before.get("id") != plan.task_id
+                or before.get("project_id") != plan.project_id
+                or not isinstance(before.get("done"), bool)
+                or "due_date" not in before
+            ):
                 raise ExternalReadError("vikunja_task_binding_mismatch")
             if before.get("due_date") == plan.vikunja_due_date:
                 action = "UNCHANGED"
@@ -596,6 +694,8 @@ class CoopDueDateHandler:
             if (
                 after.get("id") != plan.task_id
                 or after.get("due_date") != plan.vikunja_due_date
+                or after.get("project_id") != plan.project_id
+                or not isinstance(after.get("done"), bool)
             ):
                 raise ExternalReadError("vikunja_readback_mismatch")
         except ExternalReadError as exc:
@@ -838,8 +938,11 @@ class VikunjaClient:
         *,
         token_mode: str = "separate_narrow",
         full_access_approval_id: str | None = None,
+        create_approval_id: str | None = None,
         expected_identity_fingerprint: str | None = None,
         expected_url_fingerprint: str | None = None,
+        claim_dir: Path | None = None,
+        trusted_project_ids: frozenset[int] = frozenset(),
     ) -> None:
         parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
         if parsed.scheme != "https" and parsed.hostname not in {
@@ -871,8 +974,19 @@ class VikunjaClient:
         self._read_token = read_token
         self._update_token = update_token
         self._token_mode = token_mode
+        self._full_access_approval_id = full_access_approval_id
+        self._create_approval_id = create_approval_id
         self._expected_identity_fingerprint = expected_identity_fingerprint
         self._expected_url_fingerprint = expected_url_fingerprint
+        self._claim_dir = claim_dir
+        if any(
+            not isinstance(project_id, int)
+            or isinstance(project_id, bool)
+            or project_id <= 0
+            for project_id in trusted_project_ids
+        ):
+            raise ContractError("vikunja_trusted_projects_invalid")
+        self._trusted_project_ids = trusted_project_ids
 
     def _request(
         self,
@@ -882,8 +996,13 @@ class VikunjaClient:
         *,
         body: dict[str, Any] | None = None,
         write: bool = False,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | list[dict[str, Any]]:
         task_match = re.fullmatch(r"tasks/([1-9][0-9]*)", path)
+        project_search_match = re.fullmatch(
+            r"projects/([1-9][0-9]*)/tasks\?s=([^&]+)&page=([1-9][0-9]*)&per_page=50",
+            path,
+        )
+        project_create_match = re.fullmatch(r"projects/([1-9][0-9]*)/tasks", path)
         metadata_read = (
             method == "GET"
             and path in {"user", "routes"}
@@ -908,7 +1027,31 @@ class VikunjaClient:
             and write
             and token == self._update_token
         )
-        if not (metadata_read or task_read or due_update):
+        project_search = (
+            method == "GET"
+            and project_search_match is not None
+            and int(project_search_match.group(1)) in self._trusted_project_ids
+            and bool(urllib.parse.unquote(project_search_match.group(2)))
+            and body is None
+            and not write
+            and token == self._read_token
+        )
+        task_create = (
+            method == "PUT"
+            and project_create_match is not None
+            and int(project_create_match.group(1)) in self._trusted_project_ids
+            and self._token_mode == "approved_full_access"
+            and self._full_access_approval_id == VIKUNJA_FULL_ACCESS_APPROVAL_ID
+            and self._create_approval_id == VIKUNJA_CREATE_APPROVAL_ID
+            and isinstance(body, dict)
+            and set(body) == {"title", "description"}
+            and all(isinstance(body.get(key), str) and body[key] for key in body)
+            and write
+            and token == self._update_token
+        )
+        if not (
+            metadata_read or task_read or due_update or project_search or task_create
+        ):
             raise ContractError("vikunja_operation_forbidden")
         request = urllib.request.Request(
             f"{self._base_url}/api/v1/{path.lstrip('/')}",
@@ -928,10 +1071,12 @@ class VikunjaClient:
         except (OSError, ValueError, urllib.error.HTTPError) as exc:
             error = ExternalWriteError if write else ExternalReadError
             raise error(f"vikunja_{'write' if write else 'read'}_failed") from exc
-        if not isinstance(value, dict):
+        if not isinstance(value, dict) and not (
+            project_search and isinstance(value, list)
+        ):
             error = ExternalWriteError if write else ExternalReadError
             raise error("vikunja_response_invalid")
-        return value
+        return cast(dict[str, Any] | list[dict[str, Any]], value)
 
     def _verify_pins(self) -> None:
         if not SHA256_RE.fullmatch(self._expected_identity_fingerprint or ""):
@@ -944,6 +1089,8 @@ class VikunjaClient:
 
     def _verify_user(self, token: str) -> None:
         user = self._request("GET", "user", token)
+        if not isinstance(user, dict):
+            raise ExternalReadError("vikunja_user_identity_invalid")
         user_id = user.get("id")
         if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
             raise ExternalReadError("vikunja_user_identity_invalid")
@@ -962,8 +1109,11 @@ class VikunjaClient:
         self._verify_user(self._read_token)
         if self._token_mode == "approved_full_access":
             catalog = self._request("GET", "routes", self._read_token)
+            if not isinstance(catalog, dict):
+                raise ExternalReadError("vikunja_routes_invalid")
             self._verify_routes(catalog, "read_all")
             self._verify_routes(catalog, "update")
+            self._verify_routes(catalog, "create")
             return {
                 "mode": self._token_mode,
                 "approval": VIKUNJA_FULL_ACCESS_APPROVAL_ID,
@@ -975,6 +1125,8 @@ class VikunjaClient:
         self._verify_user(self._update_token)
         read_catalog = self._request("GET", "routes", self._read_token)
         update_catalog = self._request("GET", "routes", self._update_token)
+        if not isinstance(read_catalog, dict) or not isinstance(update_catalog, dict):
+            raise ExternalReadError("vikunja_routes_invalid")
         self._verify_routes(read_catalog, "read_all")
         self._verify_routes(update_catalog, "update")
         return {
@@ -986,16 +1138,179 @@ class VikunjaClient:
         }
 
     def get_task(self, task_id: int) -> dict[str, Any]:
-        return self._request("GET", f"tasks/{task_id}", self._read_token)
+        value = self._request("GET", f"tasks/{task_id}", self._read_token)
+        if not isinstance(value, dict):
+            raise ExternalReadError("vikunja_task_response_invalid")
+        return value
+
+    @staticmethod
+    def _normalize_identity(value: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+    @staticmethod
+    def _task_description(proof: AuthorizationProof) -> str:
+        return (
+            f"Coop-Case-ID: {proof.case_id}\n"
+            f"Partner: {proof.partner}\n"
+            f"Source: {proof.source_url}"
+        )
+
+    def _task_matches(self, task: dict[str, Any], proof: AuthorizationProof) -> bool:
+        return (
+            task.get("project_id") == proof.project_id
+            and self._normalize_identity(str(task.get("title", "")))
+            == self._normalize_identity(proof.title)
+            and self._normalize_identity(str(task.get("description", "")))
+            == self._normalize_identity(self._task_description(proof))
+        )
+
+    def _search_tasks(self, proof: AuthorizationProof) -> list[dict[str, Any]]:
+        if proof.project_id <= 0 or not all(
+            (proof.case_id, proof.title, proof.partner, proof.source_url)
+        ):
+            raise ContractError("trusted_case_mapping_incomplete")
+        candidates: dict[int, dict[str, Any]] = {}
+        for term in (proof.case_id, proof.title, proof.partner, proof.source_url):
+            query = urllib.parse.quote(term, safe="")
+            for page in range(1, 101):
+                value = self._request(
+                    "GET",
+                    f"projects/{proof.project_id}/tasks?s={query}&page={page}&per_page=50",
+                    self._read_token,
+                )
+                if not isinstance(value, list) or any(
+                    not isinstance(item, dict) for item in value
+                ):
+                    raise ExternalReadError("vikunja_project_task_search_invalid")
+                for item in value:
+                    task_id = item.get("id")
+                    if (
+                        not isinstance(task_id, int)
+                        or isinstance(task_id, bool)
+                        or task_id <= 0
+                    ):
+                        raise ExternalReadError("vikunja_project_task_search_invalid")
+                    candidates[task_id] = item
+                if len(value) < 50:
+                    break
+            else:
+                raise ExternalReviewError("vikunja_project_task_search_unbounded")
+        return list(candidates.values())
+
+    def _select_match(self, proof: AuthorizationProof) -> dict[str, Any] | None:
+        candidates = self._search_tasks(proof)
+        matches = [task for task in candidates if self._task_matches(task, proof)]
+        if len(matches) > 1:
+            raise ExternalReviewError("vikunja_task_matches_ambiguous")
+        if candidates and len(matches) != 1:
+            raise ExternalReviewError("vikunja_task_matches_inconsistent")
+        if not matches and proof.task_id > 0:
+            raise ExternalReviewError("vikunja_trusted_task_id_missing")
+        if matches and proof.task_id > 0 and matches[0].get("id") != proof.task_id:
+            raise ExternalReviewError("vikunja_trusted_task_id_mismatch")
+        return matches[0] if matches else None
+
+    def _verify_created_task(
+        self, task: dict[str, Any], proof: AuthorizationProof
+    ) -> dict[str, Any]:
+        if (
+            not self._task_matches(task, proof)
+            or not isinstance(task.get("id"), int)
+            or isinstance(task.get("id"), bool)
+            or task.get("done") is not False
+            or task.get("due_date") is not None
+        ):
+            raise ExternalReviewError("vikunja_created_task_readback_mismatch")
+        return task
+
+    def resolve_task(self, proof: AuthorizationProof) -> dict[str, Any]:
+        if self._claim_dir is None:
+            match = self._select_match(proof)
+            if match is not None:
+                return self.get_task(cast(int, match["id"]))
+            raise ExternalReviewError("vikunja_create_claim_directory_missing")
+        claim_dir_stat = self._claim_dir.lstat()
+        if (
+            not stat.S_ISDIR(claim_dir_stat.st_mode)
+            or claim_dir_stat.st_uid != os.geteuid()
+            or stat.S_IMODE(claim_dir_stat.st_mode) != 0o700
+        ):
+            raise ContractError("vikunja_create_claim_directory_mode_must_be_0700")
+        claim_key = hashlib.sha256(
+            f"{proof.project_id}\0{proof.case_id}\0{proof.source_url}".encode()
+        ).hexdigest()
+        claim_path = self._claim_dir / f"{claim_key}.lock"
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+        open_flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(claim_path, open_flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            claim_stat = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(claim_stat.st_mode)
+                or claim_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(claim_stat.st_mode) != 0o600
+            ):
+                raise ContractError("vikunja_create_claim_file_invalid")
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            match = self._select_match(proof)
+            if match is not None:
+                readback = self.get_task(cast(int, match["id"]))
+                if not self._task_matches(readback, proof):
+                    raise ExternalReviewError("vikunja_existing_task_readback_mismatch")
+                return readback
+            if (
+                self._token_mode != "approved_full_access"
+                or self._full_access_approval_id != VIKUNJA_FULL_ACCESS_APPROVAL_ID
+                or self._create_approval_id != VIKUNJA_CREATE_APPROVAL_ID
+            ):
+                raise ExternalReviewError("vikunja_task_create_not_approved")
+            body = {"title": proof.title, "description": self._task_description(proof)}
+            try:
+                created = self._request(
+                    "PUT",
+                    f"projects/{proof.project_id}/tasks",
+                    self._update_token,
+                    body=body,
+                    write=True,
+                )
+            except ExternalWriteError as write_error:
+                reconciled = self._select_match(proof)
+                if reconciled is None:
+                    raise ExternalReviewError(
+                        "vikunja_task_create_write_uncertain"
+                    ) from write_error
+                created = reconciled
+            if not isinstance(created, dict):
+                raise ExternalReviewError("vikunja_task_create_response_invalid")
+            task_id = created.get("id")
+            if (
+                not isinstance(task_id, int)
+                or isinstance(task_id, bool)
+                or task_id <= 0
+            ):
+                raise ExternalReviewError("vikunja_task_create_response_invalid")
+            try:
+                readback = self.get_task(task_id)
+            except ExternalReadError as read_error:
+                raise ExternalReviewError(
+                    "vikunja_created_task_readback_unavailable"
+                ) from read_error
+            return self._verify_created_task(readback, proof)
+        finally:
+            os.close(descriptor)
 
     def update_due(self, task_id: int, due_date: str) -> dict[str, Any]:
-        return self._request(
+        value = self._request(
             "POST",
             f"tasks/{task_id}",
             self._update_token,
             body={"due_date": due_date},
             write=True,
         )
+        if not isinstance(value, dict):
+            raise ExternalWriteError("vikunja_task_response_invalid")
+        return value
 
 
 def _load_secret_json(path: Path) -> dict[str, Any]:
@@ -1049,12 +1364,13 @@ def _calendar_from_env() -> tuple[GoogleCalendarClient, str, str]:
     )
 
 
-def _vikunja_from_env() -> VikunjaClient:
+def _vikunja_from_env(
+    trusted_project_ids: frozenset[int] = frozenset(),
+) -> VikunjaClient:
     mode = _required_env("VIKUNJA_TOKEN_MODE")
-    common = {
-        "expected_identity_fingerprint": _required_env("VIKUNJA_IDENTITY_SHA256"),
-        "expected_url_fingerprint": _required_env("VIKUNJA_URL_SHA256"),
-    }
+    identity_fingerprint = _required_env("VIKUNJA_IDENTITY_SHA256")
+    url_fingerprint = _required_env("VIKUNJA_URL_SHA256")
+    claim_dir = Path(_required_env("COOP_VIKUNJA_CLAIM_DIR"))
     if mode == "approved_full_access":
         token = _required_env("VIKUNJA_FULL_ACCESS_TOKEN")
         return VikunjaClient(
@@ -1063,7 +1379,11 @@ def _vikunja_from_env() -> VikunjaClient:
             token,
             token_mode=mode,
             full_access_approval_id=_required_env("VIKUNJA_FULL_ACCESS_APPROVAL_ID"),
-            **common,
+            create_approval_id=_required_env("VIKUNJA_TASK_CREATE_APPROVAL_ID"),
+            expected_identity_fingerprint=identity_fingerprint,
+            expected_url_fingerprint=url_fingerprint,
+            claim_dir=claim_dir,
+            trusted_project_ids=trusted_project_ids,
         )
     if mode == "separate_narrow":
         return VikunjaClient(
@@ -1071,7 +1391,10 @@ def _vikunja_from_env() -> VikunjaClient:
             _required_env("VIKUNJA_TASK_READ_TOKEN"),
             _required_env("VIKUNJA_TASK_UPDATE_TOKEN"),
             token_mode=mode,
-            **common,
+            expected_identity_fingerprint=identity_fingerprint,
+            expected_url_fingerprint=url_fingerprint,
+            claim_dir=claim_dir,
+            trusted_project_ids=trusted_project_ids,
         )
     raise ContractError("vikunja_token_mode_invalid")
 
@@ -1081,13 +1404,9 @@ def _execute_clients_from_env() -> tuple[
 ]:
     calendar, account_fingerprint, calendar_fingerprint = _calendar_from_env()
     case_tasks_raw = _load_secret_json(Path(_required_env("COOP_CASE_TASK_MAP_FILE")))
-    case_tasks: dict[str, int] = {}
+    case_tasks: dict[str, int | dict[str, Any]] = {}
     for key, value in case_tasks_raw.items():
-        if (
-            not isinstance(key, str)
-            or not isinstance(value, int)
-            or isinstance(value, bool)
-        ):
+        if not isinstance(key, str) or not isinstance(value, dict):
             raise ContractError("case_task_mapping_invalid")
         case_tasks[key] = value
     authorization = DiscordAuthorizationResolver(
@@ -1097,7 +1416,12 @@ def _execute_clients_from_env() -> tuple[
         expected_user_id=_required_env("DISCORD_SASCHA_USER_ID"),
         case_tasks=case_tasks,
     )
-    vikunja = _vikunja_from_env()
+    trusted_project_ids = frozenset(
+        cast(int, mapping["project_id"])
+        for mapping in case_tasks.values()
+        if isinstance(mapping, dict) and isinstance(mapping.get("project_id"), int)
+    )
+    vikunja = _vikunja_from_env(trusted_project_ids)
     return calendar, vikunja, authorization, account_fingerprint, calendar_fingerprint
 
 

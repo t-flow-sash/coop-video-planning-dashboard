@@ -65,7 +65,7 @@ jobs:
       - run: cd apps/api && uv run ruff format --check app tests alembic
       - run: cd apps/api && uv run ruff check app tests alembic
       - run: cd apps/api && uv run mypy app
-      - name: Validate Coop due-date handler and exact security test path
+      - name: Validate Coop due-date/create handler and exact security test contract
         run: |
           uv run --project apps/api ruff format --check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
           uv run --project apps/api ruff check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
