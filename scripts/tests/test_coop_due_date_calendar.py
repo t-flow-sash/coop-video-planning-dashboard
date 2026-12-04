@@ -273,6 +273,103 @@ def test_datetime_without_end_creates_thirty_minute_marker() -> None:
     assert plan.calendar_body["end"]["dateTime"] == "2026-11-02T14:45:00+01:00"
 
 
+def test_explicit_end_before_start_during_fall_fold_is_rejected_by_instant() -> None:
+    start = "2026-10-25T02:30:00+01:00"
+    end = "2026-10-25T02:45:00+02:00"
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, end, "e", "t")
+
+    with pytest.raises(MODULE.ContractError, match="end_must_be_after_start"):
+        MODULE.build_plan(request(start, end=end), proof)
+
+
+def test_explicit_end_after_start_during_fall_fold_is_accepted_by_instant() -> None:
+    start = "2026-10-25T02:30:00+02:00"
+    end = "2026-10-25T02:15:00+01:00"
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, end, "e", "t")
+
+    plan = MODULE.build_plan(request(start, end=end), proof)
+
+    assert plan.calendar_body["start"]["dateTime"] == start
+    assert plan.calendar_body["end"]["dateTime"] == end
+
+
+def test_thirty_minute_marker_crosses_spring_gap_by_utc_instant() -> None:
+    start = "2026-03-29T01:45:00+01:00"
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, None, "e", "t")
+
+    plan = MODULE.build_plan(request(start), proof)
+
+    assert plan.calendar_body["end"]["dateTime"] == "2026-03-29T03:15:00+02:00"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-03-29T02:15:00",
+        "2026-03-29T02:15:00+01:00",
+        "2026-03-29T02:15:00+02:00",
+    ],
+)
+def test_nonexistent_spring_gap_input_fails_closed(value: str) -> None:
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, value, None, "e", "t")
+
+    with pytest.raises(
+        MODULE.ContractError, match="start_invalid_nonexistent_berlin_time"
+    ):
+        MODULE.build_plan(request(value), proof)
+
+
+def test_nonexistent_spring_gap_end_fails_closed() -> None:
+    start = "2026-03-29T01:45:00+01:00"
+    end = "2026-03-29T02:15:00+01:00"
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, end, "e", "t")
+
+    with pytest.raises(
+        MODULE.ContractError, match="end_invalid_nonexistent_berlin_time"
+    ):
+        MODULE.build_plan(request(start, end=end), proof)
+
+
+def test_ambiguous_fall_fold_input_requires_explicit_offset() -> None:
+    start = "2026-10-25T02:30:00"
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, None, "e", "t")
+
+    with pytest.raises(
+        MODULE.ContractError,
+        match="start_invalid_ambiguous_berlin_time_requires_offset",
+    ):
+        MODULE.build_plan(request(start), proof)
+
+
+def test_ambiguous_fall_fold_end_requires_explicit_offset() -> None:
+    start = "2026-10-25T01:45:00+02:00"
+    end = "2026-10-25T02:15:00"
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, end, "e", "t")
+
+    with pytest.raises(
+        MODULE.ContractError, match="end_invalid_ambiguous_berlin_time_requires_offset"
+    ):
+        MODULE.build_plan(request(start, end=end), proof)
+
+
+@pytest.mark.parametrize(
+    ("start", "expected_end"),
+    [
+        ("2026-10-25T02:30:00+02:00", "2026-10-25T02:00:00+01:00"),
+        ("2026-10-25T02:30:00+01:00", "2026-10-25T03:00:00+01:00"),
+    ],
+)
+def test_explicit_fold_offsets_select_distinct_instants(
+    start: str, expected_end: str
+) -> None:
+    proof = MODULE.AuthorizationProof("coop-case-123", 42, start, None, "e", "t")
+
+    plan = MODULE.build_plan(request(start), proof)
+
+    assert plan.calendar_body["start"]["dateTime"] == start
+    assert plan.calendar_body["end"]["dateTime"] == expected_end
+
+
 def test_deterministic_google_event_id_uses_supported_alphabet_and_stable_binding() -> (
     None
 ):

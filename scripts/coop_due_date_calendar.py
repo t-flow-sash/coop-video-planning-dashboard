@@ -140,22 +140,34 @@ def _parse_date(value: str, error: str) -> date:
 
 def _berlin_datetime(value: str, error: str) -> datetime:
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value).replace(microsecond=0)
     except ValueError as exc:
         raise ContractError(error) from exc
+    local_value = parsed.replace(tzinfo=None)
+    fold_zero = local_value.replace(tzinfo=BERLIN, fold=0)
+    fold_one = local_value.replace(tzinfo=BERLIN, fold=1)
+    valid_candidates = [
+        candidate
+        for candidate in (fold_zero, fold_one)
+        if candidate.astimezone(UTC).astimezone(BERLIN).replace(tzinfo=None)
+        == local_value
+    ]
+    if not valid_candidates:
+        raise ContractError(f"{error}_nonexistent_berlin_time")
+    valid_offsets = {candidate.utcoffset() for candidate in valid_candidates}
+    if len(valid_offsets) > 1:
+        if parsed.tzinfo is None:
+            raise ContractError(f"{error}_ambiguous_berlin_time_requires_offset")
+        matching = [
+            candidate
+            for candidate in valid_candidates
+            if candidate.utcoffset() == parsed.utcoffset()
+        ]
+        if not matching:
+            raise ContractError(f"{error}_ambiguous_berlin_time_requires_offset")
+        return matching[0]
     if parsed.tzinfo is not None:
-        return parsed.astimezone(BERLIN).replace(microsecond=0)
-    parsed = parsed.replace(microsecond=0)
-    fold_zero = parsed.replace(tzinfo=BERLIN, fold=0)
-    fold_one = parsed.replace(tzinfo=BERLIN, fold=1)
-    if fold_zero.utcoffset() != fold_one.utcoffset():
-        roundtrips = {
-            candidate.astimezone(UTC).astimezone(BERLIN).replace(tzinfo=None)
-            for candidate in (fold_zero, fold_one)
-        }
-        if parsed not in roundtrips:
-            raise ContractError(f"{error}_nonexistent_berlin_time")
-        raise ContractError(f"{error}_ambiguous_berlin_time_requires_offset")
+        return parsed.astimezone(BERLIN)
     return fold_zero
 
 
@@ -239,12 +251,13 @@ def build_plan(raw: dict[str, Any], proof: AuthorizationProof) -> DuePlan:
         local_due = datetime.combine(start_date, time(23, 59, 59), tzinfo=BERLIN)
     else:
         start_at = _berlin_datetime(start_value, "start_invalid")
+        start_instant = start_at.astimezone(UTC)
         end_at = (
-            start_at + timedelta(minutes=30)
+            (start_instant + timedelta(minutes=30)).astimezone(BERLIN)
             if end_value is None
             else _berlin_datetime(end_value, "end_invalid")
         )
-        if end_at <= start_at:
+        if end_at.astimezone(UTC) <= start_instant:
             raise ContractError("end_must_be_after_start")
         calendar_start = _google_datetime(start_at)
         calendar_end = _google_datetime(end_at)
