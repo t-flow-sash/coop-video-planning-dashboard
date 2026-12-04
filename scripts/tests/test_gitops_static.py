@@ -1188,6 +1188,11 @@ class RenderedSecurityContractTests(unittest.TestCase):
 
 
 class ContinuousIntegrationContractTests(unittest.TestCase):
+    def test_gitleaks_scan_disables_artifact_upload_on_slot_based_runner(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: gitleaks/gitleaks-action@", workflow)
+        self.assertIn('GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"', workflow)
+
     def test_api_pytest_uses_the_api_project_configuration(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
@@ -1225,6 +1230,13 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
         self.assertGreaterEqual(workflow.count("--read-only"), 2)
         self.assertIn("Config.User", workflow)
         self.assertIn("id -u", workflow)
+
+    def test_web_image_smoke_uses_a_dynamic_loopback_port(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("-p 3000:3000", workflow)
+        self.assertIn('-p "127.0.0.1::3000"', workflow)
+        self.assertIn("docker port", workflow)
+        self.assertIn("http://127.0.0.1:${web_port}/", workflow)
 
     def test_ci_runs_migrations_from_built_production_image(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

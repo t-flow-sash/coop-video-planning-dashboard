@@ -49,6 +49,9 @@ jobs:
       - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Slot-based self-hosted runners expose a compatibility GITHUB_WORKSPACE
+          # outside the real checkout root; keep scanning, but skip broken SARIF upload.
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
       - run: pnpm install --frozen-lockfile
       - run: uv sync --project apps/api --all-groups --frozen
       - run: uv run --project apps/api python -m app.database_access provision
@@ -62,6 +65,12 @@ jobs:
       - run: cd apps/api && uv run ruff format --check app tests alembic
       - run: cd apps/api && uv run ruff check app tests alembic
       - run: cd apps/api && uv run mypy app
+      - name: Validate Coop due-date/create handler and exact security test contract
+        run: |
+          uv run --project apps/api ruff format --check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
+          uv run --project apps/api ruff check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
+          uv run --project apps/api mypy --strict scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
+          uv run --project apps/api pytest -q scripts/tests/test_coop_due_date_calendar.py
       - name: Attest PostgreSQL service address
         env:
           POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
@@ -101,29 +110,40 @@ jobs:
               -c 'test "$(id -u)" -ne 0 && ! touch /read-only-rootfs-probe'
           done
 
+          api_container="coop-api-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          web_container="coop-web-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cleanup_images() {
-            docker rm -f coop-api-smoke coop-web-smoke >/dev/null 2>&1 || true
+            status=$?
+            trap - EXIT INT TERM
+            docker rm -f "$api_container" "$web_container" >/dev/null 2>&1 || true
+            exit "$status"
           }
-          trap cleanup_images EXIT INT TERM
-          docker run -d --name coop-api-smoke --network host --read-only --tmpfs /tmp \
+          trap cleanup_images EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          docker run -d --name "$api_container" --network host --read-only --tmpfs /tmp \
             -e DATABASE_URL="$DATABASE_URL" coop-api:ci >/dev/null
-          docker run -d --name coop-web-smoke -p 3000:3000 --read-only \
+          docker run -d --name "$web_container" -p "127.0.0.1::3000" --read-only \
             --tmpfs /tmp --tmpfs /app/apps/web/.next/cache coop-web:ci >/dev/null
-          for container in coop-api-smoke coop-web-smoke; do
+          web_endpoint="$(docker port "$web_container" 3000/tcp)"
+          [[ "$web_endpoint" == 127.0.0.1:* ]]
+          web_port="${web_endpoint##*:}"
+          [[ "$web_port" =~ ^[0-9]+$ ]]
+          for container in "$api_container" "$web_container"; do
             [[ "$(docker exec "$container" id -u)" -ne 0 ]]
           done
           ready=false
           for _ in {1..30}; do
             if curl -fsS http://127.0.0.1:8000/api/v1/health/live >/dev/null \
-              && curl -fsS http://127.0.0.1:3000/ >/dev/null; then
+              && curl -fsS "http://127.0.0.1:${web_port}/" >/dev/null; then
               ready=true
               break
             fi
             sleep 2
           done
           [[ "$ready" == true ]] || {
-            docker logs coop-api-smoke
-            docker logs coop-web-smoke
+            docker logs "$api_container"
+            docker logs "$web_container"
             exit 1
           }
       - name: Prove migrations from production API image
