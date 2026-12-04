@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import copy
+import http.server
 import importlib.util
 import json
+import ssl
 import stat
+import subprocess
 import sys
 import threading
+import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Self
 
@@ -18,6 +23,265 @@ assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+class RedirectTestServer(http.server.ThreadingHTTPServer):
+    requests: list[dict[str, Any]]
+    response_status: int
+    response_location: str | None
+    response_body: bytes
+
+
+class RedirectTestHandler(http.server.BaseHTTPRequestHandler):
+    def _respond(self) -> None:
+        server = self.server
+        assert isinstance(server, RedirectTestServer)
+        length = int(self.headers.get("Content-Length", "0"))
+        server.requests.append(
+            {
+                "method": self.command,
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "body": self.rfile.read(length),
+            }
+        )
+        self.send_response(server.response_status)
+        if server.response_location is not None:
+            self.send_header("Location", server.response_location)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(server.response_body)
+
+    do_GET = _respond
+    do_POST = _respond
+    do_PUT = _respond
+
+    def log_message(self, format: str, *args: object) -> None:
+        return None
+
+
+@contextmanager
+def redirect_server(
+    *,
+    status: int = 200,
+    location: str | None = None,
+    tls_context: ssl.SSLContext | None = None,
+) -> Any:
+    server = RedirectTestServer(("127.0.0.1", 0), RedirectTestHandler)
+    server.requests = []
+    server.response_status = status
+    server.response_location = location
+    server.response_body = b'{"ok":true}'
+    if tls_context is not None:
+        server.socket = tls_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def server_url(server: RedirectTestServer, *, https: bool = False) -> str:
+    scheme = "https" if https else "http"
+    return f"{scheme}://localhost:{server.server_port}"
+
+
+def local_tls_context(tmp_path: Path) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    cert = tmp_path / "localhost.crt"
+    key = tmp_path / "localhost.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert, key)
+    return server_context, ssl.create_default_context(cafile=cert)
+
+
+@pytest.mark.parametrize(
+    ("status", "location_kind"),
+    [
+        (301, "cross_host"),
+        (302, "same_host_alternate_path"),
+        (303, "relative"),
+        (307, "cross_host"),
+        (308, "cross_host"),
+    ],
+)
+def test_sensitive_transport_rejects_redirect_without_followup(
+    status: int, location_kind: str
+) -> None:
+    with redirect_server() as target, redirect_server(status=status) as origin:
+        if location_kind == "cross_host":
+            origin.response_location = f"{server_url(target)}/credential-capture"
+        elif location_kind == "same_host_alternate_path":
+            origin.response_location = f"{server_url(origin)}/alternate"
+        else:
+            origin.response_location = "/relative"
+        request = urllib.request.Request(
+            f"{server_url(origin)}/allowed",
+            headers={"Authorization": "Bot discord-secret"},
+        )
+
+        with pytest.raises(MODULE.urllib.error.HTTPError) as error:
+            MODULE._urlopen_no_redirect(request, timeout=30)
+
+    assert error.value.code == status
+    assert str(error.value) == f"HTTP Error {status}: redirect response rejected"
+    assert len(origin.requests) == 1
+    assert origin.requests[0]["authorization"] == "Bot discord-secret"
+    assert target.requests == []
+
+
+def test_sensitive_transport_rejects_https_to_http_downgrade_without_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tls_context, client_context = local_tls_context(tmp_path)
+    monkeypatch.setattr(
+        MODULE,
+        "_NO_REDIRECT_OPENER",
+        urllib.request.build_opener(
+            MODULE._RejectRedirectProcessor(),
+            urllib.request.HTTPSHandler(context=client_context),
+        ),
+    )
+    with (
+        redirect_server() as target,
+        redirect_server(
+            status=300,
+            location=f"{server_url(target)}/credential-capture?secret=must-not-leak",
+            tls_context=tls_context,
+        ) as origin,
+    ):
+        request = urllib.request.Request(
+            f"{server_url(origin, https=True)}/allowed",
+            headers={"Authorization": "Bearer google-secret"},
+        )
+
+        with pytest.raises(MODULE.urllib.error.HTTPError) as error:
+            MODULE._urlopen_no_redirect(request, timeout=30)
+
+    assert error.value.code == 300
+    assert "secret=must-not-leak" not in str(error.value)
+    assert len(origin.requests) == 1
+    assert origin.requests[0]["authorization"] == "Bearer google-secret"
+    assert target.requests == []
+
+
+@pytest.mark.parametrize(("status", "method"), [(307, "POST"), (308, "PUT")])
+def test_sensitive_transport_never_replays_body_on_307_or_308(
+    status: int, method: str
+) -> None:
+    with (
+        redirect_server() as target,
+        redirect_server(
+            status=status, location=f"{server_url(target)}/credential-capture"
+        ) as origin,
+    ):
+        request = urllib.request.Request(
+            f"{server_url(origin)}/allowed",
+            data=b'{"sensitive":"body"}',
+            method=method,
+            headers={"Authorization": "Bearer vikunja-secret"},
+        )
+
+        with pytest.raises(MODULE.urllib.error.HTTPError):
+            MODULE._urlopen_no_redirect(request, timeout=30)
+
+    assert origin.requests == [
+        {
+            "method": method,
+            "path": "/allowed",
+            "authorization": "Bearer vikunja-secret",
+            "body": b'{"sensitive":"body"}',
+        }
+    ]
+    assert target.requests == []
+
+
+def test_sensitive_transport_preserves_normal_200_response() -> None:
+    with redirect_server() as origin:
+        request = urllib.request.Request(
+            f"{server_url(origin)}/allowed",
+            headers={"Authorization": "Bearer google-secret"},
+        )
+        with MODULE._urlopen_no_redirect(request, timeout=30) as response:
+            assert json.load(response) == {"ok": True}
+
+    assert len(origin.requests) == 1
+
+
+def test_google_sensitive_requests_all_use_central_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[urllib.request.Request] = []
+
+    class Response:
+        def __init__(self, value: dict[str, Any]) -> None:
+            self.value = value
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, *args: Any) -> bytes:
+            return json.dumps(self.value).encode()
+
+    def transport(req: urllib.request.Request, *, timeout: int) -> Response:
+        assert timeout == 30
+        calls.append(req)
+        if req.full_url == "https://oauth2.googleapis.com/token":
+            return Response({"access_token": "google-access"})
+        if req.full_url.startswith("https://oauth2.googleapis.com/tokeninfo?"):
+            return Response({"scope": "calendar", "email": "owner@example.invalid"})
+        if req.full_url.endswith("/calendar/v3/calendars/primary/events/event-id"):
+            return Response({"id": "event-id"})
+        raise AssertionError(f"unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", transport)
+    provider = MODULE.OAuthTokenProvider("client-id", "client-secret", "refresh-secret")
+    assert provider.access_token() == "google-access"
+    assert (
+        provider._load_token_info("google-access")["email"] == "owner@example.invalid"
+    )
+    calendar = MODULE.GoogleCalendarClient(provider, set())
+    assert calendar.get("event-id") == {"id": "event-id"}
+
+    assert len(calls) == 3
+    assert calls[0].get_method() == "POST"
+    assert isinstance(calls[0].data, bytes)
+    assert b"client_secret=client-secret" in calls[0].data
+    assert "access_token=google-access" in calls[1].full_url
+    assert calls[2].get_header("Authorization") == "Bearer google-access"
+
+
+def test_handler_has_no_redirect_capable_urlopen_callsite() -> None:
+    source = MODULE_PATH.read_text()
+    assert "urllib.request.urlopen(" not in source
+    assert source.count("with _urlopen_no_redirect(request, timeout=30)") == 6
 
 
 class FakeAuthorization:
@@ -234,13 +498,13 @@ def test_discord_rest_uses_constant_discord_user_agent_and_allows_live_shape(
             return Response({"id": "456", "guild_id": "123", "type": 0})
         raise AssertionError("unexpected Discord endpoint")
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", discord)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", discord)
     without_user_agent = MODULE.urllib.request.Request(
         "https://discord.com/api/v10/channels/456/messages/789",
         headers={"Authorization": "Bot secret", "Accept": "application/json"},
     )
     with pytest.raises(MODULE.urllib.error.HTTPError) as forbidden:
-        MODULE.urllib.request.urlopen(without_user_agent, timeout=30)
+        discord(without_user_agent, timeout=30)
     assert forbidden.value.code == 403
     calls.clear()
     resolver = MODULE.DiscordAuthorizationResolver(
@@ -301,7 +565,7 @@ def test_discord_transport_rejects_all_other_endpoints_before_network(
         network_calls += 1
         raise AssertionError("network must not be reached")
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", forbidden)
     for path in ("guilds/123", "channels/455", "channels/456/messages", "users/@me"):
         with pytest.raises(MODULE.ContractError, match="discord_operation_forbidden"):
             resolver._discord_request("GET", path)
@@ -791,7 +1055,7 @@ def test_vikunja_transport_rejects_every_non_due_date_operation_before_network(
         network_calls += 1
         raise AssertionError("network must not be reached")
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", forbidden_network)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", forbidden_network)
 
     with pytest.raises(
         MODULE.ContractError, match="vikunja_operation_forbidden"
@@ -878,7 +1142,7 @@ def test_approved_full_access_transport_uses_only_identity_routes_and_due_date_p
             return Response({"tasks": {"read_all": {}, "update": {}, "create": {}}})
         return Response({"id": 42, "due_date": "2030-01-01T00:00:00Z"})
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", urlopen)
 
     assert client.verify_credentials()["least_privilege"] == "not_claimed"
     assert client.get_task(42)["id"] == 42
@@ -1073,7 +1337,7 @@ def test_google_gmail_profile_transport_is_exact_read_only_endpoint(
         calls.append((req.get_method(), req.full_url, req.get_header("Authorization")))
         return Response()
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", urlopen)
     assert MODULE.OAuthTokenProvider._load_gmail_profile("same-token") == {
         "emailAddress": "sascha@example.invalid"
     }
@@ -1733,7 +1997,7 @@ def test_vikunja_wrong_project_field_or_endpoint_is_blocked_before_network(
         calls += 1
         raise AssertionError("network must not be reached")
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", network)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", network)
     with pytest.raises(MODULE.ContractError, match="vikunja_operation_forbidden"):
         client._request(
             method, path, client._update_token, body=body, write=method != "GET"
@@ -1764,7 +2028,7 @@ def test_wrong_create_approval_is_blocked_before_network(
         calls += 1
         raise AssertionError("network must not be reached")
 
-    monkeypatch.setattr(MODULE.urllib.request, "urlopen", network)
+    monkeypatch.setattr(MODULE, "_urlopen_no_redirect", network)
     with pytest.raises(MODULE.ContractError, match="vikunja_operation_forbidden"):
         client._request(
             "PUT",

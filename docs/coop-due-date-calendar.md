@@ -172,6 +172,15 @@ bestehender Gmail+Calendar-Grant ist zulässig, wenn alle gewährten Scopes expl
 Allowlist stehen. Wegen der kombinierten Grant-Capabilities wird keine
 Least-Privilege-Eigenschaft behauptet; Scope ist weiterhin keine Aktionsautorisierung.
 
+Alle Handler-Requests, die Credentials oder sensitive Werte tragen (Discord-Bot-Token,
+Google OAuth-Refresh, `tokeninfo`, Gmail-Profil, Calendar sowie Vikunja), verwenden dieselbe
+zentrale No-Redirect-Transportprimitive. Sie behandelt jeden HTTP-Status von 300 bis 399
+fail closed und erzeugt keine Folgeanfrage. Das gilt unabhängig davon, ob `Location` auf
+einen anderen Host, einen anderen Pfad desselben Hosts, eine relative URL oder einen
+HTTPS→HTTP-Downgrade zeigt; auch 307/308 dürfen Methode, Body oder Authorization nicht
+wiederholen. Redirect-Fehler bleiben generisch und enthalten weder `Location` noch deren
+Query-Parameter.
+
 `VIKUNJA_URL_SHA256` ist der SHA-256 der normalisierten Basis-URL ohne abschließenden
 Slash. `VIKUNJA_IDENTITY_SHA256` ist der SHA-256 der dezimalen, von `GET /api/v1/user`
 gelieferten User-ID. URL-Pin und API-Identität werden vor jedem Write geprüft.

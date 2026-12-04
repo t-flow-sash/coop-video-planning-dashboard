@@ -20,6 +20,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
+from email.message import Message
 from pathlib import Path
 from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
@@ -54,6 +55,27 @@ VIKUNJA_TOKEN_MODES = {"separate_narrow", "approved_full_access"}
 VIKUNJA_FULL_ACCESS_APPROVAL_ID = "1578463495840595970"
 VIKUNJA_CREATE_APPROVAL_ID = "1578472313781878958"
 VIKUNJA_RECONCILE_BACKOFF_SECONDS = (0.0, 0.05, 0.1)
+
+
+class _RejectRedirectProcessor(urllib.request.HTTPErrorProcessor):
+    def http_response(self, request: Any, response: Any) -> Any:
+        status = response.code
+        if 300 <= status < 400:
+            response.close()
+            raise urllib.error.HTTPError(
+                "<redacted>", status, "redirect response rejected", Message(), None
+            )
+        return super().http_response(request, response)
+
+    https_response = http_response
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_RejectRedirectProcessor())
+
+
+def _urlopen_no_redirect(request: urllib.request.Request, *, timeout: int) -> Any:
+    """Open one sensitive request and reject every redirect before any follow-up."""
+    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
 
 
 class ContractError(ValueError):
@@ -425,7 +447,7 @@ class DiscordAuthorizationResolver:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _urlopen_no_redirect(request, timeout=30) as response:
                 value = json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code == 404 and message_path is not None:
@@ -839,7 +861,7 @@ class OAuthTokenProvider:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _urlopen_no_redirect(request, timeout=30) as response:
                 value = json.load(response)
         except (OSError, ValueError, urllib.error.HTTPError) as exc:
             raise ExternalReadError("google_oauth_refresh_failed") from exc
@@ -857,7 +879,7 @@ class OAuthTokenProvider:
             headers={"Accept": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _urlopen_no_redirect(request, timeout=30) as response:
                 value = json.load(response)
         except (OSError, ValueError, urllib.error.HTTPError) as exc:
             raise ExternalReadError("google_tokeninfo_failed") from exc
@@ -876,7 +898,7 @@ class OAuthTokenProvider:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _urlopen_no_redirect(request, timeout=30) as response:
                 value = json.load(response)
         except (OSError, ValueError, urllib.error.HTTPError) as exc:
             raise ExternalReadError("google_gmail_profile_failed") from exc
@@ -953,7 +975,7 @@ class GoogleCalendarClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _urlopen_no_redirect(request, timeout=30) as response:
                 value = json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code == 404 and not write:
@@ -1151,7 +1173,7 @@ class VikunjaClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _urlopen_no_redirect(request, timeout=30) as response:
                 value = json.load(response)
         except (OSError, ValueError, urllib.error.HTTPError) as exc:
             error = ExternalWriteError if write else ExternalReadError
