@@ -49,6 +49,9 @@ jobs:
       - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Slot-based self-hosted runners expose a compatibility GITHUB_WORKSPACE
+          # outside the real checkout root; keep scanning, but skip broken SARIF upload.
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
       - run: pnpm install --frozen-lockfile
       - run: uv sync --project apps/api --all-groups --frozen
       - run: uv run --project apps/api python -m app.database_access provision
