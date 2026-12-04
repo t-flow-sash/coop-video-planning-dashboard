@@ -107,29 +107,40 @@ jobs:
               -c 'test "$(id -u)" -ne 0 && ! touch /read-only-rootfs-probe'
           done
 
+          api_container="coop-api-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          web_container="coop-web-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cleanup_images() {
-            docker rm -f coop-api-smoke coop-web-smoke >/dev/null 2>&1 || true
+            status=$?
+            trap - EXIT INT TERM
+            docker rm -f "$api_container" "$web_container" >/dev/null 2>&1 || true
+            exit "$status"
           }
-          trap cleanup_images EXIT INT TERM
-          docker run -d --name coop-api-smoke --network host --read-only --tmpfs /tmp \
+          trap cleanup_images EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          docker run -d --name "$api_container" --network host --read-only --tmpfs /tmp \
             -e DATABASE_URL="$DATABASE_URL" coop-api:ci >/dev/null
-          docker run -d --name coop-web-smoke -p 3000:3000 --read-only \
+          docker run -d --name "$web_container" -p "127.0.0.1::3000" --read-only \
             --tmpfs /tmp --tmpfs /app/apps/web/.next/cache coop-web:ci >/dev/null
-          for container in coop-api-smoke coop-web-smoke; do
+          web_endpoint="$(docker port "$web_container" 3000/tcp)"
+          [[ "$web_endpoint" == 127.0.0.1:* ]]
+          web_port="${web_endpoint##*:}"
+          [[ "$web_port" =~ ^[0-9]+$ ]]
+          for container in "$api_container" "$web_container"; do
             [[ "$(docker exec "$container" id -u)" -ne 0 ]]
           done
           ready=false
           for _ in {1..30}; do
             if curl -fsS http://127.0.0.1:8000/api/v1/health/live >/dev/null \
-              && curl -fsS http://127.0.0.1:3000/ >/dev/null; then
+              && curl -fsS "http://127.0.0.1:${web_port}/" >/dev/null; then
               ready=true
               break
             fi
             sleep 2
           done
           [[ "$ready" == true ]] || {
-            docker logs coop-api-smoke
-            docker logs coop-web-smoke
+            docker logs "$api_container"
+            docker logs "$web_container"
             exit 1
           }
       - name: Prove migrations from production API image

@@ -1226,6 +1226,13 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
         self.assertIn("Config.User", workflow)
         self.assertIn("id -u", workflow)
 
+    def test_web_image_smoke_uses_a_dynamic_loopback_port(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("-p 3000:3000", workflow)
+        self.assertIn('-p "127.0.0.1::3000"', workflow)
+        self.assertIn("docker port", workflow)
+        self.assertIn("http://127.0.0.1:${web_port}/", workflow)
+
     def test_ci_runs_migrations_from_built_production_image(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("name: Prove migrations from production API image", workflow)
