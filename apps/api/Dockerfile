@@ -33,6 +33,7 @@ COPY --from=builder --chown=app:app /app/.venv ./.venv
 COPY --from=builder --chown=app:app /app/app ./app
 COPY --from=builder --chown=app:app /app/alembic ./alembic
 COPY --from=builder --chown=app:app /app/alembic.ini ./alembic.ini
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN printf '%s' "$SOURCE_REVISION" | grep -Eq '^[0-9a-f]{40}$' \
     && test "$SOURCE_REVISION" != '0000000000000000000000000000000000000000' \
     && printf '%s\n' "$SOURCE_REVISION" > /app/image-source-revision \
