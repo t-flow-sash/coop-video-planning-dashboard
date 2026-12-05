@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "infrastructure" / "due-confirmation-systemd"
+SHA = "1" * 40
+IMAGE_ID = "sha256:" + "2" * 64
+
+
+class DueConfirmationSystemdContractTests(unittest.TestCase):
+    def test_units_are_fixture_only_fail_closed_and_hardened(self) -> None:
+        service = (DEPLOY / "due-confirmation-fixture-shadow.service").read_text()
+        timer = (DEPLOY / "due-confirmation-fixture-shadow.timer").read_text()
+
+        self.assertIn("ConditionPathExists=/etc/coop-due-confirmation/fixture-shadow.enabled", service)
+        self.assertIn("Type=oneshot", service)
+        self.assertIn("ExecStart=/usr/local/libexec/coop-due-confirmation/run-fixture-shadow", service)
+        self.assertIn("NoNewPrivileges=yes", service)
+        self.assertIn("ProtectSystem=strict", service)
+        self.assertIn("ProtectHome=yes", service)
+        self.assertIn("PrivateTmp=yes", service)
+        self.assertIn("CapabilityBoundingSet=", service)
+        self.assertIn("DevicePolicy=closed", service)
+        self.assertIn("ReadWritePaths=/var/lib/coop-due-confirmation", service)
+        self.assertNotIn("live", service.lower())
+        self.assertNotIn("gmail", service.lower())
+        self.assertIn("Persistent=false", timer)
+        self.assertIn("RandomizedDelaySec=", timer)
+
+    def test_runner_is_sendless_digest_pinned_and_networkless(self) -> None:
+        runner = (DEPLOY / "run-fixture-shadow").read_text()
+        self.assertIn("python -m app.due_confirmation.cli shadow", runner)
+        self.assertIn("--fixture /config/fixture.json", runner)
+        self.assertIn("--network none", runner)
+        self.assertIn("--read-only", runner)
+        self.assertIn("--cap-drop ALL", runner)
+        self.assertIn("no-new-privileges", runner)
+        self.assertIn("--user 10001:10001", runner)
+        self.assertNotIn("--env-file", runner)
+        self.assertNotIn("GMAIL_", runner)
+        self.assertNotIn("VIKUNJA_", runner)
+        self.assertNotRegex(runner, r"docker run[^\n]*:[A-Za-z0-9_.-]+")
+        self.assertIn("--cidfile", runner)
+        self.assertIn('cidfile="$ciddir/cid"', runner)
+        self.assertNotIn('cidfile="$(mktemp ', runner)
+        self.assertIn('docker rm -f "$owned_cid"', runner)
+        self.assertNotIn('docker rm -f "$container"', runner)
+
+    def test_fixture_and_mapping_are_synthetic_and_empty(self) -> None:
+        mapping = json.loads((DEPLOY / "case-mapping.fixture.json").read_text())
+        fixture = json.loads((DEPLOY / "fixture.json").read_text())
+        self.assertEqual(mapping, {"schema_version": 4, "cases": []})
+        self.assertEqual(fixture, {"tasks": {}, "threads": {}})
+        corpus = json.dumps({"mapping": mapping, "fixture": fixture}).lower()
+        self.assertNotIn("@", corpus)
+        self.assertNotIn("gmail", corpus)
+        self.assertNotIn("vikunja", corpus)
+
+    def test_sandbox_install_is_idempotent_disabled_and_owner_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = [
+                str(DEPLOY / "install.sh"),
+                "--root",
+                str(root),
+                "--image-id",
+                IMAGE_ID,
+                "--source-revision",
+                SHA,
+            ]
+            subprocess.run(command, cwd=ROOT, check=True)
+            subprocess.run(command, cwd=ROOT, check=True)
+
+            config = root / "etc/coop-due-confirmation"
+            runtime = root / "var/lib/coop-due-confirmation"
+            state = runtime / "state"
+            self.assertFalse((config / "fixture-shadow.enabled").exists())
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((config / "case-mapping.json").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((config / "fixture.json").stat().st_mode), 0o600)
+            expected_runtime_owner = (os.geteuid(), os.getegid())
+            expected_state_owner = (10001, 10001) if os.geteuid() == 0 else expected_runtime_owner
+            self.assertEqual((state.stat().st_uid, state.stat().st_gid), expected_state_owner)
+            self.assertEqual((runtime.stat().st_uid, runtime.stat().st_gid), expected_runtime_owner)
+            self.assertEqual(stat.S_IMODE((config / "image.env").stat().st_mode), 0o600)
+            values = (config / "image.env").read_text()
+            self.assertIn(f"IMAGE_ID={IMAGE_ID}", values)
+            self.assertIn(f"SOURCE_REVISION={SHA}", values)
+
+    def test_enable_script_requires_successful_verify_marker(self) -> None:
+        text = (DEPLOY / "enable-fixture-timer.sh").read_text()
+        self.assertIn("verified-at", text)
+        self.assertIn("fixture-success-count", text)
+        self.assertIn("systemctl enable --now due-confirmation-fixture-shadow.timer", text)
+        self.assertNotIn("due-confirmation-live", text)
+
+    def test_verify_requires_explicit_disabled_unit_state(self) -> None:
+        text = (DEPLOY / "verify.sh").read_text()
+        self.assertIn("UnitFileState", text)
+        self.assertIn('== disabled', text)
+        self.assertNotIn("if systemctl is-enabled", text)
+
+    def test_uninstall_preserves_state_without_explicit_purge(self) -> None:
+        text = (DEPLOY / "uninstall.sh").read_text()
+        self.assertIn("--purge-state", text)
+        self.assertIn('systemctl disable --now "$unit"', text)
+        self.assertIn('systemctl stop "$unit"', text)
+        self.assertIn("stop_installed_units", text)
+        self.assertNotIn("systemctl stop due-confirmation-fixture-shadow.service >/dev/null 2>&1 || true", text)
+        self.assertNotIn("coop-due-date-calendar", text)
+
+    def test_install_fails_closed_when_existing_units_do_not_stop(self) -> None:
+        text = (DEPLOY / "install.sh").read_text()
+        self.assertIn("state_uid=10001", text)
+        self.assertIn("config_uid=0", text)
+        self.assertIn("realpath -e", text)
+        self.assertIn("-type l", text)
+        self.assertIn("stop_installed_units", text)
+        self.assertIn("fixture service remains active", text)
+        self.assertNotIn("systemctl stop due-confirmation-fixture-shadow.service >/dev/null 2>&1 || true", text)
+
+    def test_runner_uses_traversable_staging_and_records_success(self) -> None:
+        text = (DEPLOY / "run-fixture-shadow").read_text()
+        self.assertIn('install -d -o root -g root -m 0700 "$runtime"', text)
+        self.assertIn('chown 10001:10001 "$staging"', text)
+        self.assertIn("fixture-success-count", text)
+        self.assertIn('state="$runtime_state/state"', text)
+
+    def test_build_output_is_atomic_without_chmodding_parent(self) -> None:
+        text = (DEPLOY / "build-image.sh").read_text()
+        self.assertIn("mktemp --tmpdir=", text)
+        self.assertNotIn('install -d -m 0700 "$(dirname "$output")"', text)
+
+    def test_ci_runs_systemd_contract_and_shellcheck(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("scripts.tests.test_due_confirmation_systemd", workflow)
+        self.assertIn("shellcheck infrastructure/due-confirmation-systemd/", workflow)
+
+    def test_scripts_are_executable(self) -> None:
+        for path in DEPLOY.glob("*.sh"):
+            self.assertTrue(os.access(path, os.X_OK), path)
+        for name in ("run-fixture-shadow",):
+            self.assertTrue(os.access(DEPLOY / name, os.X_OK), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

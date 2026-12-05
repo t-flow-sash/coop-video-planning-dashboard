@@ -1,0 +1,12 @@
+[Unit]
+Description=Timer für sendelosen Due-Confirmation Fixture-Shadow
+
+[Timer]
+OnCalendar=*-*-* *:17,47:00
+AccuracySec=1min
+RandomizedDelaySec=2min
+Persistent=false
+Unit=due-confirmation-fixture-shadow.service
+
+[Install]
+WantedBy=timers.target
