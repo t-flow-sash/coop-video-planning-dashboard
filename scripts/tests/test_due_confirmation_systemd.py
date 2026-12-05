@@ -128,10 +128,13 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn("fixture service remains active", text)
         self.assertNotIn("systemctl stop due-confirmation-fixture-shadow.service >/dev/null 2>&1 || true", text)
 
-    def test_runner_uses_traversable_staging_and_records_success(self) -> None:
+    def test_runner_uses_capabilityless_readable_staging_and_records_success(self) -> None:
         text = (DEPLOY / "run-fixture-shadow").read_text()
         self.assertIn('install -d -o root -g root -m 0700 "$runtime"', text)
-        self.assertIn('chown 10001:10001 "$staging"', text)
+        self.assertIn('chmod 0755 "$staging"', text)
+        self.assertIn('install -o root -g root -m 0444', text)
+        self.assertNotIn('chown 10001:10001 "$staging"', text)
+        self.assertIn('export DOCKER_CONFIG="$runtime/docker-config"', text)
         self.assertIn("fixture-success-count", text)
         self.assertIn('state="$runtime_state/state"', text)
 
