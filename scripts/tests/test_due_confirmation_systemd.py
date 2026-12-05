@@ -87,8 +87,10 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((config / "case-mapping.json").stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((config / "fixture.json").stat().st_mode), 0o600)
-            self.assertEqual((state.stat().st_uid, state.stat().st_gid), (10001, 10001))
-            self.assertEqual((runtime.stat().st_uid, runtime.stat().st_gid), (0, 0))
+            expected_runtime_owner = (os.geteuid(), os.getegid())
+            expected_state_owner = (10001, 10001) if os.geteuid() == 0 else expected_runtime_owner
+            self.assertEqual((state.stat().st_uid, state.stat().st_gid), expected_state_owner)
+            self.assertEqual((runtime.stat().st_uid, runtime.stat().st_gid), expected_runtime_owner)
             self.assertEqual(stat.S_IMODE((config / "image.env").stat().st_mode), 0o600)
             values = (config / "image.env").read_text()
             self.assertIn(f"IMAGE_ID={IMAGE_ID}", values)
@@ -118,6 +120,8 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
 
     def test_install_fails_closed_when_existing_units_do_not_stop(self) -> None:
         text = (DEPLOY / "install.sh").read_text()
+        self.assertIn("state_uid=10001", text)
+        self.assertIn("config_uid=0", text)
         self.assertIn("realpath -e", text)
         self.assertIn("-type l", text)
         self.assertIn("stop_installed_units", text)
