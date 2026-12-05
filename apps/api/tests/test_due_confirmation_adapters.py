@@ -54,6 +54,22 @@ def test_shadow_read_source_has_no_write_capability() -> None:
     assert "append_comment" not in LiveReadSource.__dict__
 
 
+def test_empty_vikunja_page_with_zero_total_pages_is_an_empty_collection() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._get_json = lambda *_args, **_kwargs: {
+        "items": [],
+        "total": 0,
+        "total_pages": 0,
+    }
+    assert instance._items("/tasks/74/comments") == []
+
+
+def test_null_task_labels_are_provider_empty_but_missing_labels_fail_closed() -> None:
+    assert LiveReadSource._task_has_label({"labels": None}, 3) is False
+    with pytest.raises(ValueError, match="mute_label_state_unreadable"):
+        LiveReadSource._task_has_label({}, 3)
+
+
 def test_duplicate_participant_headers_are_rejected_before_parsing() -> None:
     entry = {
         "payload": {

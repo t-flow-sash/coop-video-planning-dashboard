@@ -154,6 +154,10 @@ class LiveReadSource:
                 raise ValueError("vikunja_pagination_invalid")
             result.extend(items)
             total_pages = raw.get("total_pages")
+            if total_pages == 0:
+                if page == 1 and not items and raw.get("total") == 0:
+                    return []
+                raise ValueError("vikunja_pagination_invalid")
             if not isinstance(total_pages, int) or not 1 <= total_pages < _MAX_PAGES + 1:
                 raise ValueError("vikunja_pagination_invalid")
             if page == total_pages:
@@ -197,7 +201,11 @@ class LiveReadSource:
 
     @staticmethod
     def _task_has_label(task: dict[str, Any], label_id: int) -> bool:
-        labels = task.get("labels")
+        if "labels" not in task:
+            raise ValueError("mute_label_state_unreadable")
+        labels = task["labels"]
+        if labels is None:
+            labels = []
         if not isinstance(labels, list):
             raise ValueError("mute_label_state_unreadable")
         seen: set[int] = set()
