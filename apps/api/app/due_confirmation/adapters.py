@@ -340,10 +340,9 @@ class LiveReadSource:
         for bucket in bucket_groups:
             bucket_id = bucket.get("id")
             title = bucket.get("title")
-            if "tasks" not in bucket:
-                return False, "unreadable", "task_activity_unknown"
-            tasks = bucket["tasks"]
-            if tasks is None:
+            count = bucket.get("count")
+            tasks = bucket.get("tasks")
+            if tasks is None and count == 0:
                 tasks = []
             if (
                 not isinstance(bucket_id, int)
@@ -353,7 +352,11 @@ class LiveReadSource:
                 or title not in _CANONICAL_BUCKETS
                 or bucket_id in bucket_by_id
                 or title in bucket_by_id.values()
+                or not isinstance(count, int)
+                or isinstance(count, bool)
+                or count < 0
                 or not isinstance(tasks, list)
+                or len(tasks) != count
                 or not all(isinstance(item, dict) for item in tasks)
             ):
                 return False, "unreadable", "task_activity_unknown"

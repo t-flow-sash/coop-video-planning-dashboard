@@ -319,16 +319,19 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
         {
             "id": 1,
             "title": "Entwurf / Freigabe erforderlich",
+            "count": 0,
             "tasks": [],
         },
         {
             "id": 7,
             "title": "Abgeschlossen / abgesagt / archiviert",
+            "count": 0,
             "tasks": [],
         },
     ]
     task_in_view = {"id": 101, "project_id": 10, "done": False}
     buckets[0]["tasks"] = [task_in_view]
+    buckets[0]["count"] = 1
 
     def items(path: str) -> list[dict[str, Any]]:
         if path.endswith("/buckets/tasks"):
@@ -347,7 +350,9 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
     task_in_view["done"] = False
     buckets[0]["tasks"] = []
+    buckets[0]["count"] = 0
     buckets[1]["tasks"] = [task_in_view]
+    buckets[1]["count"] = 1
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
     buckets[1]["title"] = "unknown"
     active, _fingerprint, reason = instance._activity_snapshot(task(101), 10, 20)
@@ -357,13 +362,16 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
 
 def test_activity_snapshot_blocks_exact_view_done_or_archive_drift() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
-    buckets = [{"id": 1, "title": "Eingang / Bewertung", "tasks": []}]
+    buckets = [
+        {"id": 1, "title": "Eingang / Bewertung", "count": 0, "tasks": []}
+    ]
     task_in_view: dict[str, Any] = {
         "id": 101,
         "project_id": 10,
         "done": False,
     }
     buckets[0]["tasks"] = [task_in_view]
+    buckets[0]["count"] = 1
 
     def items(path: str) -> list[dict[str, Any]]:
         if path.endswith("/buckets/tasks"):
