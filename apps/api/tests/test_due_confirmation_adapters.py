@@ -341,6 +341,8 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
     cast(Any, instance)._unpaginated_items = items
     cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
     assert instance._activity_snapshot(task(101), 10, 20)[0] is True
+    buckets[1]["tasks"] = None
+    assert instance._activity_snapshot(task(101), 10, 20)[0] is True
     task_in_view["done"] = True
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
     task_in_view["done"] = False

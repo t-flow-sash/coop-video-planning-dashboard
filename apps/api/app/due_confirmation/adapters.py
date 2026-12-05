@@ -340,7 +340,11 @@ class LiveReadSource:
         for bucket in bucket_groups:
             bucket_id = bucket.get("id")
             title = bucket.get("title")
-            tasks = bucket.get("tasks")
+            if "tasks" not in bucket:
+                return False, "unreadable", "task_activity_unknown"
+            tasks = bucket["tasks"]
+            if tasks is None:
+                tasks = []
             if (
                 not isinstance(bucket_id, int)
                 or isinstance(bucket_id, bool)
