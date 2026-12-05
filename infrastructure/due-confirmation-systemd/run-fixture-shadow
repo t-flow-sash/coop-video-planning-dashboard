@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+config=/etc/coop-due-confirmation
+runtime_state=/var/lib/coop-due-confirmation
+state="$runtime_state/state"
+runtime=/run/coop-due-confirmation
+metadata="$config/image.env"
+[[ -r "$metadata" ]]
+image_id=""
+source_revision=""
+while IFS='=' read -r key value; do
+  case "$key" in
+    IMAGE_ID) image_id="$value" ;;
+    SOURCE_REVISION) source_revision="$value" ;;
+  esac
+done < "$metadata"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+[[ "$(docker image inspect --format '{{.Id}}' "$image_id")" == "$image_id" ]]
+[[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$source_revision" ]]
+[[ "$(docker run --rm --network none --read-only --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
+
+install -d -o root -g root -m 0700 "$runtime"
+exec 9>"$runtime/run.lock"
+flock -n 9 || { echo '{"ok":false,"error":"already_running"}'; exit 75; }
+staging="$(mktemp -d "$runtime/config.XXXXXX")"
+ciddir="$(mktemp -d "$runtime/container.XXXXXX")"
+cidfile="$ciddir/cid"
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM
+  owned_cid=""
+  [[ -f "$cidfile" ]] && owned_cid="$(<"$cidfile")"
+  if [[ "$owned_cid" =~ ^[0-9a-f]{12,64}$ ]]; then
+    docker rm -f "$owned_cid" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$ciddir"
+  rm -rf -- "$staging"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+install -o 10001 -g 10001 -m 0400 "$config/case-mapping.json" "$staging/case-mapping.json"
+install -o 10001 -g 10001 -m 0400 "$config/fixture.json" "$staging/fixture.json"
+chown 10001:10001 "$staging"
+chmod 0500 "$staging"
+
+docker run --rm --cidfile "$cidfile" --name "coop-due-confirmation-fixture-shadow-$$" \
+  --label com.tflow.coop.due-confirmation=fixture-shadow \
+  --network none \
+  --read-only \
+  --user 10001:10001 \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --pids-limit 64 \
+  --memory 256m \
+  --cpus 0.50 \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
+  --mount "type=bind,src=$staging,dst=/config,readonly" \
+  --mount "type=bind,src=$state,dst=/state" \
+  "$image_id" python -m app.due_confirmation.cli shadow \
+    --mapping /config/case-mapping.json \
+    --state /state/state.sqlite3 \
+    --fixture /config/fixture.json
+
+count_file="$runtime_state/fixture-success-count"
+count="$(<"$count_file")"
+[[ "$count" =~ ^[0-9]+$ ]]
+next=$((count + 1))
+temp_count="$(mktemp --tmpdir="$runtime_state" .fixture-success-count.XXXXXX)"
+printf '%s\n' "$next" > "$temp_count"
+chown root:root "$temp_count"
+chmod 0600 "$temp_count"
+mv -f -- "$temp_count" "$count_file"
