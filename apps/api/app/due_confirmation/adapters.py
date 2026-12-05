@@ -361,9 +361,7 @@ class LiveReadSource:
             ):
                 return False, "unreadable", "task_activity_unknown"
             bucket_by_id[bucket_id] = title
-            task_matches.extend(
-                (bucket_id, item) for item in tasks if item.get("id") == task_id
-            )
+            task_matches.extend((bucket_id, item) for item in tasks if item.get("id") == task_id)
         if len(task_matches) != 1:
             return False, "unreadable", "task_activity_unknown"
         bucket_id, current = task_matches[0]

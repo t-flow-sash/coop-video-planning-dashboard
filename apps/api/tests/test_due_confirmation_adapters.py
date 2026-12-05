@@ -19,14 +19,13 @@ def test_vikunja_base_url_accepts_exact_pinned_https_and_loopback_http() -> None
     https_url = "https://vikunja.example.test:8443"
     loopback_url = "http://127.0.0.1:18443"
     assert (
-        _validated_vikunja_base_url(
-            https_url, hashlib.sha256(https_url.encode()).hexdigest()
-        )
+        _validated_vikunja_base_url(https_url, hashlib.sha256(https_url.encode()).hexdigest())
         == https_url
     )
-    assert _validated_vikunja_base_url(
-        loopback_url, hashlib.sha256(loopback_url.encode()).hexdigest()
-    ) == loopback_url
+    assert (
+        _validated_vikunja_base_url(loopback_url, hashlib.sha256(loopback_url.encode()).hexdigest())
+        == loopback_url
+    )
 
 
 @pytest.mark.parametrize(
@@ -362,9 +361,7 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
 
 def test_activity_snapshot_blocks_exact_view_done_or_archive_drift() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
-    buckets = [
-        {"id": 1, "title": "Eingang / Bewertung", "count": 0, "tasks": []}
-    ]
+    buckets = [{"id": 1, "title": "Eingang / Bewertung", "count": 0, "tasks": []}]
     task_in_view: dict[str, Any] = {
         "id": 101,
         "project_id": 10,
