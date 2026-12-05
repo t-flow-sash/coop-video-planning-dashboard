@@ -111,13 +111,21 @@ def _python_route_inventory(path: Path) -> tuple[set[tuple[str, str]], list[str]
                 if isinstance(node, ast.Import)
                 else [node.module or ""]
             )
-            if any(module.startswith("app.ingestion") for module in modules) and path.name not in {
+            existing_ingestion_modules = {
                 "gmail_semantic.py",
                 "gmail_semantic_delta.py",
                 "gmail_semantic_queue.py",
-                # Operator-only route provisioning; no CLI, scheduler or API import.
                 "gmail_route_provision.py",
-            }:
+            }
+            exact_due_modules = {
+                ("app", "due_confirmation", "adapters.py"),
+                ("app", "due_confirmation", "delivery.py"),
+            }
+            if (
+                any(module.startswith("app.ingestion") for module in modules)
+                and path.name not in existing_ingestion_modules
+                and path.parts[-3:] not in exact_due_modules
+            ):
                 violations.append(f"API/service imports ingestion runtime: {path}")
         if (
             isinstance(node, ast.Call)
@@ -298,6 +306,11 @@ def readonly_scope_violations(root: Path) -> list[str]:
         ),
         ("infrastructure/import/gmail-recurring-cronjobs.yaml", "CronJob", "gmail-import-delta"),
         ("infrastructure/semantic/semantic-cronjob.yaml", "CronJob", "gmail-semantic-worker"),
+        (
+            "infrastructure/due-confirmation/cronjob.yaml",
+            "CronJob",
+            "due-confirmation-shadow",
+        ),
     }
     for path in _operational_files(root):
         violations.extend(_semantic_surface_violations(path, root))

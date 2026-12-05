@@ -94,14 +94,18 @@ jobs:
       - run: pnpm --filter web typecheck
       - run: pnpm --filter web test
       - run: node --test scripts/tests/*.test.mjs
-      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release
+      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_due_confirmation_gitops scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release
       - run: node --check scripts/e2e-gateway.mjs
       - run: pnpm --filter web build
       - name: Build and smoke-test production images
         run: |
           set -Eeuo pipefail
-          docker build --tag coop-api:ci --file apps/api/Dockerfile apps/api
+          source_revision="$(git rev-parse HEAD)"
+          docker build --build-arg SOURCE_REVISION="$source_revision" --tag coop-api:ci --file apps/api/Dockerfile apps/api
           docker build --tag coop-web:ci --file apps/web/Dockerfile .
+
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' coop-api:ci)" = "$source_revision"
+          test "$(docker run --rm --entrypoint cat coop-api:ci /app/image-source-revision)" = "$source_revision"
 
           for image in coop-api:ci coop-web:ci; do
             configured_user="$(docker image inspect --format '{{.Config.User}}' "$image")"
@@ -190,7 +194,7 @@ jobs:
             | sha256sum --check --strict
           tar -xzf "$archive" -C "$RUNNER_TEMP" kubeconform
           schema_catalog='https://raw.githubusercontent.com/datreeio/CRDs-catalog/63669a570e231d4f1f8396d229a1de512bcf0a34/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
-          for dir in infrastructure/storage infrastructure/database infrastructure/migration infrastructure/import infrastructure/semantic infrastructure/apps infrastructure/ingress infrastructure/backup clusters/production; do
+          for dir in infrastructure/storage infrastructure/database infrastructure/migration infrastructure/import infrastructure/semantic infrastructure/due-confirmation infrastructure/apps infrastructure/ingress infrastructure/backup clusters/production; do
             output="$RUNNER_TEMP/$(echo "$dir" | tr / -).yaml"
             # Flux removes top-level SOPS metadata before apply. Strip only that
             # metadata block here; encrypted Secret values remain schema-checked.
@@ -200,7 +204,7 @@ jobs:
               !skip { print }
             ' > "$output"
             uv run --with pyyaml==6.0.3 -- python3 scripts/validate-rendered-images.py < "$output"
-            if [[ "$dir" != infrastructure/import && "$dir" != infrastructure/semantic ]] && grep -Eq 'git-0{12}|sha256:0{64}' "$output"; then
+            if [[ "$dir" != infrastructure/import && "$dir" != infrastructure/semantic && "$dir" != infrastructure/due-confirmation ]] && grep -Eq 'git-0{12}|sha256:0{64}' "$output"; then
               echo "Unpromoted image sentinel remains in deployable render: $dir" >&2
               exit 1
             fi
@@ -212,6 +216,16 @@ jobs:
           docs = [doc for doc in yaml.safe_load_all(open(sys.argv[1])) if doc]
           jobs = [doc for doc in docs if doc.get("kind") == "CronJob"]
           assert len(jobs) == 3 and all(job["spec"].get("suspend") is True for job in jobs)
+          ' "$output"
+            fi
+            if [[ "$dir" == infrastructure/due-confirmation ]] && grep -Eq 'git-0{12}|sha256:0{64}' "$output"; then
+              uv run --with pyyaml==6.0.3 -- python3 -c '
+          import sys, yaml
+          docs = [doc for doc in yaml.safe_load_all(open(sys.argv[1])) if doc]
+          jobs = [doc for doc in docs if doc.get("kind") == "CronJob"]
+          assert len(jobs) == 1 and jobs[0]["spec"].get("suspend") is True
+          container = jobs[0]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+          assert container["args"][0] == "shadow"
           ' "$output"
             fi
             if [[ "$dir" == infrastructure/semantic ]]; then

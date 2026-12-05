@@ -65,7 +65,8 @@ if [[ -n "$(git status --porcelain --untracked-files=all -- apps packages packag
 fi
 
 docker build --file apps/api/Dockerfile \
-  --label "org.opencontainers.image.revision=${git_sha}" --tag "${api_image}:${tag}" apps/api
+  --build-arg "SOURCE_REVISION=${git_sha}" \
+  --tag "${api_image}:${tag}" apps/api
 docker build --file apps/web/Dockerfile \
   --build-arg NEXT_PUBLIC_API_URL=/api/v1 \
   --label "org.opencontainers.image.revision=${git_sha}" --tag "${web_image}:${tag}" .

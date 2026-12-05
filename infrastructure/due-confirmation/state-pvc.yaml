@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: due-confirmation-state
+  labels:
+    app.kubernetes.io/name: due-confirmation
+    app.kubernetes.io/part-of: coop-video-planning
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

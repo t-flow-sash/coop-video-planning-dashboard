@@ -1,0 +1,85 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: due-confirmation-shadow
+  labels: &labels
+    app.kubernetes.io/name: due-confirmation
+    app.kubernetes.io/part-of: coop-video-planning
+    coop.example.com/due-confirmation: "true"
+spec:
+  # Independent exact-SHA review, credential provisioning and a shadow baseline
+  # are mandatory before an operator may change this field.
+  suspend: true
+  schedule: "7,37 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    metadata:
+      labels: *labels
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels: *labels
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: worker
+              image: 127.0.0.1:5000/coop-api:git-000000000000@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "app.due_confirmation.cli"]
+              args:
+                - shadow
+                - --mapping
+                - /config/case-mapping.json
+                - --state
+                - /state/state.sqlite3
+              env:
+                - {name: DUE_CONFIRMATION_ARMED, value: "false"}
+                - {name: DUE_CONFIRMATION_KILL_SWITCH, value: "true"}
+                - {name: HTTPS_PROXY, value: "http://gmail-egress-proxy:10000"}
+                - {name: HTTP_PROXY, value: "http://gmail-egress-proxy:10000"}
+                - {name: NO_PROXY, value: "127.0.0.1,localhost"}
+                - name: VIKUNJA_URL
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_URL}}
+                - name: VIKUNJA_TOKEN
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_TOKEN}}
+                - name: GMAIL_CLIENT_ID
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: GMAIL_CLIENT_ID}}
+                - name: GMAIL_CLIENT_SECRET
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: GMAIL_CLIENT_SECRET}}
+                - name: GMAIL_REFRESH_TOKEN
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: GMAIL_REFRESH_TOKEN}}
+                - name: GMAIL_ACCOUNT
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: GMAIL_ACCOUNT}}
+                - name: GMAIL_ACCOUNT_SHA256
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: GMAIL_ACCOUNT_SHA256}}
+              resources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 512Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: ["ALL"]}
+              volumeMounts:
+                - {name: config, mountPath: /config, readOnly: true}
+                - {name: state, mountPath: /state}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: config
+              configMap: {name: due-confirmation-mapping}
+            - name: state
+              persistentVolumeClaim: {claimName: due-confirmation-state}
+            - name: tmp
+              emptyDir: {sizeLimit: 64Mi}
