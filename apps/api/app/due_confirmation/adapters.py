@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
@@ -73,13 +75,49 @@ _CANONICAL_BUCKETS = {
 _TERMINAL_BUCKET = "Abgeschlossen / abgesagt / archiviert"
 
 
+def _validated_vikunja_base_url(raw_url: str, expected_sha256: str) -> str:
+    """Accept only an exact pinned HTTPS URL or an exact pinned loopback HTTP URL."""
+    url = raw_url.rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("vikunja_configuration_invalid") from error
+    if (
+        not url
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+        or not hmac.compare_digest(hashlib.sha256(url.encode()).hexdigest(), expected_sha256)
+        or parsed.username is not None
+        or parsed.password is not None
+        or not host
+        or port is None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("vikunja_configuration_invalid")
+    loopback = host.casefold() == "localhost"
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise ValueError("vikunja_configuration_invalid")
+    return url
+
+
 class LiveReadSource:
     """Read exact mapped Vikunja tasks, topology, labels and complete Gmail threads."""
 
     def __init__(self) -> None:
-        self._vikunja_url = os.environ.get("VIKUNJA_URL", "").rstrip("/")
+        self._vikunja_url = _validated_vikunja_base_url(
+            os.environ.get("VIKUNJA_URL", ""),
+            os.environ.get("VIKUNJA_URL_SHA256", ""),
+        )
         self._vikunja_token = os.environ.get("VIKUNJA_TOKEN", "")
-        if not self._vikunja_url.startswith("https://") or not self._vikunja_token:
+        if not self._vikunja_token:
             raise ValueError("vikunja_configuration_invalid")
         self._gmail = GmailClient(GmailConfig.from_env())
 

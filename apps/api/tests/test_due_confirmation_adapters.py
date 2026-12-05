@@ -1,13 +1,53 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any, cast
 
 import pytest
 
-from app.due_confirmation.adapters import LiveReadSource, _validated_headers
+from app.due_confirmation.adapters import (
+    LiveReadSource,
+    _validated_headers,
+    _validated_vikunja_base_url,
+)
 from app.due_confirmation.core import CaseMapping
 
 pytestmark = pytest.mark.no_db
+
+
+def test_vikunja_base_url_accepts_exact_pinned_https_and_loopback_http() -> None:
+    https_url = "https://vikunja.example.test:8443"
+    loopback_url = "http://127.0.0.1:18443"
+    assert (
+        _validated_vikunja_base_url(
+            https_url, hashlib.sha256(https_url.encode()).hexdigest()
+        )
+        == https_url
+    )
+    assert _validated_vikunja_base_url(
+        loopback_url, hashlib.sha256(loopback_url.encode()).hexdigest()
+    ) == loopback_url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://vikunja.example.test:3456",
+        "http://127.0.0.1:18443/api",
+        "http://user@127.0.0.1:18443",
+        "http://127.0.0.1:18443?token=value",
+    ],
+)
+def test_vikunja_base_url_rejects_untrusted_http_and_url_components(url: str) -> None:
+    with pytest.raises(ValueError, match="vikunja_configuration_invalid"):
+        _validated_vikunja_base_url(url, hashlib.sha256(url.encode()).hexdigest())
+
+
+def test_vikunja_base_url_rejects_missing_or_wrong_pin() -> None:
+    url = "https://vikunja.example.test"
+    for pin in ("", "0" * 64):
+        with pytest.raises(ValueError, match="vikunja_configuration_invalid"):
+            _validated_vikunja_base_url(url, pin)
 
 
 def test_shadow_read_source_has_no_write_capability() -> None:
