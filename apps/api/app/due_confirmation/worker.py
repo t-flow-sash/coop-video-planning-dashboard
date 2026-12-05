@@ -270,6 +270,54 @@ class LiveWorker:
         self._source.append_comment(pending.coop_task_id, comment, event_key)
         self._store.mark_commented(action_key)
 
+    def _gate_unattempted_dispatch(
+        self,
+        mapping: CaseMapping,
+        pending: PendingWork,
+        evidence: CaseEvidence,
+    ) -> dict[str, str] | None:
+        """Fail closed unless live source evidence still matches the pending snapshot."""
+        if not evidence.topology_valid:
+            self._store.observe(mapping, evidence.observation, muted=True)
+            return _report(
+                mapping,
+                "REVIEW_REQUIRED",
+                evidence.review_reason or "safety_evidence_invalid",
+            )
+        if not evidence.activity_active:
+            self._store.block_activity(
+                mapping,
+                evidence.observation,
+                evidence.activity_fingerprint,
+            )
+            return _report(
+                mapping,
+                "REVIEW_REQUIRED",
+                evidence.review_reason or "task_inactive",
+            )
+        if evidence.muted:
+            result = self._store.observe(mapping, evidence.observation, muted=True)
+            return _report(mapping, result.state, result.reason)
+        if _pending_matches(mapping, evidence, pending):
+            return None
+        if mapping_fingerprint(mapping) != pending.mapping_fingerprint:
+            self._store.invalidate_evidence(pending.transition_key)
+            reason = "pending_source_drift"
+        elif (
+            evidence.observation.approval_author_user_id != mapping.authorized_vikunja_user_id
+            or evidence.observation.approval_fingerprint != pending.approval_fingerprint
+        ):
+            self._store.invalidate_evidence(pending.transition_key)
+            reason = "approval_actor_drift"
+        else:
+            self._store.block_activity(
+                mapping,
+                evidence.observation,
+                evidence.activity_fingerprint,
+            )
+            reason = "pending_source_drift"
+        return _report(mapping, "REVIEW_REQUIRED", reason)
+
     def run(self, mappings: list[CaseMapping]) -> list[dict[str, str]]:
         reports: list[dict[str, str]] = []
         sent_count = 0
@@ -374,52 +422,12 @@ class LiveWorker:
                 action_key = intent.action_key
                 action_kind = decision.action_kind
 
-            # Re-read due date, topology and inherited labels immediately before dispatch.
+            # Re-attest before the final Gmail reconciliation. A second identical gate
+            # below closes source races during that network read.
             pre_dispatch = _normalized_evidence(self._source.case(mapping))
-            if not pre_dispatch.topology_valid:
-                self._store.observe(mapping, pre_dispatch.observation, muted=True)
-                reports.append(
-                    _report(
-                        mapping,
-                        "REVIEW_REQUIRED",
-                        pre_dispatch.review_reason or "safety_evidence_invalid",
-                    )
-                )
-                continue
-            if not pre_dispatch.activity_active:
-                self._store.block_activity(
-                    mapping,
-                    pre_dispatch.observation,
-                    pre_dispatch.activity_fingerprint,
-                )
-                reports.append(
-                    _report(
-                        mapping,
-                        "REVIEW_REQUIRED",
-                        pre_dispatch.review_reason or "task_inactive",
-                    )
-                )
-                continue
-            if pre_dispatch.muted:
-                result = self._store.observe(mapping, pre_dispatch.observation, muted=True)
-                reports.append(_report(mapping, result.state, result.reason))
-                continue
-            if not _pending_matches(mapping, pre_dispatch, pending):
-                if (
-                    pre_dispatch.observation.approval_author_user_id
-                    != mapping.authorized_vikunja_user_id
-                    or pre_dispatch.observation.approval_fingerprint != pending.approval_fingerprint
-                ):
-                    self._store.invalidate_evidence(pending.transition_key)
-                    reason = "approval_actor_drift"
-                else:
-                    self._store.block_activity(
-                        mapping,
-                        pre_dispatch.observation,
-                        pre_dispatch.activity_fingerprint,
-                    )
-                    reason = "pending_source_drift"
-                reports.append(_report(mapping, "REVIEW_REQUIRED", reason))
+            gate_report = self._gate_unattempted_dispatch(mapping, pending, pre_dispatch)
+            if gate_report is not None:
+                reports.append(gate_report)
                 continue
             messages = self._source.thread(mapping.gmail_thread_id)
             receipt = self._store.reconcile(action_key, messages)
@@ -435,6 +443,16 @@ class LiveWorker:
                 ):
                     self._store.invalidate_evidence(pending.transition_key)
                     reports.append(_report(mapping, "REVIEW_REQUIRED", "gmail_thread_drift"))
+                    continue
+
+            if receipt.state != "SENT_VERIFIED":
+                # This is the last external read before the atomic dispatch claim.
+                # Keep this gate structurally adjacent to begin_dispatch: only local
+                # checks and the state-store compare-and-swap may occur after it.
+                final_dispatch = _normalized_evidence(self._source.case(mapping))
+                gate_report = self._gate_unattempted_dispatch(mapping, pending, final_dispatch)
+                if gate_report is not None:
+                    reports.append(gate_report)
                     continue
             if (
                 receipt.state != "SENT_VERIFIED"

@@ -161,6 +161,88 @@ class TerminalAfterAttemptSource(Source):
         )
 
 
+class DriftDuringFinalGmailReadSource(Source):
+    def __init__(self, drift: str) -> None:
+        super().__init__()
+        self.drift = drift
+        self.case_reads = 0
+        self.thread_reads = 0
+        self.drifted = False
+        self.mapping: CaseMapping | None = None
+
+    def thread(self, thread_id: str) -> list[ThreadMessage]:
+        self.thread_reads += 1
+        messages = super().thread(thread_id)
+        if self.thread_reads == 2:
+            self.drifted = True
+        return messages
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        evidence = super().case(mapping)
+        if not self.drifted:
+            return evidence
+        if self.drift == "mapping":
+            assert self.mapping is not None
+            object.__setattr__(self.mapping, "template_version", "drifted-template")
+            return evidence
+        if self.drift == "terminal":
+            return replace(
+                evidence,
+                activity_active=False,
+                activity_fingerprint="coop-terminal-during-gmail-read",
+                review_reason="coop_task_terminal",
+            )
+        if self.drift == "mute":
+            return replace(evidence, muted=True, review_reason="coop_task_muted")
+        if self.drift == "approval_author":
+            return replace(
+                evidence,
+                observation=replace(evidence.observation, approval_author_user_id=77),
+            )
+        if self.drift == "approval_fingerprint":
+            return replace(
+                evidence,
+                observation=replace(evidence.observation, approval_fingerprint="approval-v2"),
+            )
+        if self.drift == "approval_comment":
+            return replace(
+                evidence,
+                observation=replace(evidence.observation, approval_comment_id=99),
+            )
+        if self.drift == "topology":
+            return replace(
+                evidence,
+                topology_valid=False,
+                review_reason="master_task_terminal",
+            )
+        return evidence
+
+
+class OrderedSource(Source):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self.events = events
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.events.append("case")
+        return super().case(mapping)
+
+    def thread(self, thread_id: str) -> list[ThreadMessage]:
+        self.events.append("thread")
+        return super().thread(thread_id)
+
+
+class OrderedStateStore(StateStore):
+    def __init__(self, path: Path, events: list[str]) -> None:
+        super().__init__(path)
+        self.events = events
+
+    def begin_dispatch(self, action_key: str) -> bool:
+        self.events.append("begin_dispatch")
+        return super().begin_dispatch(action_key)
+
+
 class LostAckDelivery:
     def __init__(self) -> None:
         self.payload: DispatchPayload | None = None
@@ -205,6 +287,16 @@ class SuccessfulDelivery:
         )
 
 
+class OrderedDelivery(SuccessfulDelivery):
+    def __init__(self, source: Source, events: list[str]) -> None:
+        super().__init__(source)
+        self.events = events
+
+    def send(self, payload: DispatchPayload) -> None:
+        self.events.append("send")
+        super().send(payload)
+
+
 def mapping_file(path: Path) -> Path:
     snapshot = Source().thread_messages
     path.write_text(
@@ -246,6 +338,19 @@ def mapping_file(path: Path) -> Path:
             }
         )
     )
+    return path
+
+
+def package_mapping_file(path: Path) -> Path:
+    mapping_file(path)
+    payload = json.loads(path.read_text())
+    payload["cases"][0].update(
+        topology="package_deliverable",
+        master_task_id=300,
+        master_project_id=10,
+        master_view_id=20,
+    )
+    path.write_text(json.dumps(payload))
     return path
 
 
@@ -297,6 +402,77 @@ def test_terminal_transition_immediately_before_dispatch_invalidates_intent(tmp_
     assert result[0]["reason"] == "coop_task_terminal"
     assert delivery.payload is None
     assert store.pending_work("case-1") is None
+
+
+@pytest.mark.parametrize(
+    ("drift", "reason"),
+    [
+        ("terminal", "coop_task_terminal"),
+        ("approval_author", "approval_actor_drift"),
+        ("approval_fingerprint", "approval_actor_drift"),
+        ("approval_comment", "pending_source_drift"),
+        ("topology", "master_task_terminal"),
+        ("mapping", "pending_source_drift"),
+    ],
+)
+def test_final_gate_blocks_drift_that_occurs_during_last_gmail_read(
+    tmp_path: Path, drift: str, reason: str
+) -> None:
+    mapping_path = tmp_path / "mapping.json"
+    mappings = load_mappings(
+        package_mapping_file(mapping_path) if drift == "topology" else mapping_file(mapping_path)
+    )
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = DriftDuringFinalGmailReadSource(drift)
+    source.mapping = mappings[0]
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == reason
+    assert source.case_reads == 4
+    assert source.thread_reads == 2
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+
+
+def test_final_gate_blocks_inherited_mute_set_during_last_gmail_read(tmp_path: Path) -> None:
+    mappings = load_mappings(package_mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = DriftDuringFinalGmailReadSource("mute")
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "MUTED_BASELINE"
+    assert source.case_reads == 4
+    assert source.thread_reads == 2
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+
+
+def test_final_gate_is_immediately_adjacent_to_dispatch_without_external_read(
+    tmp_path: Path,
+) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    events: list[str] = []
+    store = OrderedStateStore(tmp_path / "state.sqlite3", events)
+    source = OrderedSource(events)
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = OrderedDelivery(source, events)
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "SENT_VERIFIED"
+    assert delivery.calls == 1
+    dispatch = events.index("begin_dispatch")
+    assert events[dispatch - 1 : dispatch + 2] == ["case", "begin_dispatch", "send"]
 
 
 def test_terminal_before_candidate_rebaselines_without_transition(tmp_path: Path) -> None:
