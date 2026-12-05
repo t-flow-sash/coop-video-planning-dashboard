@@ -64,6 +64,11 @@ def mapping(*, master: int | None = None) -> CaseMapping:
         signature="Sascha",
         due_date_semantics="partner_publication_date",
         provenance="sascha-approved:test",
+        authorized_vikunja_user_id=42,
+        coop_project_id=10,
+        coop_view_id=20,
+        master_project_id=10 if master else None,
+        master_view_id=20 if master else None,
         topology="package_deliverable" if master else "single",
         master_task_id=master,
     )
@@ -72,7 +77,8 @@ def mapping(*, master: int | None = None) -> CaseMapping:
 def source(tasks: dict[int, dict[str, Any]], labels: list[dict[str, Any]]) -> LiveReadSource:
     instance = LiveReadSource.__new__(LiveReadSource)
     cast(Any, instance)._task_raw = lambda task_id: tasks[task_id]
-    cast(Any, instance)._approval_proven = lambda *_: True
+    cast(Any, instance)._approval_snapshot = lambda *_: (7, 42, "approval-fingerprint")
+    cast(Any, instance)._activity_snapshot = lambda *_: (True, "active-fingerprint", "")
     cast(Any, instance)._items = lambda path: labels if path == "/labels" else []
     return instance
 
@@ -91,6 +97,8 @@ def task(
         "id": task_id,
         "due_date": "2026-03-10T00:00:00+01:00" if task_id == 202 else None,
         "updated": "r1",
+        "done": False,
+        "project_id": 10,
         "labels": labels,
         "related_tasks": {
             "parenttask": [{"id": value} for value in parents],
@@ -193,3 +201,142 @@ def test_ambiguous_task_label_identity_is_review() -> None:
 
     assert not evidence.topology_valid
     assert evidence.review_reason == "mute_label_state_ambiguous"
+
+
+def test_approval_uses_exact_numeric_user_id_and_ignores_username() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
+
+    def comments(author: dict[str, Any]) -> list[dict[str, Any]]:
+        return [{"id": 7, "comment": marker, "author": author}]
+
+    cast(Any, instance)._items = lambda _path: comments({"id": 999, "username": "sascha"})
+    assert instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1") is None
+    cast(Any, instance)._items = lambda _path: comments({"id": 42, "username": "renamed"})
+    snapshot = instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1")
+    assert snapshot is not None
+    assert snapshot[:2] == (7, 42)
+
+
+@pytest.mark.parametrize("author", [{}, {"id": "42"}, {"id": True}, {"id": 0}, {"id": -1}])
+def test_missing_or_nonnumeric_approval_actor_id_blocks(author: dict[str, Any]) -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
+    cast(Any, instance)._items = lambda _path: [{"id": 7, "comment": marker, "author": author}]
+    assert instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1") is None
+
+
+def test_ambiguous_or_imported_approval_provenance_blocks() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
+    variants = [
+        [
+            {"id": 7, "comment": marker, "author": {"id": 42}},
+            {"id": 8, "comment": marker, "author": {"id": 42}},
+        ],
+        [{"id": 7, "comment": marker, "author": {"id": 42}, "user_id": 42}],
+        [{"id": 7, "comment": marker, "author": {"id": 77, "username": "bot"}}],
+    ]
+    for payload in variants:
+        cast(Any, instance)._items = lambda _path, payload=payload: payload
+        assert instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1") is None
+
+
+def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    buckets = [
+        {"id": 1, "title": "Entwurf / Freigabe erforderlich"},
+        {"id": 7, "title": "Abgeschlossen / abgesagt / archiviert"},
+    ]
+    task_in_view = {"id": 101, "project_id": 10, "bucket_id": 1, "done": False}
+
+    def items(path: str) -> list[dict[str, Any]]:
+        if path.endswith("/buckets"):
+            return buckets
+        if path.endswith("/tasks"):
+            return [task_in_view]
+        if path.endswith("/views"):
+            return [{"id": 20, "project_id": 10, "view_kind": "kanban"}]
+        raise AssertionError(path)
+
+    cast(Any, instance)._items = items
+    cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
+    assert instance._activity_snapshot(task(101), 10, 20)[0] is True
+    task_in_view["done"] = True
+    assert instance._activity_snapshot(task(101), 10, 20)[0] is False
+    task_in_view.update(done=False, bucket_id=7)
+    assert instance._activity_snapshot(task(101), 10, 20)[0] is False
+    task_in_view["bucket_id"] = 999
+    active, _fingerprint, reason = instance._activity_snapshot(task(101), 10, 20)
+    assert active is False
+    assert reason == "task_activity_unknown"
+
+
+def test_activity_snapshot_blocks_exact_view_done_or_archive_drift() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    buckets = [{"id": 1, "title": "Eingang / Bewertung"}]
+    task_in_view: dict[str, Any] = {
+        "id": 101,
+        "project_id": 10,
+        "bucket_id": 1,
+        "done": False,
+    }
+
+    def items(path: str) -> list[dict[str, Any]]:
+        if path.endswith("/buckets"):
+            return buckets
+        if path.endswith("/tasks"):
+            return [task_in_view]
+        if path.endswith("/views"):
+            return [{"id": 20, "project_id": 10, "view_kind": "kanban"}]
+        raise AssertionError(path)
+
+    cast(Any, instance)._items = items
+    cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
+    exact = task(101)
+    exact["done"] = True
+    assert instance._activity_snapshot(exact, 10, 20)[2] == "task_activity_unknown"
+    exact["done"] = False
+    task_in_view["is_archived"] = True
+    assert instance._activity_snapshot(exact, 10, 20)[2] == "task_activity_unknown"
+    exact["is_archived"] = True
+    active, _fingerprint, reason = instance._activity_snapshot(exact, 10, 20)
+    assert not active
+    assert reason == "task_terminal"
+
+
+def test_ha_done_is_not_a_coop_terminal_gate() -> None:
+    mute = {"id": 3, "title": "mute"}
+    tasks = {202: task(202, children=[101]), 101: task(101, parents=[202])}
+    tasks[202]["done"] = True
+    evidence = source(tasks, [mute]).case(mapping())
+    assert evidence.activity_active
+
+
+def test_single_done_and_package_master_done_are_role_specific() -> None:
+    mute = {"id": 3, "title": "mute"}
+    single_tasks = {202: task(202, children=[101]), 101: task(101, parents=[202])}
+    single = source(single_tasks, [mute])
+    cast(Any, single)._activity_snapshot = lambda current, *_: (
+        current["id"] != 101,
+        f"activity-{current['id']}",
+        "task_terminal" if current["id"] == 101 else "",
+    )
+    single_evidence = single.case(mapping())
+    assert not single_evidence.activity_active
+    assert single_evidence.review_reason == "coop_task_terminal"
+
+    package_tasks = {
+        202: task(202, children=[101]),
+        101: task(101, parents=[202, 300]),
+        300: task(300, children=[101]),
+    }
+    package = source(package_tasks, [mute])
+    cast(Any, package)._activity_snapshot = lambda current, *_: (
+        current["id"] != 300,
+        f"activity-{current['id']}",
+        "task_terminal" if current["id"] == 300 else "",
+    )
+    package_evidence = package.case(mapping(master=300))
+    assert not package_evidence.activity_active
+    assert package_evidence.review_reason == "master_task_terminal"

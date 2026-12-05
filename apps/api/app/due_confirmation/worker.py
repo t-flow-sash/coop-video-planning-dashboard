@@ -46,6 +46,22 @@ def _pending_matches(mapping: CaseMapping, evidence: CaseEvidence, pending: Pend
         and observed.due_at == pending.new_due
         and observed.revision == pending.revision
         and observed.due_decision_proof
+        and observed.approval_comment_id == pending.approval_comment_id
+        and observed.approval_author_user_id
+        == pending.approval_author_user_id
+        == mapping.authorized_vikunja_user_id
+        and observed.approval_fingerprint == pending.approval_fingerprint
+        and evidence.activity_active
+        and evidence.activity_fingerprint == pending.activity_fingerprint
+    )
+
+
+def _approval_valid(mapping: CaseMapping, evidence: CaseEvidence) -> bool:
+    observed = evidence.observation
+    return observed.due_at is None or (
+        observed.due_decision_proof
+        and observed.approval_author_user_id == mapping.authorized_vikunja_user_id
+        and bool(observed.approval_fingerprint)
     )
 
 
@@ -56,7 +72,7 @@ def load_mappings(path: Path) -> list[CaseMapping]:
         raise ValueError("mapping_invalid") from error
     if not isinstance(raw, dict) or set(raw) != {"schema_version", "cases"}:
         raise ValueError("mapping_invalid")
-    if raw["schema_version"] != 3 or not isinstance(raw["cases"], list):
+    if raw["schema_version"] != 4 or not isinstance(raw["cases"], list):
         raise ValueError("mapping_version_invalid")
     expected = {field.name for field in fields(CaseMapping)}
     mappings: list[CaseMapping] = []
@@ -74,10 +90,24 @@ def load_mappings(path: Path) -> list[CaseMapping]:
             except ValueError:
                 evidence_date_valid = False
         package = mapping.topology == "package_deliverable"
+
+        def positive_int(value: object) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
         if (
             mapping.kind not in {"dedicated", "integration"}
             or mapping.topology not in {"single", "package_deliverable"}
             or package != (mapping.master_task_id is not None)
+            or not positive_int(mapping.authorized_vikunja_user_id)
+            or not positive_int(mapping.coop_project_id)
+            or not positive_int(mapping.coop_view_id)
+            or package != (mapping.master_project_id is not None)
+            or package != (mapping.master_view_id is not None)
+            or (
+                mapping.master_project_id is not None
+                and not positive_int(mapping.master_project_id)
+            )
+            or (mapping.master_view_id is not None and not positive_int(mapping.master_view_id))
             or mapping.due_date_semantics != "partner_publication_date"
             or mapping.source_task_id != mapping.ha_video_task_id
             or mapping.coop_task_id == mapping.ha_video_task_id
@@ -144,13 +174,29 @@ class ShadowWorker:
                     )
                 )
                 continue
+            if not evidence.activity_active:
+                self._store.block_activity(
+                    mapping, evidence.observation, evidence.activity_fingerprint
+                )
+                reports.append(
+                    _report(mapping, "REVIEW_REQUIRED", evidence.review_reason or "task_inactive")
+                )
+                continue
+            if not _approval_valid(mapping, evidence):
+                self._store.invalidate_case_approval(mapping.case_id)
+                reports.append(_report(mapping, "REVIEW_REQUIRED", "approval_actor_invalid"))
+                continue
             pending = self._store.pending_work(mapping.case_id)
             if evidence.muted:
                 result = self._store.observe(mapping, evidence.observation, muted=True)
                 reports.append(_report(mapping, result.state, result.reason))
                 continue
             if pending is None:
-                result = self._store.observe(mapping, evidence.observation)
+                result = self._store.observe(
+                    mapping,
+                    evidence.observation,
+                    activity_fingerprint=evidence.activity_fingerprint,
+                )
                 report = _report(mapping, result.state, result.reason)
                 pending = self._store.pending_work(mapping.case_id)
             else:
@@ -161,7 +207,8 @@ class ShadowWorker:
                 reports.append(report)
                 continue
             if not _pending_matches(mapping, evidence, pending):
-                self._store.observe(mapping, evidence.observation, muted=True)
+                if pending.outbox_state not in {"SEND_UNCERTAIN", "SENT_VERIFIED"}:
+                    self._store.invalidate_evidence(pending.transition_key)
                 report.update(state="REVIEW_REQUIRED", reason="pending_source_drift")
                 reports.append(report)
                 continue
@@ -269,12 +316,28 @@ class LiveWorker:
                     )
                 )
                 continue
+            if not evidence.activity_active:
+                self._store.block_activity(
+                    mapping, evidence.observation, evidence.activity_fingerprint
+                )
+                reports.append(
+                    _report(mapping, "REVIEW_REQUIRED", evidence.review_reason or "task_inactive")
+                )
+                continue
+            if not _approval_valid(mapping, evidence):
+                self._store.invalidate_case_approval(mapping.case_id)
+                reports.append(_report(mapping, "REVIEW_REQUIRED", "approval_actor_invalid"))
+                continue
             if evidence.muted:
                 result = self._store.observe(mapping, evidence.observation, muted=True)
                 reports.append(_report(mapping, result.state, result.reason))
                 continue
             if pending is None:
-                observed = self._store.observe(mapping, evidence.observation)
+                observed = self._store.observe(
+                    mapping,
+                    evidence.observation,
+                    activity_fingerprint=evidence.activity_fingerprint,
+                )
                 report = _report(mapping, observed.state, observed.reason)
                 pending = self._store.pending_work(mapping.case_id)
             else:
@@ -285,7 +348,8 @@ class LiveWorker:
                 reports.append(report)
                 continue
             if not _pending_matches(mapping, evidence, pending):
-                self._store.observe(mapping, evidence.observation, muted=True)
+                if pending.outbox_state not in {"SEND_UNCERTAIN", "SENT_VERIFIED"}:
+                    self._store.invalidate_evidence(pending.transition_key)
                 report.update(state="REVIEW_REQUIRED", reason="pending_source_drift")
                 reports.append(report)
                 continue
@@ -322,13 +386,40 @@ class LiveWorker:
                     )
                 )
                 continue
+            if not pre_dispatch.activity_active:
+                self._store.block_activity(
+                    mapping,
+                    pre_dispatch.observation,
+                    pre_dispatch.activity_fingerprint,
+                )
+                reports.append(
+                    _report(
+                        mapping,
+                        "REVIEW_REQUIRED",
+                        pre_dispatch.review_reason or "task_inactive",
+                    )
+                )
+                continue
             if pre_dispatch.muted:
                 result = self._store.observe(mapping, pre_dispatch.observation, muted=True)
                 reports.append(_report(mapping, result.state, result.reason))
                 continue
             if not _pending_matches(mapping, pre_dispatch, pending):
-                self._store.observe(mapping, pre_dispatch.observation, muted=True)
-                reports.append(_report(mapping, "REVIEW_REQUIRED", "pending_source_drift"))
+                if (
+                    pre_dispatch.observation.approval_author_user_id
+                    != mapping.authorized_vikunja_user_id
+                    or pre_dispatch.observation.approval_fingerprint != pending.approval_fingerprint
+                ):
+                    self._store.invalidate_evidence(pending.transition_key)
+                    reason = "approval_actor_drift"
+                else:
+                    self._store.block_activity(
+                        mapping,
+                        pre_dispatch.observation,
+                        pre_dispatch.activity_fingerprint,
+                    )
+                    reason = "pending_source_drift"
+                reports.append(_report(mapping, "REVIEW_REQUIRED", reason))
                 continue
             messages = self._source.thread(mapping.gmail_thread_id)
             receipt = self._store.reconcile(action_key, messages)

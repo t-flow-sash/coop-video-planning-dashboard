@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,9 @@ class Source:
         ]
 
     def task(self, task_id: int) -> DueObservation:
-        return DueObservation(task_id, self.due, self.revision, "sascha", "human", 101, True)
+        return DueObservation(
+            task_id, self.due, self.revision, "sascha", "human", 101, True, 7, 42, "approval-v1"
+        )
 
     def case(self, mapping: object) -> CaseEvidence:
         return CaseEvidence(self.task(202), muted=False, topology_valid=True)
@@ -95,6 +98,69 @@ class ThreadDriftImmediatelyBeforeDispatchSource(Source):
         return messages
 
 
+class ApprovalDriftImmediatelyBeforeDispatchSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.case_reads = 0
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        evidence = super().case(mapping)
+        if self.case_reads >= 3:
+            return CaseEvidence(
+                replace(
+                    evidence.observation,
+                    approval_author_user_id=77,
+                    approval_fingerprint="approval-wrong",
+                ),
+                evidence.muted,
+                evidence.topology_valid,
+                evidence.review_reason,
+                evidence.activity_active,
+                evidence.activity_fingerprint,
+            )
+        return evidence
+
+
+class TerminalImmediatelyBeforeDispatchSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.case_reads = 0
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        evidence = super().case(mapping)
+        if self.case_reads >= 3:
+            return replace(
+                evidence,
+                activity_active=False,
+                activity_fingerprint="terminal",
+                review_reason="coop_task_terminal",
+            )
+        return evidence
+
+
+class TerminalAfterAttemptSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.case_reads = 0
+        self.terminal = False
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        evidence = super().case(mapping)
+        return (
+            replace(
+                evidence,
+                activity_active=False,
+                activity_fingerprint="terminal-after-attempt",
+                review_reason="coop_task_terminal",
+            )
+            if self.terminal
+            else evidence
+        )
+
+
 class LostAckDelivery:
     def __init__(self) -> None:
         self.payload: DispatchPayload | None = None
@@ -144,7 +210,7 @@ def mapping_file(path: Path) -> Path:
     path.write_text(
         json.dumps(
             {
-                "schema_version": 3,
+                "schema_version": 4,
                 "cases": [
                     {
                         "case_id": "case-1",
@@ -163,6 +229,11 @@ def mapping_file(path: Path) -> Path:
                         "signature": "Viele Grüße\\nSascha",
                         "due_date_semantics": "partner_publication_date",
                         "provenance": "sascha-approved:decision-42",
+                        "authorized_vikunja_user_id": 42,
+                        "coop_project_id": 10,
+                        "coop_view_id": 20,
+                        "master_project_id": None,
+                        "master_view_id": None,
                         "evidence_attestation_version": "gmail-thread-evidence-v1",
                         "evidence_kind": "none",
                         "evidence_message_id": "inbound-id",
@@ -188,6 +259,78 @@ def test_mapping_is_explicit_versioned_and_rejects_unknown_fields(tmp_path: Path
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="mapping_fields_invalid"):
         load_mappings(path)
+
+
+@pytest.mark.parametrize("actor_id", [None, "42", True, 0, -1])
+def test_mapping_rejects_invalid_authorized_actor_id(tmp_path: Path, actor_id: object) -> None:
+    path = mapping_file(tmp_path / "mapping.json")
+    payload = json.loads(path.read_text())
+    payload["cases"][0]["authorized_vikunja_user_id"] = actor_id
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="mapping_contract_invalid"):
+        load_mappings(path)
+
+
+def test_actor_id_drift_immediately_before_dispatch_invalidates_intent(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = ApprovalDriftImmediatelyBeforeDispatchSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+    result = LiveWorker(store, source, delivery).run(mappings)
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "approval_actor_drift"
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+
+
+def test_terminal_transition_immediately_before_dispatch_invalidates_intent(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = TerminalImmediatelyBeforeDispatchSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+    result = LiveWorker(store, source, delivery).run(mappings)
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "coop_task_terminal"
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+
+
+def test_terminal_before_candidate_rebaselines_without_transition(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    evidence = source.case(mappings[0])
+    source.case = lambda _mapping: replace(  # type: ignore[method-assign]
+        evidence,
+        activity_active=False,
+        activity_fingerprint="terminal",
+        review_reason="coop_task_terminal",
+    )
+    result = ShadowWorker(store, source).run(mappings)
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert store.count("transitions") == 0
+
+
+def test_attempted_send_after_terminal_transition_is_reconciliation_only(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    first_delivery = LostAckDelivery()
+    assert LiveWorker(store, source, first_delivery).run(mappings)[0]["state"] == "SEND_UNCERTAIN"
+    evidence = source.case(mappings[0])
+    source.case = lambda _mapping: replace(  # type: ignore[method-assign]
+        evidence, activity_active=False, review_reason="coop_task_terminal"
+    )
+    second_delivery = LostAckDelivery()
+    result = LiveWorker(store, source, second_delivery).run(mappings)
+    assert result[0]["state"] == "SEND_UNCERTAIN"
+    assert second_delivery.payload is None
 
 
 def test_mapping_rejects_duplicate_canonical_ledger(tmp_path: Path) -> None:
@@ -240,6 +383,26 @@ def test_lost_ack_is_reconciled_on_unchanged_repoll_without_second_send(tmp_path
     assert second[0]["state"] == "SENT_VERIFIED"
     assert second_delivery.payload is None
     assert len(source.comments) == 1
+
+
+def test_attempted_send_reconciles_without_rereading_new_terminal_state(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = TerminalAfterAttemptSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    first_delivery = LostAckDelivery()
+
+    first = LiveWorker(store, source, first_delivery).run(mappings)
+    reads_after_attempt = source.case_reads
+    source.terminal = True
+    second_delivery = LostAckDelivery()
+    second = LiveWorker(store, source, second_delivery).run(mappings)
+
+    assert first[0]["state"] == second[0]["state"] == "SEND_UNCERTAIN"
+    assert second[0]["reason"] == "attempted_reconciliation"
+    assert source.case_reads == reads_after_attempt
+    assert second_delivery.payload is None
 
 
 def test_verified_send_comment_recovers_before_due_drift_gate(tmp_path: Path) -> None:

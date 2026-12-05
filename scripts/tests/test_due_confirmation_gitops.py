@@ -11,11 +11,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DueConfirmationGitOpsTests(unittest.TestCase):
-    def test_mapping_is_empty_v3_allowlist(self) -> None:
+    def test_mapping_is_empty_v4_allowlist(self) -> None:
         mapping = json.loads(
             (ROOT / "infrastructure/due-confirmation/case-mapping.json").read_text()
         )
-        self.assertEqual(mapping, {"schema_version": 3, "cases": []})
+        self.assertEqual(mapping, {"schema_version": 4, "cases": []})
 
     def test_ci_and_promotion_embed_and_verify_source_revision(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

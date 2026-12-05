@@ -61,6 +61,16 @@ def _validated_headers(entry: dict[str, Any]) -> dict[str, str]:
 
 
 _MAX_PAGES = 100
+_CANONICAL_BUCKETS = {
+    "Eingang / Bewertung",
+    "Entscheidung / Antwort erforderlich",
+    "Entwurf / Freigabe erforderlich",
+    "Freigegeben / Versand ausstehend",
+    "Gesendet / wartet auf Partner",
+    "Geplant / in Umsetzung",
+    "Abgeschlossen / abgesagt / archiviert",
+}
+_TERMINAL_BUCKET = "Abgeschlossen / abgesagt / archiviert"
 
 
 class LiveReadSource:
@@ -168,20 +178,168 @@ class LiveReadSource:
                 raise ValueError("mute_label_state_ambiguous")
         return label_id in seen
 
-    def _approval_proven(self, task_id: int, due: str, revision: str) -> bool:
+    def _approval_snapshot(
+        self,
+        mapping: CaseMapping,
+        comment_task_id: int,
+        source_task_id: int,
+        due: str,
+        revision: str,
+    ) -> tuple[int, int, str] | None:
         marker = (
-            f"[COOP-DUE-APPROVAL v1] task={task_id} due={normalize_due(due)} revision={revision}"
+            f"[COOP-DUE-APPROVAL v1] task={source_task_id} "
+            f"due={normalize_due(due)} revision={revision}"
         )
         matches = [
             comment
-            for comment in self._items(f"/tasks/{task_id}/comments")
+            for comment in self._items(f"/tasks/{comment_task_id}/comments")
             if comment.get("comment") == marker
         ]
-        return (
-            len(matches) == 1
-            and isinstance(matches[0].get("author"), dict)
-            and str(matches[0]["author"].get("username", "")).casefold() == "sascha"
-        )
+        if len(matches) != 1:
+            return None
+        comment = matches[0]
+        author = comment.get("author")
+        ambiguous_fields = {
+            "author_id",
+            "author_user_id",
+            "user_id",
+            "user",
+            "created_by",
+            "created_by_id",
+            "updated_by",
+            "creator",
+            "owner",
+        }
+        comment_id = comment.get("id")
+        author_id = author.get("id") if isinstance(author, dict) else None
+        if (
+            ambiguous_fields.intersection(comment)
+            or (
+                isinstance(author, dict)
+                and {"author_id", "user_id", "created_by", "creator", "owner"}.intersection(author)
+            )
+            or not isinstance(comment_id, int)
+            or isinstance(comment_id, bool)
+            or comment_id <= 0
+            or not isinstance(author_id, int)
+            or isinstance(author_id, bool)
+            or author_id != mapping.authorized_vikunja_user_id
+        ):
+            return None
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "version": "vikunja-comment-approval-v1",
+                    "comment_task_id": comment_task_id,
+                    "source_task_id": source_task_id,
+                    "due": normalize_due(due),
+                    "revision": revision,
+                    "comment_id": comment_id,
+                    "author_user_id": author_id,
+                    "comment": marker,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        return comment_id, author_id, fingerprint
+
+    def _activity_snapshot(
+        self, task: dict[str, Any], project_id: int, view_id: int
+    ) -> tuple[bool, str, str]:
+        task_id = task.get("id")
+        if (
+            not isinstance(task_id, int)
+            or isinstance(task_id, bool)
+            or task.get("project_id") != project_id
+        ):
+            return False, "unreadable", "task_activity_unknown"
+        project = self._get_json(f"/projects/{project_id}")
+        if (
+            not isinstance(project, dict)
+            or project.get("id") != project_id
+            or not isinstance(project.get("is_archived"), bool)
+        ):
+            return False, "unreadable", "task_activity_unknown"
+        views = [
+            item
+            for item in self._items(f"/projects/{project_id}/views")
+            if item.get("id") == view_id
+        ]
+        if (
+            len(views) != 1
+            or views[0].get("project_id") != project_id
+            or views[0].get("view_kind") != "kanban"
+        ):
+            return False, "unreadable", "task_activity_unknown"
+        buckets = self._items(f"/projects/{project_id}/views/{view_id}/buckets")
+        bucket_by_id: dict[int, str] = {}
+        for bucket in buckets:
+            bucket_id = bucket.get("id")
+            title = bucket.get("title")
+            if (
+                not isinstance(bucket_id, int)
+                or isinstance(bucket_id, bool)
+                or bucket_id <= 0
+                or not isinstance(title, str)
+                or title not in _CANONICAL_BUCKETS
+                or bucket_id in bucket_by_id
+                or title in bucket_by_id.values()
+            ):
+                return False, "unreadable", "task_activity_unknown"
+            bucket_by_id[bucket_id] = title
+        view_tasks = [
+            item
+            for item in self._items(f"/projects/{project_id}/views/{view_id}/tasks")
+            if item.get("id") == task_id
+        ]
+        if len(view_tasks) != 1:
+            return False, "unreadable", "task_activity_unknown"
+        current = view_tasks[0]
+        done = current.get("done")
+        exact_done = task.get("done")
+        bucket_id = current.get("bucket_id")
+        if (
+            current.get("project_id") != project_id
+            or not isinstance(done, bool)
+            or not isinstance(exact_done, bool)
+            or exact_done != done
+            or not isinstance(bucket_id, int)
+            or isinstance(bucket_id, bool)
+            or bucket_id not in bucket_by_id
+        ):
+            return False, "unreadable", "task_activity_unknown"
+        title = bucket_by_id[bucket_id]
+        exact_has_archive = "is_archived" in task
+        view_has_archive = "is_archived" in current
+        if exact_has_archive != view_has_archive:
+            return False, "unreadable", "task_activity_unknown"
+        archived_marker = False
+        if exact_has_archive:
+            exact_archived = task.get("is_archived")
+            view_archived = current.get("is_archived")
+            if (
+                not isinstance(exact_archived, bool)
+                or not isinstance(view_archived, bool)
+                or exact_archived != view_archived
+            ):
+                return False, "unreadable", "task_activity_unknown"
+            archived_marker = exact_archived
+        snapshot = {
+            "task_id": task_id,
+            "project_id": project_id,
+            "view_id": view_id,
+            "bucket_id": bucket_id,
+            "bucket": title,
+            "done": done,
+            "task_archived": archived_marker,
+            "project_archived": project["is_archived"],
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        terminal = done or archived_marker or project["is_archived"] or title == _TERMINAL_BUCKET
+        return (not terminal, fingerprint, "task_terminal" if terminal else "")
 
     def case(self, mapping: CaseMapping) -> CaseEvidence:
         ha = self._task_raw(mapping.ha_video_task_id)
@@ -197,15 +355,29 @@ class LiveReadSource:
         revision = ha.get("updated")
         if not isinstance(revision, str) or not revision:
             raise ValueError("vikunja_revision_invalid")
-        proof = due is None or self._approval_proven(mapping.ha_video_task_id, due, revision)
+        approval = (
+            None
+            if due is None
+            else self._approval_snapshot(
+                mapping,
+                mapping.coop_task_id,
+                mapping.ha_video_task_id,
+                due,
+                revision,
+            )
+        )
+        proof = due is None or approval is not None
         observation = DueObservation(
             mapping.ha_video_task_id,
             due,
             revision,
-            "sascha" if proof else "",
+            "",
             "human" if proof else "unknown",
             mapping.coop_task_id,
             proof,
+            None if approval is None else approval[0],
+            None if approval is None else approval[1],
+            "" if approval is None else approval[2],
         )
         try:
             ha_children = self._relation_ids(ha, "subtask")
@@ -243,8 +415,41 @@ class LiveReadSource:
             muted = self._task_has_label(coop, mute_id) or (
                 master is not None and self._task_has_label(master, mute_id)
             )
+            coop_active, coop_activity, coop_activity_reason = self._activity_snapshot(
+                coop, mapping.coop_project_id, mapping.coop_view_id
+            )
+            activity_active = coop_active
+            activity_reason = f"coop_{coop_activity_reason}" if coop_activity_reason else ""
+            activity_parts = [coop_activity]
+            if master is not None:
+                if mapping.master_project_id is None or mapping.master_view_id is None:
+                    return CaseEvidence(
+                        observation,
+                        False,
+                        False,
+                        "master_activity_mapping_missing",
+                        False,
+                        "unreadable",
+                    )
+                master_active, master_activity, master_activity_reason = self._activity_snapshot(
+                    master, mapping.master_project_id, mapping.master_view_id
+                )
+                activity_parts.append(master_activity)
+                if not master_active:
+                    activity_active = False
+                    activity_reason = (
+                        f"master_{master_activity_reason}"
+                        if master_activity_reason
+                        else "master_task_inactive"
+                    )
+            activity_fingerprint = hashlib.sha256("\x1f".join(activity_parts).encode()).hexdigest()
             return CaseEvidence(
-                observation, muted, topology_valid, "" if topology_valid else reason
+                observation,
+                muted,
+                topology_valid,
+                ("" if topology_valid else reason) or activity_reason,
+                activity_active,
+                activity_fingerprint,
             )
         except ValueError as error:
             return CaseEvidence(observation, False, False, str(error))

@@ -38,6 +38,9 @@ def mapping() -> CaseMapping:
         signature="Viele Grüße\nSascha",
         due_date_semantics="partner_publication_date",
         provenance="sascha-approved:decision-42",
+        authorized_vikunja_user_id=42,
+        coop_project_id=10,
+        coop_view_id=20,
         evidence_attestation_version="gmail-thread-evidence-v1",
         evidence_kind="none",
         evidence_message_id="unattested",
@@ -57,6 +60,9 @@ def observation(due: str | None = "2026-03-10", revision: str = "r1") -> DueObse
         actor_kind="human",
         related_coop_task_id=101,
         due_decision_proof=True,
+        approval_comment_id=7,
+        approval_author_user_id=42,
+        approval_fingerprint="approval-v1",
     )
 
 
@@ -73,7 +79,7 @@ def test_first_observation_is_baseline_without_event(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "state.sqlite3") as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         transition_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info('transitions')")
         }
@@ -99,6 +105,41 @@ def test_mapping_fingerprint_drift_blocks_existing_baseline(tmp_path: Path) -> N
     assert result.state == "REVIEW_REQUIRED"
     assert result.reason == "mapping_drift"
     assert store.count("transitions") == 0
+
+
+def test_authorized_actor_id_drift_blocks_existing_baseline(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.sqlite3")
+    original = mapping()
+    store.observe(original, observation())
+    store.observe(original, observation("2026-03-11", "r2"))
+    assert store.pending_work(original.case_id) is not None
+    changed = replace(original, authorized_vikunja_user_id=77)
+    result = store.observe(
+        changed,
+        replace(
+            observation("2026-03-11", "r2"),
+            approval_author_user_id=77,
+            approval_fingerprint="approval-v2",
+        ),
+    )
+    assert result.state == "REVIEW_REQUIRED"
+    assert result.reason == "mapping_drift"
+    assert store.pending_work(original.case_id) is None
+
+
+def test_approval_invalidation_removes_candidate_and_cannot_revive(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.sqlite3")
+    case = mapping()
+    store.observe(case, observation())
+    store.observe(case, observation("2026-03-11", "r2"))
+    assert store.pending_work(case.case_id) is not None
+
+    store.invalidate_case_approval(case.case_id)
+    assert store.pending_work(case.case_id) is None
+
+    result = store.observe(case, observation("2026-03-11", "r2"))
+    assert result.state == "NOOP"
+    assert store.pending_work(case.case_id) is None
 
 
 def test_unversioned_existing_sqlite_is_rejected(tmp_path: Path) -> None:
@@ -189,14 +230,12 @@ def test_mapping_source_and_provenance_are_fail_closed(tmp_path: Path) -> None:
 def test_parent_child_mirror_converges_on_one_commitment(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state.sqlite3")
     case = CaseMapping(**{**mapping().__dict__, "kind": "integration"})
-    store.observe(case, DueObservation(202, "2026-03-10", "r1", "sascha", "human", 101, True))
+    store.observe(case, observation())
 
     child = store.observe(
-        case, DueObservation(101, "2026-03-11", "r2", "sascha", "human", 202, True)
+        case, replace(observation("2026-03-11", "r2"), task_id=101, related_coop_task_id=202)
     )
-    parent = store.observe(
-        case, DueObservation(202, "2026-03-11", "r2", "sascha", "human", 101, True)
-    )
+    parent = store.observe(case, observation("2026-03-11", "r2"))
 
     assert child.state == "INELIGIBLE"
     assert parent.state == "UNINFORMED_INTERNAL_DATE"
@@ -567,6 +606,27 @@ def test_outbox_commitment_is_unique_and_bound_to_payload(tmp_path: Path) -> Non
     assert first.template_version == "due-confirmation-v1"
     assert first.rfc_message_id.startswith("<coop-")
     assert store.count("outbox") == 1
+
+
+def test_approval_drift_invalidates_unattempted_outbox(tmp_path: Path) -> None:
+    state = tmp_path / "state.sqlite3"
+    store = StateStore(state)
+    transition_key = _ready_transition(store)
+    decision = evaluate_thread(
+        mapping(),
+        old_due="2026-03-10",
+        new_due="2026-03-11",
+        messages=[message("in", "partner@example.test", "creator@example.test", "Hallo")],
+    )
+    store.record_intent(mapping(), transition_key, "2026-03-11", decision)
+
+    store.invalidate_case_approval(mapping().case_id)
+
+    assert store.pending_work(mapping().case_id) is None
+    with sqlite3.connect(state) as connection:
+        assert connection.execute("SELECT state FROM outbox").fetchone()[0] == (
+            "INVALIDATED_APPROVAL"
+        )
 
 
 def test_parallel_workers_only_one_claims_dispatch(tmp_path: Path) -> None:

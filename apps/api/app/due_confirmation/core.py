@@ -29,8 +29,13 @@ class CaseMapping:
     signature: str
     due_date_semantics: str
     provenance: str
+    authorized_vikunja_user_id: int
+    coop_project_id: int
+    coop_view_id: int
     topology: str = "single"
     master_task_id: int | None = None
+    master_project_id: int | None = None
+    master_view_id: int | None = None
     evidence_attestation_version: str | None = None
     evidence_kind: str | None = None
     evidence_message_id: str | None = None
@@ -55,6 +60,9 @@ class DueObservation:
     actor_kind: str
     related_coop_task_id: int | None
     due_decision_proof: bool = False
+    approval_comment_id: int | None = None
+    approval_author_user_id: int | None = None
+    approval_fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -63,6 +71,8 @@ class CaseEvidence:
     muted: bool
     topology_valid: bool
     review_reason: str = ""
+    activity_active: bool = True
+    activity_fingerprint: str = "fixture-active"
 
 
 @dataclass(frozen=True)
@@ -142,6 +152,10 @@ class PendingWork:
     coop_task_id: int
     thread_id: str | None
     gmail_message_id: str | None
+    approval_comment_id: int
+    approval_author_user_id: int
+    approval_fingerprint: str
+    activity_fingerprint: str
 
 
 @dataclass(frozen=True)
@@ -397,7 +411,7 @@ class StateStore:
         self.path = path
         with self._connect() as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if existed and version != 4:
+            if existed and version != 5:
                 raise ValueError("state_schema_version_invalid")
             connection.executescript(
                 """
@@ -427,7 +441,11 @@ class StateStore:
                     evidence_date TEXT,
                     evidence_latest_inbound_message_id TEXT NOT NULL,
                     evidence_latest_inbound_timestamp INTEGER NOT NULL,
-                    evidence_thread_digest TEXT NOT NULL
+                    evidence_thread_digest TEXT NOT NULL,
+                    approval_comment_id INTEGER NOT NULL,
+                    approval_author_user_id INTEGER NOT NULL,
+                    approval_fingerprint TEXT NOT NULL,
+                    activity_fingerprint TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS outbox (
                     action_key TEXT PRIMARY KEY,
@@ -448,7 +466,7 @@ class StateStore:
                     gmail_message_id TEXT,
                     comment_state TEXT NOT NULL DEFAULT 'PENDING'
                 );
-                PRAGMA user_version=4;
+                PRAGMA user_version=5;
                 """
             )
             self._attest_schema(connection)
@@ -491,6 +509,10 @@ class StateStore:
                 ("evidence_latest_inbound_message_id", "TEXT", 1, 0),
                 ("evidence_latest_inbound_timestamp", "INTEGER", 1, 0),
                 ("evidence_thread_digest", "TEXT", 1, 0),
+                ("approval_comment_id", "INTEGER", 1, 0),
+                ("approval_author_user_id", "INTEGER", 1, 0),
+                ("approval_fingerprint", "TEXT", 1, 0),
+                ("activity_fingerprint", "TEXT", 1, 0),
             ),
             "outbox": (
                 ("action_key", "TEXT", 0, 1),
@@ -546,7 +568,12 @@ class StateStore:
             raise ValueError("state_schema_drift")
 
     def observe(
-        self, mapping: CaseMapping, observation: DueObservation, *, muted: bool = False
+        self,
+        mapping: CaseMapping,
+        observation: DueObservation,
+        *,
+        muted: bool = False,
+        activity_fingerprint: str = "fixture-active",
     ) -> ObservationResult:
         if observation.task_id != mapping.source_task_id:
             return ObservationResult("INELIGIBLE", "not_authoritative_source")
@@ -561,6 +588,12 @@ class StateStore:
             return ObservationResult("REVIEW_REQUIRED", "actor_not_human")
         if observation.due_at is not None and not observation.due_decision_proof:
             return ObservationResult("REVIEW_REQUIRED", "due_decision_not_proven")
+        if observation.due_at is not None and (
+            observation.approval_comment_id is None
+            or observation.approval_author_user_id != mapping.authorized_vikunja_user_id
+            or not observation.approval_fingerprint
+        ):
+            return ObservationResult("REVIEW_REQUIRED", "approval_actor_invalid")
         fingerprint = mapping_fingerprint(mapping)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -590,7 +623,25 @@ class StateStore:
                     "muted_baseline" if muted else "baseline_created",
                 )
             if int(previous[1]) != mapping.source_task_id or previous[2] != fingerprint:
-                connection.rollback()
+                connection.execute(
+                    """UPDATE outbox SET state='INVALIDATED_APPROVAL'
+                       WHERE transition_key IN (
+                         SELECT transition_key FROM transitions WHERE case_id=?
+                       ) AND state NOT IN ('SEND_UNCERTAIN','SENT_VERIFIED')""",
+                    (mapping.case_id,),
+                )
+                connection.execute(
+                    """UPDATE transitions SET state='INVALIDATED_APPROVAL'
+                       WHERE case_id=?
+                         AND state NOT IN ('SENT_VERIFIED','ALREADY_CONFIRMED','NOOP')
+                         AND NOT EXISTS (
+                           SELECT 1 FROM outbox
+                           WHERE outbox.transition_key=transitions.transition_key
+                             AND outbox.state IN ('SEND_UNCERTAIN','SENT_VERIFIED')
+                         )""",
+                    (mapping.case_id,),
+                )
+                connection.commit()
                 return ObservationResult("REVIEW_REQUIRED", "mapping_drift")
             old_due = previous[0]
             was_muted = bool(previous[3])
@@ -666,8 +717,10 @@ class StateStore:
                     old_due, new_due, revision, state, epoch, coop_task_id,
                     evidence_attestation_version, evidence_kind, evidence_message_id,
                     evidence_date, evidence_latest_inbound_message_id,
-                    evidence_latest_inbound_timestamp, evidence_thread_digest)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    evidence_latest_inbound_timestamp, evidence_thread_digest,
+                    approval_comment_id, approval_author_user_id, approval_fingerprint,
+                    activity_fingerprint)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     key,
                     mapping.case_id,
@@ -686,10 +739,71 @@ class StateStore:
                     mapping.evidence_latest_inbound_message_id,
                     mapping.evidence_latest_inbound_timestamp,
                     mapping.evidence_thread_digest,
+                    observation.approval_comment_id,
+                    observation.approval_author_user_id,
+                    observation.approval_fingerprint,
+                    activity_fingerprint,
                 ),
             )
             connection.commit()
             return ObservationResult("UNINFORMED_INTERNAL_DATE", "date_changed", key)
+
+    def block_activity(
+        self,
+        mapping: CaseMapping,
+        observation: DueObservation,
+        activity_fingerprint: str,
+    ) -> ObservationResult:
+        """Rebaseline inactive task state and invalidate only never-attempted work."""
+        fingerprint = mapping_fingerprint(mapping)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute(
+                "SELECT source_task_id, mapping_fingerprint, epoch FROM observations "
+                "WHERE case_id = ?",
+                (mapping.case_id,),
+            ).fetchone()
+            if previous is None:
+                connection.execute(
+                    "INSERT INTO observations(case_id, source_task_id, due_at, revision, "
+                    "mapping_fingerprint, muted, epoch) VALUES(?,?,?,?,?,0,1)",
+                    (
+                        mapping.case_id,
+                        mapping.source_task_id,
+                        observation.due_at,
+                        observation.revision,
+                        fingerprint,
+                    ),
+                )
+            elif int(previous[0]) != mapping.source_task_id or str(previous[1]) != fingerprint:
+                connection.rollback()
+                return ObservationResult("REVIEW_REQUIRED", "mapping_drift")
+            else:
+                connection.execute(
+                    "UPDATE observations SET due_at=?, revision=?, epoch=? WHERE case_id=?",
+                    (
+                        observation.due_at,
+                        observation.revision,
+                        int(previous[2]) + 1,
+                        mapping.case_id,
+                    ),
+                )
+            connection.execute(
+                "UPDATE transitions SET state='INVALIDATED_ACTIVITY' WHERE case_id=? "
+                "AND state NOT IN ('SENT_VERIFIED','ALREADY_CONFIRMED','NOOP',"
+                "'INVALIDATED_MUTED','INVALIDATED_EVIDENCE','INVALIDATED_ACTIVITY') "
+                "AND transition_key NOT IN "
+                "(SELECT transition_key FROM outbox WHERE state='SEND_UNCERTAIN')",
+                (mapping.case_id,),
+            )
+            connection.execute(
+                "UPDATE outbox SET state='INVALIDATED_ACTIVITY' WHERE transition_key IN "
+                "(SELECT transition_key FROM transitions WHERE case_id=?) "
+                "AND state='SEND_INTENT_RECORDED'",
+                (mapping.case_id,),
+            )
+            connection.commit()
+        return ObservationResult("ACTIVITY_BLOCKED", activity_fingerprint)
 
     @staticmethod
     def _intent(row: sqlite3.Row | tuple[object, ...]) -> OutboxIntent:
@@ -898,15 +1012,19 @@ class StateStore:
                           transition.old_due, transition.new_due,
                           outbox.action_key, outbox.action_kind, outbox.state,
                           transition.epoch, transition.coop_task_id, outbox.thread_id,
-                          outbox.gmail_message_id
+                          outbox.gmail_message_id, transition.approval_comment_id,
+                          transition.approval_author_user_id, transition.approval_fingerprint,
+                          transition.activity_fingerprint
                    FROM transitions AS transition
                    LEFT JOIN outbox ON outbox.transition_key = transition.transition_key
                    WHERE transition.case_id = ?
                      AND (transition.state NOT IN ('SENT_VERIFIED', 'ALREADY_CONFIRMED', 'NOOP',
-                                                   'INVALIDATED_MUTED', 'INVALIDATED_EVIDENCE')
+                                                   'INVALIDATED_MUTED', 'INVALIDATED_EVIDENCE',
+                                                   'INVALIDATED_ACTIVITY', 'INVALIDATED_APPROVAL')
                           OR (outbox.comment_state != 'DONE'
                               AND outbox.state NOT IN
-                                  ('INVALIDATED_MUTED','INVALIDATED_EVIDENCE')))""",
+                                  ('INVALIDATED_MUTED','INVALIDATED_EVIDENCE',
+                                   'INVALIDATED_ACTIVITY','INVALIDATED_APPROVAL')))""",
                 (case_id,),
             ).fetchall()
         if not rows:
@@ -928,6 +1046,10 @@ class StateStore:
             int(row[10]),
             None if row[11] is None else str(row[11]),
             None if row[12] is None else str(row[12]),
+            int(row[13]),
+            int(row[14]),
+            str(row[15]),
+            str(row[16]),
         )
 
     def count_pending(self, case_id: str) -> int:
@@ -984,6 +1106,30 @@ class StateStore:
             if updated != 1:
                 connection.rollback()
                 raise ValueError("transition_unknown_or_terminal")
+            connection.commit()
+
+    def invalidate_case_approval(self, case_id: str) -> None:
+        """Invalidate only never-attempted work after approval actor/provenance drift."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """UPDATE outbox SET state='INVALIDATED_APPROVAL'
+                   WHERE transition_key IN (
+                     SELECT transition_key FROM transitions WHERE case_id=?
+                   ) AND state NOT IN ('SEND_UNCERTAIN','SENT_VERIFIED')""",
+                (case_id,),
+            )
+            connection.execute(
+                """UPDATE transitions SET state='INVALIDATED_APPROVAL'
+                   WHERE case_id=?
+                     AND state NOT IN ('SENT_VERIFIED','ALREADY_CONFIRMED','NOOP')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM outbox
+                         WHERE outbox.transition_key=transitions.transition_key
+                           AND outbox.state IN ('SEND_UNCERTAIN','SENT_VERIFIED')
+                     )""",
+                (case_id,),
+            )
             connection.commit()
 
     def count(self, table: str) -> int:

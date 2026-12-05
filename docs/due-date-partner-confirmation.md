@@ -15,7 +15,9 @@ Der eingecheckte Scheduler ist suspendiert, nutzt `shadow`, hat `DUE_CONFIRMATIO
 - exakte Gmail-Thread-, Konto- und Empfängeridentität;
 - `language`, `template_version`, bereits verwendete `signature`;
 - `due_date_semantics=partner_publication_date`;
-- `provenance=sascha-approved:<Beleg>`.
+- `provenance=sascha-approved:<Beleg>`, positive numerische
+  `authorized_vikunja_user_id` sowie explizite Projekt-/Kanban-View-IDs für
+  Koop-/Deliverable- und optionalen Master-Task;
 - `evidence_attestation_version=gmail-thread-evidence-v1` und eine explizite
   `evidence_kind`-Entscheidung (`none`, `proposal` oder `confirmed`);
 - `evidence_message_id`, `evidence_latest_inbound_message_id` und dessen
@@ -29,6 +31,11 @@ Der eingecheckte Scheduler ist suspendiert, nutzt `shadow`, hat `DUE_CONFIRMATIO
 Bootstrap eines Falls:
 
 1. Bei Einzel-Koops Koop-Task und kanonische HA-Video-Task, bei Paketen zusätzlich den Master live lesen. Für Pakete muss der Master Parent des Deliverables und das HA-Video ein zweiter Parent genau dieses Deliverables sein. Der Master ist nie HA-Video oder direkte HA-Quelle.
+   Der Operator liest Saschas aktuelle numerische User-ID bewusst live aus der
+   Vikunja-API zurück, verifiziert sie und trägt sie pro Fall in
+   `authorized_vikunja_user_id` ein. Es gibt keinen Default, keinen Username-Fallback
+   und keine erfundene ID; das produktive Mapping bleibt bis zu diesem manuellen
+   Bootstrap leer.
 2. Vollständigen Gmail-Thread lesen, Partner/Empfänger/Sprache/Signatur prüfen. Den
    kanonischen Digest mit derselben `thread_evidence_digest()`-Implementierung wie
    der Worker erzeugen; nie einen Mailbody oder Digest aus einer gekürzten Ansicht
@@ -85,6 +92,25 @@ Der Worker löst die globale Vikunja-Labeldefinition bei jedem Poll live auf. Ge
 
 Der Worker konsumiert nur den live verifizierten Labelzustand. Allgemeine natürliche Kommentarautomation zum Setzen oder Entfernen des Labels ist hier ausdrücklich nicht implementiert.
 
+## Actor- und Aktivitäts-Gates
+
+Eine Terminfreigabe ist nur autorisiert, wenn genau ein exakter Approval-Kommentar auf
+dem kanonischen Koop-/Deliverable-Task liegt und dessen unveränderliche numerische
+Vikunja-Autor-ID exakt `authorized_vikunja_user_id` entspricht. Username und Anzeigename
+sind nur Auditdaten. Kommentar-ID, Autor-ID und Approval-Fingerprint werden mit dem
+Übergang persistiert, in den Mapping-Fingerprint gebunden und unmittelbar vor Dispatch
+erneut gelesen. Fehlende, nichtnumerische, mehrdeutige oder abweichende Actor-Provenienz
+invalidiert Approval, Pending und unattempted Outbox fail-closed.
+
+Koop-/Deliverable-Task und bei Package-Fällen zusätzlich der Master müssen live aktiv
+sein. `done=true`, archivierter Task oder Projekt sowie der kanonische Bucket
+`Abgeschlossen / abgesagt / archiviert` sind terminal. Fehlende, doppelte, unbekannte
+oder widersprüchliche Projekt-, View-, Bucket- oder Taskdaten führen zu
+`REVIEW_REQUIRED`. Der Aktivitäts-Snapshot ist Teil von Pending und unmittelbarem
+Pre-Dispatch-Recheck. Ein HA-Video-`done` allein beendet die Koop nicht. `mute` bleibt
+ein separates, unabhängig auditierbares Gate. Bereits versuchte/lost-ACK Sends werden
+ausschließlich reconciliiert und niemals erneut gesendet.
+
 ## Zustände
 
 Fachzustände: `INELIGIBLE`, `DATE_OBSERVED`, `MUTED_BASELINE`, `UNMUTED_REBASELINE`, `REVIEW_REQUIRED`, `UNINFORMED_INTERNAL_DATE`, `ALREADY_CONFIRMED`, `SEND_READY_INITIAL`, `SEND_READY_ACCEPTANCE`, `SEND_READY_CHANGE`, `SEND_INTENT_RECORDED`, `INVALIDATED_MUTED`, `INVALIDATED_EVIDENCE`, `SENT_VERIFIED`, `SEND_UNCERTAIN`, `NOOP`.
@@ -112,13 +138,14 @@ Inbound-Reply-Target gehen ebenfalls auf Review.
 
 Die owner-only SQLite-Datei (`0600`) läuft mit WAL, `synchronous=FULL`, `busy_timeout` und `BEGIN IMMEDIATE`.
 
-`PRAGMA user_version=4` sowie die exakten Tabellen-, Spalten- und Unique-Key-Invarianten
+`PRAGMA user_version=5` sowie die exakten Tabellen-, Spalten- und Unique-Key-Invarianten
 werden beim Öffnen attestiert. Ein altes oder teilweise manipuliertes Ledger startet nicht.
 
 - Transition-Key: SHA-256 über Mapping-Version, Case, Source-Task, alt, neu, Vikunja-Revision und Rebaseline-Epoch.
 - Jede Transition speichert zusätzlich Attestation-Version, Enum, Evidence-Message,
   ISO-Datum, neuesten Inbound samt Timestamp und Thread-Digest als auditierbare
-  SQLite-Felder; der Mapping-Fingerprint bindet dieselben Werte.
+  SQLite-Felder sowie Approval-Kommentar-ID, Autor-ID, Approval- und
+  Aktivitäts-Fingerprint; der Mapping-Fingerprint bindet dieselben Werte.
 - Action-Key: SHA-256 über Konto, Thread, Case, Datum, Actionkind, Template-Version und Rebaseline-Epoch.
 - Outbox bindet Thread, Empfänger, Reply-to, den geprüften Reply-Betreff, Sprache, Body-Digest, Template, Datum und deterministische RFC-Message-ID.
 - Unique Constraints verhindern zweiten Intent/Commitment; parallele Worker gewinnen nur einen Dispatch-Claim.

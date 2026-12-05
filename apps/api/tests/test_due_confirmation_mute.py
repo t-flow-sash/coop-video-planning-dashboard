@@ -56,6 +56,11 @@ def mapping(
         signature="Viele Grüße\nSascha",
         due_date_semantics="partner_publication_date",
         provenance="sascha-approved:decision-42",
+        authorized_vikunja_user_id=42,
+        coop_project_id=10,
+        coop_view_id=20,
+        master_project_id=10 if master is not None else None,
+        master_view_id=20 if master is not None else None,
         evidence_attestation_version="gmail-thread-evidence-v1",
         evidence_kind="none",
         evidence_message_id="inbound-id",
@@ -70,7 +75,16 @@ def observation(
     case: CaseMapping, due: str | None = "2026-03-10", revision: str = "r1"
 ) -> DueObservation:
     return DueObservation(
-        case.source_task_id, due, revision, "sascha", "human", case.coop_task_id, True
+        case.source_task_id,
+        due,
+        revision,
+        "sascha",
+        "human",
+        case.coop_task_id,
+        True,
+        7,
+        42,
+        "approval-v1",
     )
 
 
@@ -166,7 +180,7 @@ def test_mapping_v2_models_single_and_package_without_master_allowlist(tmp_path:
         mapping(case_id="b", coop=302, master=300, ha=402),
     ]
     path = tmp_path / "mapping.json"
-    path.write_text(json.dumps({"schema_version": 3, "cases": [case.__dict__ for case in cases]}))
+    path.write_text(json.dumps({"schema_version": 4, "cases": [case.__dict__ for case in cases]}))
 
     loaded = load_mappings(path)
 
@@ -177,7 +191,7 @@ def test_mapping_v2_models_single_and_package_without_master_allowlist(tmp_path:
 def test_mapping_rejects_master_as_ha_source(tmp_path: Path) -> None:
     case = mapping(master=300, ha=300)
     path = tmp_path / "mapping.json"
-    path.write_text(json.dumps({"schema_version": 3, "cases": [case.__dict__]}))
+    path.write_text(json.dumps({"schema_version": 4, "cases": [case.__dict__]}))
 
     with pytest.raises(ValueError, match="mapping_contract_invalid"):
         load_mappings(path)
