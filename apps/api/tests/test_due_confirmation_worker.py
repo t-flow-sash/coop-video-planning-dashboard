@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from app.due_confirmation.core import (
+    CaseEvidence,
+    CaseMapping,
+    DispatchPayload,
+    DueObservation,
+    StateStore,
+    ThreadMessage,
+    evaluate_thread,
+    thread_evidence_digest,
+)
+from app.due_confirmation.worker import LiveWorker, ShadowWorker, load_mappings
+
+pytestmark = pytest.mark.no_db
+
+
+class Source:
+    def __init__(self, due: str | None = "2026-03-10", revision: str = "r1") -> None:
+        self.due: str | None = due
+        self.revision = revision
+        self.comments: list[tuple[int, str, str]] = []
+        self.thread_messages = [
+            ThreadMessage(
+                "inbound-id",
+                "thread-1",
+                "partner@example.test",
+                "creator@example.test",
+                "Hallo Sascha",
+                ("INBOX",),
+                1,
+                False,
+                "de",
+                "<inbound@example.test>",
+                "Video cooperation",
+            )
+        ]
+
+    def task(self, task_id: int) -> DueObservation:
+        return DueObservation(task_id, self.due, self.revision, "sascha", "human", 101, True)
+
+    def case(self, mapping: object) -> CaseEvidence:
+        return CaseEvidence(self.task(202), muted=False, topology_valid=True)
+
+    def thread(self, thread_id: str) -> list[ThreadMessage]:
+        del thread_id
+        return self.thread_messages
+
+    def append_comment(self, task_id: int, comment: str, event_key: str) -> None:
+        self.comments.append((task_id, comment, event_key))
+
+
+class DueClearedImmediatelyBeforeDispatchSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.case_reads = 0
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        if self.case_reads == 3:
+            self.due, self.revision = None, "r3"
+        return super().case(mapping)
+
+
+class ThreadDriftImmediatelyBeforeDispatchSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.thread_reads = 0
+
+    def thread(self, thread_id: str) -> list[ThreadMessage]:
+        self.thread_reads += 1
+        messages = super().thread(thread_id)
+        if self.thread_reads == 2:
+            messages.append(
+                ThreadMessage(
+                    "new-risk",
+                    "thread-1",
+                    "partner@example.test",
+                    "creator@example.test",
+                    "Der 2026-03-11 gilt nur falls das Budget bestätigt wird.",
+                    ("INBOX",),
+                    9,
+                    False,
+                    "de",
+                    "<new-risk@example.test>",
+                    "Re: Video cooperation",
+                )
+            )
+        return messages
+
+
+class LostAckDelivery:
+    def __init__(self) -> None:
+        self.payload: DispatchPayload | None = None
+
+    def send(self, payload: DispatchPayload) -> None:
+        self.payload = payload
+        raise RuntimeError("ack_lost")
+
+
+class FlakyCommentSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reject_comment = True
+
+    def append_comment(self, task_id: int, comment: str, event_key: str) -> None:
+        if self.reject_comment:
+            raise RuntimeError("vikunja_temporarily_unavailable")
+        super().append_comment(task_id, comment, event_key)
+
+
+class SuccessfulDelivery:
+    def __init__(self, source: Source) -> None:
+        self.source = source
+        self.calls = 0
+
+    def send(self, payload: DispatchPayload) -> None:
+        self.calls += 1
+        self.source.thread_messages.append(
+            ThreadMessage(
+                f"sent-{self.calls}",
+                payload.thread_id,
+                payload.account,
+                payload.recipient,
+                payload.body,
+                ("SENT",),
+                2,
+                False,
+                payload.language,
+                payload.rfc_message_id,
+                payload.reply_subject,
+            )
+        )
+
+
+def mapping_file(path: Path) -> Path:
+    snapshot = Source().thread_messages
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "cases": [
+                    {
+                        "case_id": "case-1",
+                        "mapping_version": "v1",
+                        "topology": "single",
+                        "coop_task_id": 101,
+                        "master_task_id": None,
+                        "ha_video_task_id": 202,
+                        "kind": "dedicated",
+                        "source_task_id": 202,
+                        "gmail_thread_id": "thread-1",
+                        "account": "creator@example.test",
+                        "recipient": "partner@example.test",
+                        "language": "de",
+                        "template_version": "due-confirmation-v1",
+                        "signature": "Viele Grüße\\nSascha",
+                        "due_date_semantics": "partner_publication_date",
+                        "provenance": "sascha-approved:decision-42",
+                        "evidence_attestation_version": "gmail-thread-evidence-v1",
+                        "evidence_kind": "none",
+                        "evidence_message_id": "inbound-id",
+                        "evidence_date": None,
+                        "evidence_latest_inbound_message_id": "inbound-id",
+                        "evidence_latest_inbound_timestamp": 1,
+                        "evidence_thread_digest": thread_evidence_digest(snapshot),
+                    }
+                ],
+            }
+        )
+    )
+    return path
+
+
+def test_mapping_is_explicit_versioned_and_rejects_unknown_fields(tmp_path: Path) -> None:
+    path = mapping_file(tmp_path / "mapping.json")
+    mappings = load_mappings(path)
+    assert mappings[0].source_task_id == 202
+
+    payload = json.loads(path.read_text())
+    payload["cases"][0]["fuzzy_route"] = True
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="mapping_fields_invalid"):
+        load_mappings(path)
+
+
+def test_mapping_rejects_duplicate_canonical_ledger(tmp_path: Path) -> None:
+    path = mapping_file(tmp_path / "mapping.json")
+    payload = json.loads(path.read_text())
+    duplicate = dict(payload["cases"][0])
+    duplicate["case_id"] = "case-2"
+    duplicate["source_task_id"] = 303
+    duplicate["ha_video_task_id"] = 303
+    payload["cases"].append(duplicate)
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ValueError, match="mapping_duplicate_ledger"):
+        load_mappings(path)
+
+
+def test_lost_ack_is_reconciled_on_unchanged_repoll_without_second_send(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    delivery = LostAckDelivery()
+    ShadowWorker(store, source).run(mappings)
+    source.due = "2026-03-11"
+    source.revision = "r2"
+
+    first = LiveWorker(store, source, delivery).run(mappings)
+
+    assert first[0]["state"] == "SEND_UNCERTAIN"
+    assert delivery.payload is not None
+    payload = delivery.payload
+    source.thread_messages.append(
+        ThreadMessage(
+            "sent-1",
+            payload.thread_id,
+            payload.account,
+            payload.recipient,
+            payload.body,
+            ("SENT",),
+            2,
+            False,
+            payload.language,
+            payload.rfc_message_id,
+            payload.reply_subject,
+        )
+    )
+
+    second_delivery = LostAckDelivery()
+    second = LiveWorker(store, source, second_delivery).run(mappings)
+
+    assert second[0]["state"] == "SENT_VERIFIED"
+    assert second_delivery.payload is None
+    assert len(source.comments) == 1
+
+
+def test_verified_send_comment_recovers_before_due_drift_gate(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = FlakyCommentSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+
+    with pytest.raises(RuntimeError, match="vikunja_temporarily_unavailable"):
+        LiveWorker(store, source, SuccessfulDelivery(source)).run(mappings)
+
+    pending = store.pending_work("case-1")
+    assert pending is not None
+    assert pending.outbox_state == "SENT_VERIFIED"
+    source.due, source.revision = "2026-03-12", "r3"
+    source.reject_comment = False
+
+    result = LiveWorker(store, source, LostAckDelivery()).run(mappings)
+
+    assert result[0]["state"] == "SENT_VERIFIED"
+    assert result[0]["reason"] == "comment_reconciled"
+    assert len(source.comments) == 1
+    assert store.pending_work("case-1") is None
+
+
+def test_lost_ack_mapping_drift_uses_persisted_ledger_and_thread(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    delivery = LostAckDelivery()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    first = LiveWorker(store, source, delivery).run(mappings)
+    assert first[0]["state"] == "SEND_UNCERTAIN"
+    assert delivery.payload is not None
+    payload = delivery.payload
+    source.thread_messages.append(
+        ThreadMessage(
+            "sent-mapping-drift",
+            payload.thread_id,
+            payload.account,
+            payload.recipient,
+            payload.body,
+            ("SENT",),
+            3,
+            False,
+            payload.language,
+            payload.rfc_message_id,
+            payload.reply_subject,
+        )
+    )
+    changed = CaseMapping(
+        **{
+            **mappings[0].__dict__,
+            "coop_task_id": 999,
+            "gmail_thread_id": "different-thread",
+        }
+    )
+
+    second = LiveWorker(store, source, LostAckDelivery()).run([changed])
+
+    assert second[0]["state"] == "SENT_VERIFIED"
+    assert source.comments[0][0] == 101
+
+
+def test_recorded_intent_resumes_after_pre_dispatch_crash(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    mapping = mappings[0]
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    observed = store.observe(mapping, source.task(mapping.source_task_id))
+    assert observed.transition_key is not None
+    old_due, new_due = store.transition_dates(observed.transition_key)
+    decision = evaluate_thread(
+        mapping,
+        old_due=old_due,
+        new_due=new_due,
+        messages=source.thread(mapping.gmail_thread_id),
+    )
+    store.record_intent(mapping, observed.transition_key, new_due, decision)
+    delivery = SuccessfulDelivery(source)
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "SENT_VERIFIED"
+    assert delivery.calls == 1
+    assert len(source.comments) == 1
+
+
+def test_due_clear_blocks_existing_pending_candidate(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    shadow = ShadowWorker(store, source)
+    shadow.run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    shadow.run(mappings)
+    source.due, source.revision = None, "r3"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "pending_source_drift"
+    assert delivery.payload is None
+    assert store.count("transitions") == 1
+
+
+def test_due_clear_immediately_before_dispatch_invalidates_intent(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = DueClearedImmediatelyBeforeDispatchSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "pending_source_drift"
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+
+
+def test_gmail_thread_drift_immediately_before_dispatch_invalidates_intent(
+    tmp_path: Path,
+) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = ThreadDriftImmediatelyBeforeDispatchSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "gmail_thread_drift"
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+    with sqlite3.connect(tmp_path / "state.sqlite3") as connection:
+        assert connection.execute("SELECT state FROM outbox").fetchone() == (
+            "INVALIDATED_EVIDENCE",
+        )
+
+
+def test_new_inbound_invalidates_shadow_candidate_without_reattestation(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    shadow = ShadowWorker(store, source)
+    shadow.run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    assert shadow.run(mappings)[0]["state"] == "SEND_READY_INITIAL"
+
+    source.thread_messages.append(
+        ThreadMessage(
+            "new-inbound",
+            "thread-1",
+            "partner@example.test",
+            "creator@example.test",
+            "Noch eine Nachricht ohne automatische Re-Attestation.",
+            (),
+            2,
+            False,
+            "de",
+            "<new-inbound@example.test>",
+            "Re: Kooperation",
+        )
+    )
+
+    result = shadow.run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "evidence_attestation_missing_or_invalid"
+    assert store.pending_work("case-1") is None
+    assert store.count("outbox") == 0
+
+
+def test_shadow_repolls_pending_and_blocks_second_transition(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    shadow = ShadowWorker(store, source)
+    shadow.run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+
+    first = shadow.run(mappings)
+    same = shadow.run(mappings)
+    source.due, source.revision = "2026-03-12", "r3"
+    drift = shadow.run(mappings)
+
+    assert first[0]["state"] == same[0]["state"] == "SEND_READY_INITIAL"
+    assert drift[0]["state"] == "REVIEW_REQUIRED"
+    assert drift[0]["reason"] == "pending_source_drift"
+    assert store.count("transitions") == 1
+
+
+def test_shadow_baseline_and_candidate_are_redacted_without_send_capability(tmp_path: Path) -> None:
+    cases = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = Source()
+    worker = ShadowWorker(store, source)
+
+    baseline = worker.run(cases)
+    source.due, source.revision = "2026-03-11", "r2"
+    candidate = worker.run(cases)
+
+    assert baseline == [
+        {
+            "case_hash": baseline[0]["case_hash"],
+            "state": "DATE_OBSERVED",
+            "reason": "baseline_created",
+        }
+    ]
+    assert candidate[0]["state"] == "SEND_READY_INITIAL"
+    assert candidate[0]["action_kind"] == "initial"
+    assert "body" not in candidate[0]
+    assert "recipient" not in candidate[0]
+    assert not hasattr(worker, "send")
+    assert store.count("outbox") == 0
