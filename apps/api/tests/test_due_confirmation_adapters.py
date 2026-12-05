@@ -301,16 +301,23 @@ def test_ambiguous_or_imported_approval_provenance_blocks() -> None:
 def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
     buckets = [
-        {"id": 1, "title": "Entwurf / Freigabe erforderlich"},
-        {"id": 7, "title": "Abgeschlossen / abgesagt / archiviert"},
+        {
+            "id": 1,
+            "title": "Entwurf / Freigabe erforderlich",
+            "tasks": [],
+        },
+        {
+            "id": 7,
+            "title": "Abgeschlossen / abgesagt / archiviert",
+            "tasks": [],
+        },
     ]
-    task_in_view = {"id": 101, "project_id": 10, "bucket_id": 1, "done": False}
+    task_in_view = {"id": 101, "project_id": 10, "done": False}
+    buckets[0]["tasks"] = [task_in_view]
 
     def items(path: str) -> list[dict[str, Any]]:
-        if path.endswith("/buckets"):
+        if path.endswith("/buckets/tasks"):
             return buckets
-        if path.endswith("/tasks"):
-            return [task_in_view]
         if path.endswith("/views"):
             return [{"id": 20, "project_id": 10, "view_kind": "kanban"}]
         raise AssertionError(path)
@@ -320,9 +327,11 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
     assert instance._activity_snapshot(task(101), 10, 20)[0] is True
     task_in_view["done"] = True
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
-    task_in_view.update(done=False, bucket_id=7)
+    task_in_view["done"] = False
+    buckets[0]["tasks"] = []
+    buckets[1]["tasks"] = [task_in_view]
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
-    task_in_view["bucket_id"] = 999
+    buckets[1]["title"] = "unknown"
     active, _fingerprint, reason = instance._activity_snapshot(task(101), 10, 20)
     assert active is False
     assert reason == "task_activity_unknown"
@@ -330,19 +339,17 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
 
 def test_activity_snapshot_blocks_exact_view_done_or_archive_drift() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
-    buckets = [{"id": 1, "title": "Eingang / Bewertung"}]
+    buckets = [{"id": 1, "title": "Eingang / Bewertung", "tasks": []}]
     task_in_view: dict[str, Any] = {
         "id": 101,
         "project_id": 10,
-        "bucket_id": 1,
         "done": False,
     }
+    buckets[0]["tasks"] = [task_in_view]
 
     def items(path: str) -> list[dict[str, Any]]:
-        if path.endswith("/buckets"):
+        if path.endswith("/buckets/tasks"):
             return buckets
-        if path.endswith("/tasks"):
-            return [task_in_view]
         if path.endswith("/views"):
             return [{"id": 20, "project_id": 10, "view_kind": "kanban"}]
         raise AssertionError(path)

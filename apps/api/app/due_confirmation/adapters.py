@@ -318,11 +318,15 @@ class LiveReadSource:
             or views[0].get("view_kind") != "kanban"
         ):
             return False, "unreadable", "task_activity_unknown"
-        buckets = self._items(f"/projects/{project_id}/views/{view_id}/buckets")
+        bucket_groups = self._items(
+            f"/projects/{project_id}/views/{view_id}/buckets/tasks"
+        )
         bucket_by_id: dict[int, str] = {}
-        for bucket in buckets:
+        task_matches: list[tuple[int, dict[str, Any]]] = []
+        for bucket in bucket_groups:
             bucket_id = bucket.get("id")
             title = bucket.get("title")
+            tasks = bucket.get("tasks")
             if (
                 not isinstance(bucket_id, int)
                 or isinstance(bucket_id, bool)
@@ -331,20 +335,19 @@ class LiveReadSource:
                 or title not in _CANONICAL_BUCKETS
                 or bucket_id in bucket_by_id
                 or title in bucket_by_id.values()
+                or not isinstance(tasks, list)
+                or not all(isinstance(item, dict) for item in tasks)
             ):
                 return False, "unreadable", "task_activity_unknown"
             bucket_by_id[bucket_id] = title
-        view_tasks = [
-            item
-            for item in self._items(f"/projects/{project_id}/views/{view_id}/tasks")
-            if item.get("id") == task_id
-        ]
-        if len(view_tasks) != 1:
+            task_matches.extend(
+                (bucket_id, item) for item in tasks if item.get("id") == task_id
+            )
+        if len(task_matches) != 1:
             return False, "unreadable", "task_activity_unknown"
-        current = view_tasks[0]
+        bucket_id, current = task_matches[0]
         done = current.get("done")
         exact_done = task.get("done")
-        bucket_id = current.get("bucket_id")
         if (
             current.get("project_id") != project_id
             or not isinstance(done, bool)
