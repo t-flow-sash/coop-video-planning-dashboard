@@ -166,6 +166,20 @@ class LiveReadSource:
                 raise ValueError("vikunja_pagination_invalid")
         raise ValueError("vikunja_pagination_invalid")
 
+    def _unpaginated_items(self, path: str) -> list[dict[str, Any]]:
+        raw = self._get_json(path)
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("items"), list)
+            or not isinstance(raw.get("total"), int)
+            or isinstance(raw.get("total"), bool)
+            or raw["total"] != len(raw["items"])
+            or raw["total"] > _MAX_PAGES
+            or not all(isinstance(item, dict) for item in raw["items"])
+        ):
+            raise ValueError("vikunja_collection_invalid")
+        return raw["items"]
+
     def _task_raw(self, task_id: int) -> dict[str, Any]:
         raw = self._get_json(f"/tasks/{task_id}")
         if not isinstance(raw, dict) or raw.get("id") != task_id:
@@ -318,7 +332,7 @@ class LiveReadSource:
             or views[0].get("view_kind") != "kanban"
         ):
             return False, "unreadable", "task_activity_unknown"
-        bucket_groups = self._items(
+        bucket_groups = self._unpaginated_items(
             f"/projects/{project_id}/views/{view_id}/buckets/tasks"
         )
         bucket_by_id: dict[int, str] = {}

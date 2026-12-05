@@ -70,6 +70,21 @@ def test_null_task_labels_are_provider_empty_but_missing_labels_fail_closed() ->
         LiveReadSource._task_has_label({}, 3)
 
 
+def test_unpaginated_collection_requires_exact_total() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._get_json = lambda *_args, **_kwargs: {
+        "items": [{"id": 1}],
+        "total": 1,
+    }
+    assert instance._unpaginated_items("/buckets/tasks") == [{"id": 1}]
+    cast(Any, instance)._get_json = lambda *_args, **_kwargs: {
+        "items": [{"id": 1}],
+        "total": 2,
+    }
+    with pytest.raises(ValueError, match="vikunja_collection_invalid"):
+        instance._unpaginated_items("/buckets/tasks")
+
+
 def test_duplicate_participant_headers_are_rejected_before_parsing() -> None:
     entry = {
         "payload": {
@@ -323,6 +338,7 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
         raise AssertionError(path)
 
     cast(Any, instance)._items = items
+    cast(Any, instance)._unpaginated_items = items
     cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
     assert instance._activity_snapshot(task(101), 10, 20)[0] is True
     task_in_view["done"] = True
@@ -355,6 +371,7 @@ def test_activity_snapshot_blocks_exact_view_done_or_archive_drift() -> None:
         raise AssertionError(path)
 
     cast(Any, instance)._items = items
+    cast(Any, instance)._unpaginated_items = items
     cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
     exact = task(101)
     exact["done"] = True
