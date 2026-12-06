@@ -9,6 +9,7 @@ import json
 import os
 import re
 import urllib.parse
+from email.headerregistry import Address
 from email.utils import getaddresses
 from typing import Any, cast
 
@@ -48,6 +49,10 @@ def _single_mailbox(value: str) -> str | None:
         return None
     address = parsed[0][1].strip()
     if _MAILBOX.fullmatch(address) is None:
+        return None
+    try:
+        Address(addr_spec=address)
+    except ValueError:
         return None
     return address.casefold()
 

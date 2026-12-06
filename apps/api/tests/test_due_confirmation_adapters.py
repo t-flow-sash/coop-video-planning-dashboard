@@ -226,6 +226,7 @@ def test_reply_to_is_accepted_only_when_it_is_the_exact_from_mailbox() -> None:
     [
         "Partner <partner@example.test>, Foreign <foreign@example.test>",
         "malformed",
+        "foo..bar@example.test",
     ],
 )
 def test_ambiguous_or_malformed_same_sender_reply_to_is_rejected(reply_to: str) -> None:
@@ -235,6 +236,22 @@ def test_ambiguous_or_malformed_same_sender_reply_to_is_rejected(reply_to: str) 
                 {"name": "From", "value": "Partner <partner@example.test>"},
                 {"name": "To", "value": "Creator <creator@example.test>"},
                 {"name": "Reply-To", "value": reply_to},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    with pytest.raises(ValueError, match="gmail_additional_participant"):
+        _validated_headers(entry)
+
+
+def test_matching_but_rfc_invalid_reply_to_is_rejected() -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "foo..bar@example.test"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": "foo..bar@example.test"},
                 {"name": "Message-ID", "value": "<message@example.test>"},
             ]
         }
