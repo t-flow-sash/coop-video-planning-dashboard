@@ -100,7 +100,8 @@ def load_mappings(path: Path) -> list[CaseMapping]:
             mapping.kind not in {"dedicated", "integration"}
             or mapping.topology not in {"single", "package_deliverable"}
             or package != (mapping.master_task_id is not None)
-            or not positive_int(mapping.authorized_vikunja_user_id)
+            or type(mapping.authorized_vikunja_user_id) is not int
+            or mapping.authorized_vikunja_user_id != 1
             or not positive_int(mapping.coop_project_id)
             or not positive_int(mapping.coop_view_id)
             or package != (mapping.master_project_id is not None)
@@ -450,19 +451,19 @@ class LiveWorker:
                     continue
 
             if receipt.state != "SENT_VERIFIED":
-                # Re-read complete task evidence, then attest the token profile as the
-                # final external read. Keep both adjacent to begin_dispatch: only local
-                # invalidation and the state-store compare-and-swap may follow.
-                final_dispatch = _normalized_evidence(self._source.case(mapping))
-                gate_report = self._gate_unattempted_dispatch(mapping, pending, final_dispatch)
-                if gate_report is not None:
-                    reports.append(gate_report)
-                    continue
+                # Re-attest the token profile immediately before the final complete
+                # control-plane read. The case read must be the last external read
+                # before begin_dispatch; only local validation and CAS may follow.
                 try:
                     self._source.assert_bot_identity(mappings)
                 except ValueError:
                     self._store.invalidate_evidence(pending.transition_key)
                     raise
+                final_dispatch = _normalized_evidence(self._source.case(mapping))
+                gate_report = self._gate_unattempted_dispatch(mapping, pending, final_dispatch)
+                if gate_report is not None:
+                    reports.append(gate_report)
+                    continue
             if (
                 receipt.state != "SENT_VERIFIED"
                 and sent_count == 0

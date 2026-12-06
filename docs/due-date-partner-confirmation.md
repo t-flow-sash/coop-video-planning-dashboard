@@ -104,12 +104,15 @@ invalidiert Approval, Pending und unattempted Outbox fail-closed.
 Der mit `VIKUNJA_TOKEN` authentifizierte Worker ist separat als Bot gepinnt:
 `VIKUNJA_BOT_USER_ID` muss die positive Ganzzahl `2` sein und
 `VIKUNJA_BOT_USERNAME_SHA256` muss den SHA-256 des exakten, unveränderten Usernames
-enthalten. Vor jedem Poll und unmittelbar zwischen letztem Control-Plane-Read und
-`begin_dispatch` liest der Worker mit demselben Token `GET /api/v2/user`. Nur exakt
-ID `2`, passender Username-Fingerprint und `is_admin=false` sind zulässig. Fehlende,
-boolesche, nichtpositive oder abweichende IDs, Profil-/Username-/Admin-Drift und jede
-Kollision mit `authorized_vikunja_user_id=1` stoppen fail-closed. Ein Kommentar des
-Bot-Users `2` ist unabhängig von Marker, Text oder Mapping niemals ein Approval.
+enthalten. Vor jedem Poll und unmittelbar vor dem finalen vollständigen
+Control-Plane-Read prüft der Worker mit demselben Token über `GET /api/v2/user` erneut
+die Bot-Identität. Danach ist `source.case()` der letzte externe Netzwerkread vor
+`begin_dispatch`; zwischen diesem vollständigen Case-Recheck und dem CAS sind keine
+weiteren Netzwerkreads zulässig. Nur exakt ID `2`, passender Username-Fingerprint und
+`is_admin=false` sind zulässig. Fehlende, boolesche, nichtpositive oder abweichende IDs,
+Profil-/Username-/Admin-Drift und jede Kollision mit `authorized_vikunja_user_id=1`
+stoppen fail-closed. Ein Kommentar des Bot-Users `2` ist unabhängig von Marker, Text
+oder Mapping niemals ein Approval.
 
 Koop-/Deliverable-Task und bei Package-Fällen zusätzlich der Master müssen live aktiv
 sein. `done=true`, archivierter Task oder Projekt sowie der kanonische Bucket

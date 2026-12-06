@@ -134,6 +134,21 @@ class BotProfileDriftImmediatelyBeforeDispatchSource(Source):
             raise ValueError("vikunja_bot_identity_invalid")
 
 
+class ControlPlaneDriftDuringFinalIdentitySource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.case_reads = 0
+
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        super().assert_bot_identity(mappings)
+        if self.identity_checks >= 3:
+            self.due, self.revision = None, "r3"
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        return super().case(mapping)
+
+
 class TerminalImmediatelyBeforeDispatchSource(Source):
     def __init__(self) -> None:
         super().__init__()
@@ -382,8 +397,10 @@ def test_mapping_is_explicit_versioned_and_rejects_unknown_fields(tmp_path: Path
         load_mappings(path)
 
 
-@pytest.mark.parametrize("actor_id", [None, "1", True, 0, -1])
-def test_mapping_rejects_invalid_authorized_actor_id(tmp_path: Path, actor_id: object) -> None:
+@pytest.mark.parametrize("actor_id", [None, "1", True, 0, -1, 2, 42])
+def test_mapping_rejects_authorized_actor_id_other_than_exact_int_one(
+    tmp_path: Path, actor_id: object
+) -> None:
     path = mapping_file(tmp_path / "mapping.json")
     payload = json.loads(path.read_text())
     payload["cases"][0]["authorized_vikunja_user_id"] = actor_id
@@ -419,6 +436,26 @@ def test_bot_profile_drift_immediately_before_dispatch_fails_closed(tmp_path: Pa
 
     assert delivery.payload is None
     assert source.identity_checks == 3
+
+
+def test_final_case_recheck_blocks_control_plane_drift_during_identity_check(
+    tmp_path: Path,
+) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = ControlPlaneDriftDuringFinalIdentitySource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "pending_source_drift"
+    assert source.identity_checks == 3
+    assert source.case_reads == 4
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
 
 
 def test_terminal_transition_immediately_before_dispatch_invalidates_intent(tmp_path: Path) -> None:
@@ -503,7 +540,7 @@ def test_final_gate_is_immediately_adjacent_to_dispatch_without_external_read(
     assert result[0]["state"] == "SENT_VERIFIED"
     assert delivery.calls == 1
     dispatch = events.index("begin_dispatch")
-    assert events[dispatch - 2 : dispatch + 2] == ["case", "identity", "begin_dispatch", "send"]
+    assert events[dispatch - 2 : dispatch + 2] == ["identity", "case", "begin_dispatch", "send"]
 
 
 def test_terminal_before_candidate_rebaselines_without_transition(tmp_path: Path) -> None:
