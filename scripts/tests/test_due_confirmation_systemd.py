@@ -473,7 +473,12 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             )
             subprocess.run([str(verifier), str(root)], cwd=ROOT, check=True)
             manifest = root / "etc/coop-due-confirmation-live/expected-release.sha256"
-            self.assertEqual((manifest.stat().st_uid, manifest.stat().st_gid), (0, 0))
+            expected_owner = (
+                (0, 0) if os.geteuid() == 0 else (os.geteuid(), os.getegid())
+            )
+            self.assertEqual(
+                (manifest.stat().st_uid, manifest.stat().st_gid), expected_owner
+            )
             self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
             artifacts = [
                 line.split("  ", 1)[1] for line in manifest.read_text().splitlines()
