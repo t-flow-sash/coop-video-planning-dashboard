@@ -61,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixture", type=Path)
     arguments = parser.parse_args(argv)
     try:
+        if arguments.fixture and arguments.command != "shadow":
+            raise ValueError("fixture_forbidden_in_live")
         mappings = load_mappings(arguments.mapping)
         store = StateStore(arguments.state)
         if arguments.command in {"baseline", "shadow"}:
@@ -77,8 +79,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             report = worker.run(mappings)
         else:
-            if arguments.fixture:
-                raise ValueError("fixture_forbidden_in_live")
             from app.due_confirmation.adapters import LiveCommentSource
             from app.due_confirmation.delivery import GmailDelivery
             from app.due_confirmation.worker import LiveWorker
