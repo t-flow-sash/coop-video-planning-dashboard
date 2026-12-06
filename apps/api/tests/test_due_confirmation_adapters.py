@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -8,7 +9,9 @@ import pytest
 from app.due_confirmation.adapters import (
     LiveReadSource,
     _validated_headers,
+    _validated_sha256,
     _validated_vikunja_base_url,
+    _validated_vikunja_bot_user_id,
 )
 from app.due_confirmation.core import CaseMapping
 
@@ -47,6 +50,91 @@ def test_vikunja_base_url_rejects_missing_or_wrong_pin() -> None:
     for pin in ("", "0" * 64):
         with pytest.raises(ValueError, match="vikunja_configuration_invalid"):
             _validated_vikunja_base_url(url, pin)
+
+
+@pytest.mark.parametrize("value", [None, "", "wrong", "true", "false", "0", "-1", "02"])
+def test_vikunja_bot_user_id_requires_positive_integer_two(value: object) -> None:
+    with pytest.raises(ValueError, match="vikunja_bot_identity_configuration_invalid"):
+        _validated_vikunja_bot_user_id(value)
+
+
+def test_vikunja_bot_user_id_accepts_pinned_bot_two() -> None:
+    assert _validated_vikunja_bot_user_id("2") == 2
+
+
+@pytest.mark.parametrize("value", [None, "", "0" * 63, "G" * 64, True])
+def test_bot_username_fingerprint_is_required_and_strict(value: object) -> None:
+    with pytest.raises(ValueError, match="vikunja_bot_identity_configuration_invalid"):
+        _validated_sha256(value, "vikunja_bot_identity_configuration_invalid")
+
+
+def test_bot_username_fingerprint_accepts_lowercase_sha256() -> None:
+    digest = hashlib.sha256(b"due-bot").hexdigest()
+    assert _validated_sha256(digest, "vikunja_bot_identity_configuration_invalid") == digest
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        {"id": 3, "username": "due-bot", "is_admin": False},
+        {"id": 2, "username": "renamed-bot", "is_admin": False},
+        {"id": 2, "username": "", "is_admin": False},
+        {"id": 2, "username": "due-bot", "is_admin": True},
+        {"id": True, "username": "due-bot", "is_admin": False},
+        {"id": 2, "username": "due-bot", "is_admin": 0},
+    ],
+)
+def test_bot_profile_id_username_and_non_admin_drift_fail_closed(
+    profile: dict[str, object],
+) -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
+    cast(Any, instance)._vikunja_bot_username_sha256 = hashlib.sha256(b"due-bot").hexdigest()
+    cast(Any, instance)._get_json = lambda path: profile if path == "/user" else None
+
+    with pytest.raises(ValueError, match="vikunja_bot_identity_invalid"):
+        instance.assert_bot_identity([mapping()])
+
+
+def test_separate_non_admin_bot_profile_is_accepted() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
+    cast(Any, instance)._vikunja_bot_username_sha256 = hashlib.sha256(b"due-bot").hexdigest()
+    cast(Any, instance)._get_json = lambda path: {
+        "id": 2,
+        "username": "due-bot",
+        "is_admin": False,
+    }
+
+    instance.assert_bot_identity([mapping()])
+
+
+def test_empty_bot_username_is_rejected_even_with_matching_fingerprint() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
+    cast(Any, instance)._vikunja_bot_username_sha256 = hashlib.sha256(b"").hexdigest()
+    cast(Any, instance)._get_json = lambda path: {
+        "id": 2,
+        "username": "",
+        "is_admin": False,
+    }
+
+    with pytest.raises(ValueError, match="vikunja_bot_identity_invalid"):
+        instance.assert_bot_identity([mapping()])
+
+
+def test_bot_identity_must_not_collide_with_approval_identity() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
+    cast(Any, instance)._vikunja_bot_username_sha256 = hashlib.sha256(b"due-bot").hexdigest()
+    cast(Any, instance)._get_json = lambda path: {
+        "id": 2,
+        "username": "due-bot",
+        "is_admin": False,
+    }
+
+    with pytest.raises(ValueError, match="vikunja_bot_approval_identity_collision"):
+        instance.assert_bot_identity([replace(mapping(), authorized_vikunja_user_id=2)])
 
 
 def test_shadow_read_source_has_no_write_capability() -> None:
@@ -134,7 +222,7 @@ def mapping(*, master: int | None = None) -> CaseMapping:
         signature="Sascha",
         due_date_semantics="partner_publication_date",
         provenance="sascha-approved:test",
-        authorized_vikunja_user_id=42,
+        authorized_vikunja_user_id=1,
         coop_project_id=10,
         coop_view_id=20,
         master_project_id=10 if master else None,
@@ -146,8 +234,9 @@ def mapping(*, master: int | None = None) -> CaseMapping:
 
 def source(tasks: dict[int, dict[str, Any]], labels: list[dict[str, Any]]) -> LiveReadSource:
     instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
     cast(Any, instance)._task_raw = lambda task_id: tasks[task_id]
-    cast(Any, instance)._approval_snapshot = lambda *_: (7, 42, "approval-fingerprint")
+    cast(Any, instance)._approval_snapshot = lambda *_: (7, 1, "approval-fingerprint")
     cast(Any, instance)._activity_snapshot = lambda *_: (True, "active-fingerprint", "")
     cast(Any, instance)._items = lambda path: labels if path == "/labels" else []
     return instance
@@ -275,6 +364,7 @@ def test_ambiguous_task_label_identity_is_review() -> None:
 
 def test_approval_uses_exact_numeric_user_id_and_ignores_username() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
     marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
 
     def comments(author: dict[str, Any]) -> list[dict[str, Any]]:
@@ -282,15 +372,16 @@ def test_approval_uses_exact_numeric_user_id_and_ignores_username() -> None:
 
     cast(Any, instance)._items = lambda _path: comments({"id": 999, "username": "sascha"})
     assert instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1") is None
-    cast(Any, instance)._items = lambda _path: comments({"id": 42, "username": "renamed"})
+    cast(Any, instance)._items = lambda _path: comments({"id": 1, "username": "renamed"})
     snapshot = instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1")
     assert snapshot is not None
-    assert snapshot[:2] == (7, 42)
+    assert snapshot[:2] == (7, 1)
 
 
-@pytest.mark.parametrize("author", [{}, {"id": "42"}, {"id": True}, {"id": 0}, {"id": -1}])
+@pytest.mark.parametrize("author", [{}, {"id": "1"}, {"id": True}, {"id": 0}, {"id": -1}])
 def test_missing_or_nonnumeric_approval_actor_id_blocks(author: dict[str, Any]) -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
     marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
     cast(Any, instance)._items = lambda _path: [{"id": 7, "comment": marker, "author": author}]
     assert instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1") is None
@@ -298,18 +389,39 @@ def test_missing_or_nonnumeric_approval_actor_id_blocks(author: dict[str, Any]) 
 
 def test_ambiguous_or_imported_approval_provenance_blocks() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
     marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
     variants = [
         [
-            {"id": 7, "comment": marker, "author": {"id": 42}},
-            {"id": 8, "comment": marker, "author": {"id": 42}},
+            {"id": 7, "comment": marker, "author": {"id": 1}},
+            {"id": 8, "comment": marker, "author": {"id": 1}},
         ],
-        [{"id": 7, "comment": marker, "author": {"id": 42}, "user_id": 42}],
+        [{"id": 7, "comment": marker, "author": {"id": 1}, "user_id": 1}],
         [{"id": 7, "comment": marker, "author": {"id": 77, "username": "bot"}}],
     ]
     for payload in variants:
         cast(Any, instance)._items = lambda _path, payload=payload: payload
         assert instance._approval_snapshot(mapping(), 101, 202, "2026-03-10", "r1") is None
+
+
+def test_bot_comment_is_never_an_approval_even_if_mapping_collides() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._vikunja_bot_user_id = 2
+    marker = "[COOP-DUE-APPROVAL v1] task=202 due=2026-03-10 revision=r1"
+    cast(Any, instance)._items = lambda _path: [
+        {"id": 7, "comment": marker, "author": {"id": 2, "username": "due-bot"}}
+    ]
+
+    assert (
+        instance._approval_snapshot(
+            replace(mapping(), authorized_vikunja_user_id=2),
+            101,
+            202,
+            "2026-03-10",
+            "r1",
+        )
+        is None
+    )
 
 
 def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:

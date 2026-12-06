@@ -46,7 +46,26 @@ class DueConfirmationGitOpsTests(unittest.TestCase):
         self.assertEqual(environment["DUE_CONFIRMATION_ARMED"], "false")
         self.assertEqual(environment["DUE_CONFIRMATION_KILL_SWITCH"], "true")
         self.assertNotIn("DUE_CONFIRMATION_APPROVED_SHA", environment)
+        secret_environment = {
+            entry["name"]: entry.get("valueFrom", {}).get("secretKeyRef", {}).get("key")
+            for entry in container["env"]
+        }
+        self.assertEqual(secret_environment["VIKUNJA_URL_SHA256"], "VIKUNJA_URL_SHA256")
+        self.assertEqual(secret_environment["VIKUNJA_BOT_USER_ID"], "VIKUNJA_BOT_USER_ID")
+        self.assertEqual(
+            secret_environment["VIKUNJA_BOT_USERNAME_SHA256"],
+            "VIKUNJA_BOT_USERNAME_SHA256",
+        )
         self.assertEqual(claims[0]["spec"]["accessModes"], ["ReadWriteOnce"])
+
+    def test_secret_example_pins_dedicated_bot_identity_without_real_secret(self) -> None:
+        secret = yaml.safe_load(
+            (ROOT / "infrastructure/due-confirmation/due-confirmation-read.secret.example.yaml").read_text()
+        )["stringData"]
+        self.assertEqual(secret["VIKUNJA_BOT_USER_ID"], "2")
+        self.assertIn("VIKUNJA_BOT_USERNAME_SHA256", secret)
+        self.assertIn("VIKUNJA_URL_SHA256", secret)
+        self.assertNotEqual(secret["VIKUNJA_BOT_USERNAME_SHA256"], "")
 
     def test_slice_is_not_in_production_flux_root(self) -> None:
         production = (ROOT / "clusters/production/flux-kustomizations.yaml").read_text()

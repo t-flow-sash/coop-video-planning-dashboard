@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 
 class ReadSource(Protocol):
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None: ...
+
     def case(self, mapping: CaseMapping) -> CaseEvidence: ...
 
     def thread(self, thread_id: str) -> list[ThreadMessage]: ...
@@ -161,6 +163,7 @@ class ShadowWorker:
         return hashlib.sha256(case_id.encode()).hexdigest()[:12]
 
     def run(self, mappings: list[CaseMapping]) -> list[dict[str, str]]:
+        self._source.assert_bot_identity(mappings)
         reports: list[dict[str, str]] = []
         for mapping in mappings:
             evidence = _normalized_evidence(self._source.case(mapping))
@@ -319,6 +322,7 @@ class LiveWorker:
         return _report(mapping, "REVIEW_REQUIRED", reason)
 
     def run(self, mappings: list[CaseMapping]) -> list[dict[str, str]]:
+        self._source.assert_bot_identity(mappings)
         reports: list[dict[str, str]] = []
         sent_count = 0
         for mapping in mappings:
@@ -446,14 +450,19 @@ class LiveWorker:
                     continue
 
             if receipt.state != "SENT_VERIFIED":
-                # This is the last external read before the atomic dispatch claim.
-                # Keep this gate structurally adjacent to begin_dispatch: only local
-                # checks and the state-store compare-and-swap may occur after it.
+                # Re-read complete task evidence, then attest the token profile as the
+                # final external read. Keep both adjacent to begin_dispatch: only local
+                # invalidation and the state-store compare-and-swap may follow.
                 final_dispatch = _normalized_evidence(self._source.case(mapping))
                 gate_report = self._gate_unattempted_dispatch(mapping, pending, final_dispatch)
                 if gate_report is not None:
                     reports.append(gate_report)
                     continue
+                try:
+                    self._source.assert_bot_identity(mappings)
+                except ValueError:
+                    self._store.invalidate_evidence(pending.transition_key)
+                    raise
             if (
                 receipt.state != "SENT_VERIFIED"
                 and sent_count == 0

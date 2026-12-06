@@ -108,6 +108,22 @@ def _validated_vikunja_base_url(raw_url: str, expected_sha256: str) -> str:
     return url
 
 
+def _validated_vikunja_bot_user_id(raw_user_id: object) -> int:
+    """Require the dedicated, non-human Vikunja principal provisioned as user 2."""
+    if not isinstance(raw_user_id, str) or not re.fullmatch(r"[1-9][0-9]*", raw_user_id):
+        raise ValueError("vikunja_bot_identity_configuration_invalid")
+    user_id = int(raw_user_id)
+    if user_id != 2:
+        raise ValueError("vikunja_bot_identity_configuration_invalid")
+    return user_id
+
+
+def _validated_sha256(raw_digest: object, error_code: str) -> str:
+    if not isinstance(raw_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_digest):
+        raise ValueError(error_code)
+    return raw_digest
+
+
 class LiveReadSource:
     """Read exact mapped Vikunja tasks, topology, labels and complete Gmail threads."""
 
@@ -119,6 +135,13 @@ class LiveReadSource:
         self._vikunja_token = os.environ.get("VIKUNJA_TOKEN", "")
         if not self._vikunja_token:
             raise ValueError("vikunja_configuration_invalid")
+        self._vikunja_bot_user_id = _validated_vikunja_bot_user_id(
+            os.environ.get("VIKUNJA_BOT_USER_ID")
+        )
+        self._vikunja_bot_username_sha256 = _validated_sha256(
+            os.environ.get("VIKUNJA_BOT_USERNAME_SHA256"),
+            "vikunja_bot_identity_configuration_invalid",
+        )
         self._gmail = GmailClient(GmailConfig.from_env())
 
     @property
@@ -142,6 +165,32 @@ class LiveReadSource:
             return response.json()
         except json.JSONDecodeError as error:
             raise ValueError("vikunja_response_invalid") from error
+
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        """Attest the token owner and keep it disjoint from every human approver."""
+        if any(
+            mapping.authorized_vikunja_user_id == self._vikunja_bot_user_id for mapping in mappings
+        ):
+            raise ValueError("vikunja_bot_approval_identity_collision")
+        profile = self._get_json("/user")
+        if not isinstance(profile, dict):
+            raise ValueError("vikunja_bot_identity_invalid")
+        profile_id = profile.get("id")
+        username = profile.get("username")
+        is_admin = profile.get("is_admin")
+        if (
+            not isinstance(profile_id, int)
+            or isinstance(profile_id, bool)
+            or profile_id != self._vikunja_bot_user_id
+            or not isinstance(username, str)
+            or not username
+            or not hmac.compare_digest(
+                hashlib.sha256(username.encode()).hexdigest(),
+                self._vikunja_bot_username_sha256,
+            )
+            or is_admin is not False
+        ):
+            raise ValueError("vikunja_bot_identity_invalid")
 
     def _items(self, path: str) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -283,6 +332,7 @@ class LiveReadSource:
             or comment_id <= 0
             or not isinstance(author_id, int)
             or isinstance(author_id, bool)
+            or author_id == self._vikunja_bot_user_id
             or author_id != mapping.authorized_vikunja_user_id
         ):
             return None

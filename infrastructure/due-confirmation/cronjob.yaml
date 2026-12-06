@@ -53,8 +53,14 @@ spec:
                 - {name: NO_PROXY, value: "127.0.0.1,localhost"}
                 - name: VIKUNJA_URL
                   valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_URL}}
+                - name: VIKUNJA_URL_SHA256
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_URL_SHA256}}
                 - name: VIKUNJA_TOKEN
                   valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_TOKEN}}
+                - name: VIKUNJA_BOT_USER_ID
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_BOT_USER_ID}}
+                - name: VIKUNJA_BOT_USERNAME_SHA256
+                  valueFrom: {secretKeyRef: {name: due-confirmation-read, key: VIKUNJA_BOT_USERNAME_SHA256}}
                 - name: GMAIL_CLIENT_ID
                   valueFrom: {secretKeyRef: {name: due-confirmation-read, key: GMAIL_CLIENT_ID}}
                 - name: GMAIL_CLIENT_SECRET
