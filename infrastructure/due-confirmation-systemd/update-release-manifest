@@ -13,6 +13,7 @@ ARTIFACTS = (
     ("run-live", "usr/local/libexec/coop-due-confirmation-live/run"),
     ("prepare-runtime-snapshot", "usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot"),
     ("verify-runtime-snapshot", "usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot"),
+    ("cleanup-runtime-snapshot", "usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot"),
     ("validate-live-activation", "usr/local/libexec/coop-due-confirmation-live/validate-activation"),
     ("validate-provider-env", "usr/local/libexec/coop-due-confirmation-live/validate-provider-env"),
     ("verify-installation", "usr/local/libexec/coop-due-confirmation-live/verify-installation"),

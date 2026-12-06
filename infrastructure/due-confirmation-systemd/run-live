@@ -21,6 +21,29 @@ flock -n 9 || { echo '{"ok":false,"error":"already_running"}'; exit 75; }
 /usr/local/libexec/coop-due-confirmation-live/verify-installation /
 snapshot="$(/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot \
   "$mode" "$config" "$runtime")"
+ciddir=""
+cidfile=""
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM
+  cleanup_failed=false
+  owned_cid=""
+  [[ -n "$cidfile" && -f "$cidfile" ]] && owned_cid="$(<"$cidfile")"
+  if [[ "$owned_cid" =~ ^[0-9a-f]{12,64}$ ]]; then
+    docker rm -f "$owned_cid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$ciddir" ]]; then
+    rm -rf -- "$ciddir" || cleanup_failed=true
+  fi
+  /usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot "$runtime" "$snapshot" \
+    || cleanup_failed=true
+  [[ "$cleanup_failed" == false ]] || status=1
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 [[ "$snapshot" == "$runtime"/snapshot.* && -d "$snapshot" && ! -L "$snapshot" ]] || exit 1
 /usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot "$mode" "$snapshot"
 metadata="$snapshot/image.env"
@@ -30,20 +53,6 @@ activation="$snapshot/activation.env"
 
 ciddir="$(mktemp -d "$runtime/container.XXXXXX")"
 cidfile="$ciddir/cid"
-cleanup() {
-  status=$?
-  trap - EXIT INT TERM
-  owned_cid=""
-  [[ -f "$cidfile" ]] && owned_cid="$(<"$cidfile")"
-  if [[ "$owned_cid" =~ ^[0-9a-f]{12,64}$ ]]; then
-    docker rm -f "$owned_cid" >/dev/null 2>&1 || true
-  fi
-  rm -rf -- "$ciddir" "$snapshot"
-  exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 image_id=""
 source_revision=""

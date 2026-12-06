@@ -98,8 +98,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(json.dumps({"ok": True, "cases": report}, sort_keys=True, separators=(",", ":")))
-    if any(item["state"] in {"SEND_UNCERTAIN", "REVIEW_REQUIRED"} for item in report):
+    states = [item["state"] for item in report]
+    if states and all(state == "REVIEW_REQUIRED" for state in states):
         return 2
+    if any(state in {"SEND_UNCERTAIN", "REVIEW_REQUIRED"} for state in states):
+        return 1
     return 0
 
 

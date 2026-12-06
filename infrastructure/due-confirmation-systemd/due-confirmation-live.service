@@ -8,6 +8,7 @@ ConditionPathExists=/etc/coop-due-confirmation-live/armed
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/coop-due-confirmation-live/run live
+SuccessExitStatus=2
 User=root
 Group=root
 RuntimeDirectory=coop-due-confirmation-live

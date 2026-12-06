@@ -113,6 +113,84 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertNotIn("--env-file", runner)
         self.assertIn('provider_env+=(--env "$key=$value")', runner)
 
+    def test_runtime_snapshot_cleanup_is_narrow_and_fail_closed(self) -> None:
+        cleanup = DEPLOY / "cleanup-runtime-snapshot"
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            runtime = base / "runtime"
+            runtime.mkdir(mode=0o700)
+
+            snapshot = runtime / "snapshot.ABC123"
+            snapshot.mkdir(mode=0o700)
+            sealed = snapshot / "provider.env"
+            sealed.write_text("secret-placeholder\n")
+            sealed.chmod(0o444)
+            snapshot.chmod(0o555)
+            self.assertEqual(
+                subprocess.run(
+                    [
+                        "capsh",
+                        "--drop=all",
+                        "--caps=",
+                        "--",
+                        "-c",
+                        'exec "$@"',
+                        "--",
+                        str(cleanup),
+                        str(runtime),
+                        str(snapshot),
+                    ],
+                    check=False,
+                ).returncode,
+                0,
+            )
+            self.assertFalse(snapshot.exists())
+
+            outside = base / "outside"
+            outside.mkdir()
+            sentinel = outside / "sentinel"
+            sentinel.write_text("keep")
+            symlink = runtime / "snapshot.DEF456"
+            symlink.symlink_to(outside, target_is_directory=True)
+            self.assertNotEqual(
+                subprocess.run(
+                    [str(cleanup), str(runtime), str(symlink)], check=False
+                ).returncode,
+                0,
+            )
+            self.assertEqual(sentinel.read_text(), "keep")
+
+            manipulated = runtime / "snapshot.GHI789"
+            manipulated.mkdir(mode=0o700)
+            nested = manipulated / "unexpected"
+            nested.mkdir(mode=0o555)
+            manipulated.chmod(0o555)
+            self.assertNotEqual(
+                subprocess.run(
+                    [str(cleanup), str(runtime), str(manipulated)], check=False
+                ).returncode,
+                0,
+            )
+            self.assertTrue(manipulated.exists())
+
+    def test_live_service_accepts_only_review_exit_two(self) -> None:
+        service = (DEPLOY / "due-confirmation-live.service").read_text()
+        success_lines = [
+            line for line in service.splitlines() if line.startswith("SuccessExitStatus=")
+        ]
+        self.assertEqual(success_lines, ["SuccessExitStatus=2"])
+        self.assertNotIn("SuccessExitStatus=1", service)
+        self.assertNotIn("SuccessExitStatus=3", service)
+
+    def test_runner_surfaces_snapshot_cleanup_failure_and_preserves_worker_status(
+        self,
+    ) -> None:
+        runner = (DEPLOY / "run-live").read_text()
+        self.assertIn('cleanup_failed=false', runner)
+        self.assertIn('cleanup-runtime-snapshot "$runtime" "$snapshot"', runner)
+        self.assertIn('[[ "$cleanup_failed" == false ]] || status=1', runner)
+        self.assertNotIn('rm -rf -- "$ciddir" "$snapshot"', runner)
+
     def test_provider_environment_is_an_exact_fail_closed_allowlist(self) -> None:
         invalid_lines = (
             "PYTHONPATH=/state",
@@ -166,7 +244,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertTrue(manifest.is_file())
         subprocess.run([str(helper), "--check"], cwd=ROOT, check=True)
         entries = manifest.read_text().splitlines()
-        self.assertEqual(len(entries), 11)
+        self.assertEqual(len(entries), 12)
         self.assertTrue(
             any(
                 line.endswith("  usr/local/libexec/coop-due-confirmation-live/run")
@@ -924,6 +1002,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "verify-live-unit-state",
             "prepare-runtime-snapshot",
             "verify-runtime-snapshot",
+            "cleanup-runtime-snapshot",
             "update-release-manifest",
         ):
             self.assertIn(artifact, workflow)
@@ -1101,6 +1180,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "verify-live-unit-state",
             "prepare-runtime-snapshot",
             "verify-runtime-snapshot",
+            "cleanup-runtime-snapshot",
             "update-release-manifest",
         ):
             self.assertTrue(os.access(DEPLOY / name, os.X_OK), name)

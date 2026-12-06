@@ -31,7 +31,7 @@ assert_stat "$docs" "$expected_uid" "$expected_gid" 755
 for file in image.env activation.env provider.env expected-release.sha256 runtime-inputs.sha256 case-mapping.json; do
   assert_stat "$config/$file" "$expected_uid" "$expected_gid" 600
 done
-for file in run prepare-runtime-snapshot verify-runtime-snapshot validate-activation validate-provider-env verify-installation verify-live-unit-state verify-live; do
+for file in run prepare-runtime-snapshot verify-runtime-snapshot cleanup-runtime-snapshot validate-activation validate-provider-env verify-installation verify-live-unit-state verify-live; do
   assert_stat "$libexec/$file" "$expected_uid" "$expected_gid" 755
 done
 assert_stat "$docs/README.md" "$expected_uid" "$expected_gid" 644
@@ -42,6 +42,7 @@ expected_release=(
   usr/local/libexec/coop-due-confirmation-live/run
   usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot
   usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot
+  usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot
   usr/local/libexec/coop-due-confirmation-live/validate-activation
   usr/local/libexec/coop-due-confirmation-live/validate-provider-env
   usr/local/libexec/coop-due-confirmation-live/verify-installation

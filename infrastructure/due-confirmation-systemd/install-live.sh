@@ -38,6 +38,7 @@ expected_source() {
     usr/local/libexec/coop-due-confirmation-live/run) printf '%s/run-live' "$base" ;;
     usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot) printf '%s/prepare-runtime-snapshot' "$base" ;;
     usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot) printf '%s/verify-runtime-snapshot' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot) printf '%s/cleanup-runtime-snapshot' "$base" ;;
     usr/local/libexec/coop-due-confirmation-live/validate-activation) printf '%s/validate-live-activation' "$base" ;;
     usr/local/libexec/coop-due-confirmation-live/validate-provider-env) printf '%s/validate-provider-env' "$base" ;;
     usr/local/libexec/coop-due-confirmation-live/verify-installation) printf '%s/verify-installation' "$base" ;;
@@ -60,7 +61,7 @@ while read -r expected_hash destination extra; do
   release_seen[$destination]=1
   ((release_count += 1))
 done < "$source_snapshot/expected-release.sha256"
-[[ "$release_count" -eq 11 ]] || { echo "reviewed release manifest incomplete" >&2; exit 1; }
+[[ "$release_count" -eq 12 ]] || { echo "reviewed release manifest incomplete" >&2; exit 1; }
 (
   cd "$source_snapshot"
   sha256sum --strict --check expected-release.sha256
@@ -203,6 +204,7 @@ rm -f -- "$(path /etc/coop-due-confirmation-live/armed)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/run" "$(path /usr/local/libexec/coop-due-confirmation-live/run)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot" "$(path /usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot" "$(path /usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot)"
+install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot" "$(path /usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/validate-activation" "$(path /usr/local/libexec/coop-due-confirmation-live/validate-activation)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/validate-provider-env" "$(path /usr/local/libexec/coop-due-confirmation-live/validate-provider-env)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$source_snapshot/usr/local/libexec/coop-due-confirmation-live/verify-installation" "$(path /usr/local/libexec/coop-due-confirmation-live/verify-installation)"

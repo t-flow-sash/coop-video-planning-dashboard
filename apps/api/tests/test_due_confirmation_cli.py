@@ -127,3 +127,43 @@ def test_fixture_remains_available_for_shadow(
     with sqlite3.connect(state) as connection:
         watermark_count = connection.execute("SELECT COUNT(*) FROM observations").fetchone()
     assert watermark_count == (0,)
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        ([{"state": "REVIEW_REQUIRED", "reason": "fail_closed"}], 2),
+        ([{"state": "SEND_UNCERTAIN", "reason": "delivery_unknown"}], 1),
+        (
+            [
+                {"state": "REVIEW_REQUIRED", "reason": "fail_closed"},
+                {"state": "NOOP", "reason": "unchanged"},
+            ],
+            1,
+        ),
+        ([], 0),
+    ],
+)
+def test_exit_two_is_reserved_for_exact_review_required_no_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    report: list[dict[str, str]],
+    expected: int,
+) -> None:
+    monkeypatch.setattr("app.due_confirmation.cli.ShadowWorker.run", lambda *_: report)
+
+    exit_code = main(
+        [
+            "shadow",
+            "--mapping",
+            str(_mapping(tmp_path / "mapping.json")),
+            "--state",
+            str(tmp_path / "state.sqlite3"),
+            "--fixture",
+            str(_forged_fixture(tmp_path / "fixture.json")),
+        ]
+    )
+
+    assert exit_code == expected
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "cases": report}
