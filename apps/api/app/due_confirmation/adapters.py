@@ -9,6 +9,10 @@ import json
 import os
 import re
 import urllib.parse
+from email import policy
+from email.errors import HeaderParseError
+from email.headerregistry import Address
+from email.utils import getaddresses
 from typing import Any, cast
 
 import httpx
@@ -36,6 +40,36 @@ _SINGULAR_HEADERS = {
 }
 
 
+_MAILBOX = re.compile(r"[^@\s<>,]+@[^@\s<>,]+\Z")
+
+
+def _single_mailbox(value: str) -> str | None:
+    if any(character in value for character in "\r\n\x00"):
+        return None
+    try:
+        header = policy.default.header_factory("From", value)
+        parsed = getaddresses([value])
+    except (HeaderParseError, IndexError, ValueError):
+        return None
+    groups = cast(Any, header).groups
+    if (
+        header.defects
+        or len(groups) != 1
+        or groups[0].display_name is not None
+        or len(groups[0].addresses) != 1
+        or len(parsed) != 1
+    ):
+        return None
+    address = parsed[0][1].strip()
+    if _MAILBOX.fullmatch(address) is None:
+        return None
+    try:
+        Address(addr_spec=address)
+    except ValueError:
+        return None
+    return address.casefold()
+
+
 def _validated_headers(entry: dict[str, Any]) -> dict[str, str]:
     payload = entry.get("payload")
     if not isinstance(payload, dict) or not isinstance(payload.get("headers"), list):
@@ -57,7 +91,13 @@ def _validated_headers(entry: dict[str, Any]) -> dict[str, str]:
         headers[key] = value
     if any(counts.get(key) != 1 for key in {"from", "to", "message-id"}):
         raise ValueError("gmail_header_missing")
-    if any(headers.get(key, "").strip() for key in {"cc", "bcc", "reply-to"}):
+    if any(headers.get(key, "").strip() for key in {"cc", "bcc"}):
+        raise ValueError("gmail_additional_participant")
+    reply_to = headers.get("reply-to", "").strip()
+    if reply_to and (
+        _single_mailbox(reply_to) is None
+        or _single_mailbox(reply_to) != _single_mailbox(headers["from"])
+    ):
         raise ValueError("gmail_additional_participant")
     return headers
 

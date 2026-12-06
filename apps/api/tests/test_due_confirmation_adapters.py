@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
+from email.errors import HeaderParseError
 from typing import Any, cast
 
 import pytest
@@ -197,6 +198,112 @@ def test_additional_participant_headers_are_rejected(header: str) -> None:
                 {"name": "From", "value": "Partner <partner@example.test>"},
                 {"name": "To", "value": "Creator <creator@example.test>"},
                 {"name": header, "value": "Foreign <foreign@example.test>"},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    with pytest.raises(ValueError, match="gmail_additional_participant"):
+        _validated_headers(entry)
+
+
+def test_reply_to_is_accepted_only_when_it_is_the_exact_from_mailbox() -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Partner <partner@example.test>"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": "Replies <PARTNER@example.test>"},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    assert _validated_headers(entry)["reply-to"] == "Replies <PARTNER@example.test>"
+
+
+@pytest.mark.parametrize(
+    ("from_value", "reply_to"),
+    [
+        ("Friends: partner@example.test;", "partner@example.test"),
+        ("partner@example.test", "Friends: partner@example.test;"),
+    ],
+)
+def test_group_syntax_is_rejected_even_when_from_and_reply_to_extract_the_same_mailbox(
+    from_value: str,
+    reply_to: str,
+) -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": from_value},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": reply_to},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    with pytest.raises(ValueError, match="gmail_additional_participant"):
+        _validated_headers(entry)
+
+
+def test_mailbox_parser_error_is_reported_as_additional_participant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_parse_error(_values: list[str]) -> list[tuple[str, str]]:
+        raise HeaderParseError("invalid mailbox")
+
+    monkeypatch.setattr(
+        "app.due_confirmation.adapters.getaddresses",
+        raise_parse_error,
+    )
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Partner <partner@example.test>"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": "partner@example.test"},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    with pytest.raises(ValueError, match="gmail_additional_participant"):
+        _validated_headers(entry)
+
+
+@pytest.mark.parametrize(
+    "reply_to",
+    [
+        "Partner <partner@example.test>, Foreign <foreign@example.test>",
+        "malformed",
+        "foo..bar@example.test",
+    ],
+)
+def test_ambiguous_or_malformed_same_sender_reply_to_is_rejected(reply_to: str) -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Partner <partner@example.test>"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": reply_to},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    with pytest.raises(ValueError, match="gmail_additional_participant"):
+        _validated_headers(entry)
+
+
+def test_matching_but_rfc_invalid_reply_to_is_rejected() -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "foo..bar@example.test"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": "foo..bar@example.test"},
                 {"name": "Message-ID", "value": "<message@example.test>"},
             ]
         }

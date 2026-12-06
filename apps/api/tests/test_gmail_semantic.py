@@ -63,6 +63,33 @@ def test_nested_mime_plain_preferred_quotes_stripped():
     assert parse_message(msg("m2", "<p>Hallo <b>Welt</b></p>", html=True)).text == "Hallo Welt"
 
 
+def test_plain_alternative_does_not_decode_oversized_html_fallback() -> None:
+    raw = msg("m1", "current bounded plain text")
+    raw["payload"]["parts"].append(
+        {
+            "mimeType": "text/html",
+            "body": {"data": base64.urlsafe_b64encode(b"x" * 70_000).decode().rstrip("=")},
+        }
+    )
+
+    assert parse_message(raw).text == "current bounded plain text"
+
+
+def test_selected_oversized_body_preserves_body_size_gate() -> None:
+    raw = msg("m1", "x" * 70_000)
+
+    with pytest.raises(SemanticInputError, match="body_too_large"):
+        parse_message(raw)
+
+
+def test_invalid_utf8_selected_body_fails_without_replacement_text() -> None:
+    raw = msg("m1", "placeholder")
+    raw["payload"]["parts"][0]["body"]["data"] = base64.urlsafe_b64encode(b"\xff").decode()
+
+    with pytest.raises(SemanticInputError, match="body_decode_invalid"):
+        parse_message(raw)
+
+
 def test_bounded_and_incomplete_mime_fail_closed():
     for mutate in [
         lambda r: r["payload"]["parts"][0]["body"].update(data="!"),
