@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode="${1:-}"
+shift || true
+if [[ "$mode" == enabled ]]; then
+  (($# == 9)) || exit 64
+  [[ "$1" == loaded ]]
+  [[ "$2" == enabled ]]
+  [[ "$3" == active ]]
+  [[ "$4" == waiting ]]
+  [[ "$5" == success ]]
+  [[ "$6" == loaded ]]
+  [[ "$7" == inactive ]]
+  [[ "$8" == dead ]]
+  [[ "$9" == success ]]
+elif [[ "$mode" == disarmed ]]; then
+  (($# == 4)) || exit 64
+  [[ "$1" == disabled ]]
+  [[ "$2" == inactive ]]
+  [[ "$3" == inactive ]]
+  [[ "$4" != failed ]]
+else
+  exit 64
+fi

@@ -1,0 +1,12 @@
+[Unit]
+Description=30-Minuten-Timer für produktive Due-Confirmation
+
+[Timer]
+OnUnitActiveSec=30min
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=due-confirmation-live.service
+
+[Install]
+WantedBy=timers.target
