@@ -126,22 +126,20 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             sealed.write_text("secret-placeholder\n")
             sealed.chmod(0o444)
             snapshot.chmod(0o555)
+            cleanup_command = [str(cleanup), str(runtime), str(snapshot)]
+            if os.geteuid() == 0:
+                cleanup_command = [
+                    "capsh",
+                    "--drop=all",
+                    "--caps=",
+                    "--",
+                    "-c",
+                    'exec "$@"',
+                    "--",
+                    *cleanup_command,
+                ]
             self.assertEqual(
-                subprocess.run(
-                    [
-                        "capsh",
-                        "--drop=all",
-                        "--caps=",
-                        "--",
-                        "-c",
-                        'exec "$@"',
-                        "--",
-                        str(cleanup),
-                        str(runtime),
-                        str(snapshot),
-                    ],
-                    check=False,
-                ).returncode,
+                subprocess.run(cleanup_command, check=False).returncode,
                 0,
             )
             self.assertFalse(snapshot.exists())
