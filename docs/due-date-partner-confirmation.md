@@ -157,6 +157,8 @@ werden beim Öffnen attestiert. Ein altes oder teilweise manipuliertes Ledger st
 
 Live-read-only:
 
+`VIKUNJA_URL` muss zusammen mit `VIKUNJA_URL_SHA256` (SHA-256 der normalisierten Basis-URL ohne abschließenden Slash) gesetzt sein. Zulässig sind HTTPS-Basis-URLs oder ein explizit gepinnter HTTP-Loopback-Endpunkt; nicht-loopback HTTP, URL-Credentials, Pfade, Query und Fragmente werden vor jedem Netzwerkzugriff abgelehnt. Der Loopback-Fall ist ausschließlich für einen lokalen, separat kontrollierten Tunnel/Proxy vorgesehen.
+
 ```bash
 cd apps/api
 uv run python -m app.due_confirmation.cli shadow \

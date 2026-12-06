@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
 import urllib.parse
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -73,13 +75,49 @@ _CANONICAL_BUCKETS = {
 _TERMINAL_BUCKET = "Abgeschlossen / abgesagt / archiviert"
 
 
+def _validated_vikunja_base_url(raw_url: str, expected_sha256: str) -> str:
+    """Accept only an exact pinned HTTPS URL or an exact pinned loopback HTTP URL."""
+    url = raw_url.rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("vikunja_configuration_invalid") from error
+    if (
+        not url
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+        or not hmac.compare_digest(hashlib.sha256(url.encode()).hexdigest(), expected_sha256)
+        or parsed.username is not None
+        or parsed.password is not None
+        or not host
+        or port is None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("vikunja_configuration_invalid")
+    loopback = host.casefold() == "localhost"
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise ValueError("vikunja_configuration_invalid")
+    return url
+
+
 class LiveReadSource:
     """Read exact mapped Vikunja tasks, topology, labels and complete Gmail threads."""
 
     def __init__(self) -> None:
-        self._vikunja_url = os.environ.get("VIKUNJA_URL", "").rstrip("/")
+        self._vikunja_url = _validated_vikunja_base_url(
+            os.environ.get("VIKUNJA_URL", ""),
+            os.environ.get("VIKUNJA_URL_SHA256", ""),
+        )
         self._vikunja_token = os.environ.get("VIKUNJA_TOKEN", "")
-        if not self._vikunja_url.startswith("https://") or not self._vikunja_token:
+        if not self._vikunja_token:
             raise ValueError("vikunja_configuration_invalid")
         self._gmail = GmailClient(GmailConfig.from_env())
 
@@ -116,6 +154,10 @@ class LiveReadSource:
                 raise ValueError("vikunja_pagination_invalid")
             result.extend(items)
             total_pages = raw.get("total_pages")
+            if total_pages == 0:
+                if page == 1 and not items and raw.get("total") == 0:
+                    return []
+                raise ValueError("vikunja_pagination_invalid")
             if not isinstance(total_pages, int) or not 1 <= total_pages < _MAX_PAGES + 1:
                 raise ValueError("vikunja_pagination_invalid")
             if page == total_pages:
@@ -123,6 +165,20 @@ class LiveReadSource:
             if page > total_pages:
                 raise ValueError("vikunja_pagination_invalid")
         raise ValueError("vikunja_pagination_invalid")
+
+    def _unpaginated_items(self, path: str) -> list[dict[str, Any]]:
+        raw = self._get_json(path)
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("items"), list)
+            or not isinstance(raw.get("total"), int)
+            or isinstance(raw.get("total"), bool)
+            or raw["total"] != len(raw["items"])
+            or raw["total"] > _MAX_PAGES
+            or not all(isinstance(item, dict) for item in raw["items"])
+        ):
+            raise ValueError("vikunja_collection_invalid")
+        return cast(list[dict[str, Any]], raw["items"])
 
     def _task_raw(self, task_id: int) -> dict[str, Any]:
         raw = self._get_json(f"/tasks/{task_id}")
@@ -159,7 +215,11 @@ class LiveReadSource:
 
     @staticmethod
     def _task_has_label(task: dict[str, Any], label_id: int) -> bool:
-        labels = task.get("labels")
+        if "labels" not in task:
+            raise ValueError("mute_label_state_unreadable")
+        labels = task["labels"]
+        if labels is None:
+            labels = []
         if not isinstance(labels, list):
             raise ValueError("mute_label_state_unreadable")
         seen: set[int] = set()
@@ -272,11 +332,18 @@ class LiveReadSource:
             or views[0].get("view_kind") != "kanban"
         ):
             return False, "unreadable", "task_activity_unknown"
-        buckets = self._items(f"/projects/{project_id}/views/{view_id}/buckets")
+        bucket_groups = self._unpaginated_items(
+            f"/projects/{project_id}/views/{view_id}/buckets/tasks"
+        )
         bucket_by_id: dict[int, str] = {}
-        for bucket in buckets:
+        task_matches: list[tuple[int, dict[str, Any]]] = []
+        for bucket in bucket_groups:
             bucket_id = bucket.get("id")
             title = bucket.get("title")
+            count = bucket.get("count")
+            tasks = bucket.get("tasks")
+            if tasks is None and count == 0:
+                tasks = []
             if (
                 not isinstance(bucket_id, int)
                 or isinstance(bucket_id, bool)
@@ -285,20 +352,21 @@ class LiveReadSource:
                 or title not in _CANONICAL_BUCKETS
                 or bucket_id in bucket_by_id
                 or title in bucket_by_id.values()
+                or not isinstance(count, int)
+                or isinstance(count, bool)
+                or count < 0
+                or not isinstance(tasks, list)
+                or len(tasks) != count
+                or not all(isinstance(item, dict) for item in tasks)
             ):
                 return False, "unreadable", "task_activity_unknown"
             bucket_by_id[bucket_id] = title
-        view_tasks = [
-            item
-            for item in self._items(f"/projects/{project_id}/views/{view_id}/tasks")
-            if item.get("id") == task_id
-        ]
-        if len(view_tasks) != 1:
+            task_matches.extend((bucket_id, item) for item in tasks if item.get("id") == task_id)
+        if len(task_matches) != 1:
             return False, "unreadable", "task_activity_unknown"
-        current = view_tasks[0]
+        bucket_id, current = task_matches[0]
         done = current.get("done")
         exact_done = task.get("done")
-        bucket_id = current.get("bucket_id")
         if (
             current.get("project_id") != project_id
             or not isinstance(done, bool)

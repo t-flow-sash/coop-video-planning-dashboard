@@ -1,17 +1,87 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any, cast
 
 import pytest
 
-from app.due_confirmation.adapters import LiveReadSource, _validated_headers
+from app.due_confirmation.adapters import (
+    LiveReadSource,
+    _validated_headers,
+    _validated_vikunja_base_url,
+)
 from app.due_confirmation.core import CaseMapping
 
 pytestmark = pytest.mark.no_db
 
 
+def test_vikunja_base_url_accepts_exact_pinned_https_and_loopback_http() -> None:
+    https_url = "https://vikunja.example.test:8443"
+    loopback_url = "http://127.0.0.1:18443"
+    assert (
+        _validated_vikunja_base_url(https_url, hashlib.sha256(https_url.encode()).hexdigest())
+        == https_url
+    )
+    assert (
+        _validated_vikunja_base_url(loopback_url, hashlib.sha256(loopback_url.encode()).hexdigest())
+        == loopback_url
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://vikunja.example.test:3456",
+        "http://127.0.0.1:18443/api",
+        "http://user@127.0.0.1:18443",
+        "http://127.0.0.1:18443?token=value",
+    ],
+)
+def test_vikunja_base_url_rejects_untrusted_http_and_url_components(url: str) -> None:
+    with pytest.raises(ValueError, match="vikunja_configuration_invalid"):
+        _validated_vikunja_base_url(url, hashlib.sha256(url.encode()).hexdigest())
+
+
+def test_vikunja_base_url_rejects_missing_or_wrong_pin() -> None:
+    url = "https://vikunja.example.test"
+    for pin in ("", "0" * 64):
+        with pytest.raises(ValueError, match="vikunja_configuration_invalid"):
+            _validated_vikunja_base_url(url, pin)
+
+
 def test_shadow_read_source_has_no_write_capability() -> None:
     assert "append_comment" not in LiveReadSource.__dict__
+
+
+def test_empty_vikunja_page_with_zero_total_pages_is_an_empty_collection() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._get_json = lambda *_args, **_kwargs: {
+        "items": [],
+        "total": 0,
+        "total_pages": 0,
+    }
+    assert instance._items("/tasks/74/comments") == []
+
+
+def test_null_task_labels_are_provider_empty_but_missing_labels_fail_closed() -> None:
+    assert LiveReadSource._task_has_label({"labels": None}, 3) is False
+    with pytest.raises(ValueError, match="mute_label_state_unreadable"):
+        LiveReadSource._task_has_label({}, 3)
+
+
+def test_unpaginated_collection_requires_exact_total() -> None:
+    instance = LiveReadSource.__new__(LiveReadSource)
+    cast(Any, instance)._get_json = lambda *_args, **_kwargs: {
+        "items": [{"id": 1}],
+        "total": 1,
+    }
+    assert instance._unpaginated_items("/buckets/tasks") == [{"id": 1}]
+    cast(Any, instance)._get_json = lambda *_args, **_kwargs: {
+        "items": [{"id": 1}],
+        "total": 2,
+    }
+    with pytest.raises(ValueError, match="vikunja_collection_invalid"):
+        instance._unpaginated_items("/buckets/tasks")
 
 
 def test_duplicate_participant_headers_are_rejected_before_parsing() -> None:
@@ -245,28 +315,45 @@ def test_ambiguous_or_imported_approval_provenance_blocks() -> None:
 def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
     buckets = [
-        {"id": 1, "title": "Entwurf / Freigabe erforderlich"},
-        {"id": 7, "title": "Abgeschlossen / abgesagt / archiviert"},
+        {
+            "id": 1,
+            "title": "Entwurf / Freigabe erforderlich",
+            "count": 0,
+            "tasks": [],
+        },
+        {
+            "id": 7,
+            "title": "Abgeschlossen / abgesagt / archiviert",
+            "count": 0,
+            "tasks": [],
+        },
     ]
-    task_in_view = {"id": 101, "project_id": 10, "bucket_id": 1, "done": False}
+    task_in_view = {"id": 101, "project_id": 10, "done": False}
+    buckets[0]["tasks"] = [task_in_view]
+    buckets[0]["count"] = 1
 
     def items(path: str) -> list[dict[str, Any]]:
-        if path.endswith("/buckets"):
+        if path.endswith("/buckets/tasks"):
             return buckets
-        if path.endswith("/tasks"):
-            return [task_in_view]
         if path.endswith("/views"):
             return [{"id": 20, "project_id": 10, "view_kind": "kanban"}]
         raise AssertionError(path)
 
     cast(Any, instance)._items = items
+    cast(Any, instance)._unpaginated_items = items
     cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
+    assert instance._activity_snapshot(task(101), 10, 20)[0] is True
+    buckets[1]["tasks"] = None
     assert instance._activity_snapshot(task(101), 10, 20)[0] is True
     task_in_view["done"] = True
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
-    task_in_view.update(done=False, bucket_id=7)
+    task_in_view["done"] = False
+    buckets[0]["tasks"] = []
+    buckets[0]["count"] = 0
+    buckets[1]["tasks"] = [task_in_view]
+    buckets[1]["count"] = 1
     assert instance._activity_snapshot(task(101), 10, 20)[0] is False
-    task_in_view["bucket_id"] = 999
+    buckets[1]["title"] = "unknown"
     active, _fingerprint, reason = instance._activity_snapshot(task(101), 10, 20)
     assert active is False
     assert reason == "task_activity_unknown"
@@ -274,24 +361,24 @@ def test_activity_snapshot_blocks_done_terminal_and_unknown_bucket() -> None:
 
 def test_activity_snapshot_blocks_exact_view_done_or_archive_drift() -> None:
     instance = LiveReadSource.__new__(LiveReadSource)
-    buckets = [{"id": 1, "title": "Eingang / Bewertung"}]
+    buckets = [{"id": 1, "title": "Eingang / Bewertung", "count": 0, "tasks": []}]
     task_in_view: dict[str, Any] = {
         "id": 101,
         "project_id": 10,
-        "bucket_id": 1,
         "done": False,
     }
+    buckets[0]["tasks"] = [task_in_view]
+    buckets[0]["count"] = 1
 
     def items(path: str) -> list[dict[str, Any]]:
-        if path.endswith("/buckets"):
+        if path.endswith("/buckets/tasks"):
             return buckets
-        if path.endswith("/tasks"):
-            return [task_in_view]
         if path.endswith("/views"):
             return [{"id": 20, "project_id": 10, "view_kind": "kanban"}]
         raise AssertionError(path)
 
     cast(Any, instance)._items = items
+    cast(Any, instance)._unpaginated_items = items
     cast(Any, instance)._get_json = lambda path, **_: {"id": 10, "is_archived": False}
     exact = task(101)
     exact["done"] = True
