@@ -180,6 +180,15 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertNotIn("SuccessExitStatus=1", service)
         self.assertNotIn("SuccessExitStatus=3", service)
 
+    def test_runner_registers_cleanup_before_snapshot_acquisition(self) -> None:
+        runner = (DEPLOY / "run-live").read_text()
+        empty_snapshot = runner.index('snapshot=""')
+        cleanup_trap = runner.index("trap cleanup EXIT")
+        snapshot_acquisition = runner.index('snapshot="$(/usr/local/libexec/')
+        self.assertLess(empty_snapshot, cleanup_trap)
+        self.assertLess(cleanup_trap, snapshot_acquisition)
+        self.assertIn('if [[ -n "$snapshot" ]]; then', runner)
+
     def test_runner_surfaces_snapshot_cleanup_failure_and_preserves_worker_status(
         self,
     ) -> None:
@@ -188,6 +197,36 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn('cleanup-runtime-snapshot "$runtime" "$snapshot"', runner)
         self.assertIn('[[ "$cleanup_failed" == false ]] || status=1', runner)
         self.assertNotIn('rm -rf -- "$ciddir" "$snapshot"', runner)
+
+    def test_exact_live_unit_sandbox_executes_exit_and_cleanup_contract(self) -> None:
+        probe = DEPLOY / "test-live-unit-lifecycle"
+        self.assertTrue(probe.is_file())
+        self.assertIn("exit_contract.py", probe.read_text())
+        if os.geteuid() != 0:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("exact systemd sandbox probe requires the root CI runner")
+            self.skipTest("exact systemd sandbox probe requires root")
+        result = subprocess.run(
+            [str(probe)], cwd=ROOT, check=False, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(evidence["sandbox"], "exact")
+        self.assertEqual(evidence["snapshots_remaining"], 0)
+        self.assertEqual(
+            evidence["statuses"],
+            {
+                "review": [2, "success"],
+                "failure": [1, "exit-code"],
+                "send_uncertain": [1, "exit-code"],
+                "mixed": [1, "exit-code"],
+                "other_nonzero": [42, "exit-code"],
+                "cleanup_after_zero": [1, "exit-code"],
+                "cleanup_after_review": [1, "exit-code"],
+                "sigint": [130, "exit-code"],
+                "sigterm": [143, "exit-code"],
+            },
+        )
 
     def test_provider_environment_is_an_exact_fail_closed_allowlist(self) -> None:
         invalid_lines = (
@@ -1001,6 +1040,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "prepare-runtime-snapshot",
             "verify-runtime-snapshot",
             "cleanup-runtime-snapshot",
+            "test-live-unit-lifecycle",
             "update-release-manifest",
         ):
             self.assertIn(artifact, workflow)
@@ -1179,6 +1219,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "prepare-runtime-snapshot",
             "verify-runtime-snapshot",
             "cleanup-runtime-snapshot",
+            "test-live-unit-lifecycle",
             "update-release-manifest",
         ):
             self.assertTrue(os.access(DEPLOY / name, os.X_OK), name)

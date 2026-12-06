@@ -19,8 +19,7 @@ flock -n 9 || { echo '{"ok":false,"error":"already_running"}'; exit 75; }
 # This gate is deliberately inside the run lock and immediately before the
 # immutable runtime snapshot used by this invocation.
 /usr/local/libexec/coop-due-confirmation-live/verify-installation /
-snapshot="$(/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot \
-  "$mode" "$config" "$runtime")"
+snapshot=""
 ciddir=""
 cidfile=""
 cleanup() {
@@ -35,8 +34,10 @@ cleanup() {
   if [[ -n "$ciddir" ]]; then
     rm -rf -- "$ciddir" || cleanup_failed=true
   fi
-  /usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot "$runtime" "$snapshot" \
-    || cleanup_failed=true
+  if [[ -n "$snapshot" ]]; then
+    /usr/local/libexec/coop-due-confirmation-live/cleanup-runtime-snapshot "$runtime" "$snapshot" \
+      || cleanup_failed=true
+  fi
   [[ "$cleanup_failed" == false ]] || status=1
   exit "$status"
 }
@@ -44,6 +45,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+snapshot="$(/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot \
+  "$mode" "$config" "$runtime")"
 [[ "$snapshot" == "$runtime"/snapshot.* && -d "$snapshot" && ! -L "$snapshot" ]] || exit 1
 /usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot "$mode" "$snapshot"
 metadata="$snapshot/image.env"

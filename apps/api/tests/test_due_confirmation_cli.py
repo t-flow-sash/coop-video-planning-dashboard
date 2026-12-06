@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.due_confirmation.cli import main
+from app.due_confirmation.exit_contract import report_exit_code
 
 pytestmark = pytest.mark.no_db
 
@@ -166,4 +167,5 @@ def test_exit_two_is_reserved_for_exact_review_required_no_send(
     )
 
     assert exit_code == expected
+    assert report_exit_code(report) == expected
     assert json.loads(capsys.readouterr().out) == {"ok": True, "cases": report}
