@@ -9,6 +9,8 @@ import json
 import os
 import re
 import urllib.parse
+from email import policy
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from email.utils import getaddresses
 from typing import Any, cast
@@ -44,8 +46,19 @@ _MAILBOX = re.compile(r"[^@\s<>,]+@[^@\s<>,]+\Z")
 def _single_mailbox(value: str) -> str | None:
     if any(character in value for character in "\r\n\x00"):
         return None
-    parsed = getaddresses([value])
-    if len(parsed) != 1:
+    try:
+        header = policy.default.header_factory("From", value)
+        parsed = getaddresses([value])
+    except (HeaderParseError, IndexError, ValueError):
+        return None
+    groups = cast(Any, header).groups
+    if (
+        header.defects
+        or len(groups) != 1
+        or groups[0].display_name is not None
+        or len(groups[0].addresses) != 1
+        or len(parsed) != 1
+    ):
         return None
     address = parsed[0][1].strip()
     if _MAILBOX.fullmatch(address) is None:
