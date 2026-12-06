@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 
 class ReadSource(Protocol):
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None: ...
+
     def case(self, mapping: CaseMapping) -> CaseEvidence: ...
 
     def thread(self, thread_id: str) -> list[ThreadMessage]: ...
@@ -98,7 +100,8 @@ def load_mappings(path: Path) -> list[CaseMapping]:
             mapping.kind not in {"dedicated", "integration"}
             or mapping.topology not in {"single", "package_deliverable"}
             or package != (mapping.master_task_id is not None)
-            or not positive_int(mapping.authorized_vikunja_user_id)
+            or type(mapping.authorized_vikunja_user_id) is not int
+            or mapping.authorized_vikunja_user_id != 1
             or not positive_int(mapping.coop_project_id)
             or not positive_int(mapping.coop_view_id)
             or package != (mapping.master_project_id is not None)
@@ -161,6 +164,7 @@ class ShadowWorker:
         return hashlib.sha256(case_id.encode()).hexdigest()[:12]
 
     def run(self, mappings: list[CaseMapping]) -> list[dict[str, str]]:
+        self._source.assert_bot_identity(mappings)
         reports: list[dict[str, str]] = []
         for mapping in mappings:
             evidence = _normalized_evidence(self._source.case(mapping))
@@ -319,6 +323,7 @@ class LiveWorker:
         return _report(mapping, "REVIEW_REQUIRED", reason)
 
     def run(self, mappings: list[CaseMapping]) -> list[dict[str, str]]:
+        self._source.assert_bot_identity(mappings)
         reports: list[dict[str, str]] = []
         sent_count = 0
         for mapping in mappings:
@@ -446,9 +451,14 @@ class LiveWorker:
                     continue
 
             if receipt.state != "SENT_VERIFIED":
-                # This is the last external read before the atomic dispatch claim.
-                # Keep this gate structurally adjacent to begin_dispatch: only local
-                # checks and the state-store compare-and-swap may occur after it.
+                # Re-attest the token profile immediately before the final complete
+                # control-plane read. The case read must be the last external read
+                # before begin_dispatch; only local validation and CAS may follow.
+                try:
+                    self._source.assert_bot_identity(mappings)
+                except ValueError:
+                    self._store.invalidate_evidence(pending.transition_key)
+                    raise
                 final_dispatch = _normalized_evidence(self._source.case(mapping))
                 gate_report = self._gate_unattempted_dispatch(mapping, pending, final_dispatch)
                 if gate_report is not None:

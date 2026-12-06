@@ -56,7 +56,7 @@ def mapping(
         signature="Viele Grüße\nSascha",
         due_date_semantics="partner_publication_date",
         provenance="sascha-approved:decision-42",
-        authorized_vikunja_user_id=42,
+        authorized_vikunja_user_id=1,
         coop_project_id=10,
         coop_view_id=20,
         master_project_id=10 if master is not None else None,
@@ -83,7 +83,7 @@ def observation(
         case.coop_task_id,
         True,
         7,
-        42,
+        1,
         "approval-v1",
     )
 
@@ -115,8 +115,11 @@ class Source:
             for case in cases
         }
 
-    def case(self, case: CaseMapping) -> CaseEvidence:
-        return self.evidence[case.case_id]
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        assert all(item.authorized_vikunja_user_id == 1 for item in mappings)
+
+    def case(self, mapping: CaseMapping) -> CaseEvidence:
+        return self.evidence[mapping.case_id]
 
     def thread(self, thread_id: str) -> list[ThreadMessage]:
         return self.threads[thread_id]

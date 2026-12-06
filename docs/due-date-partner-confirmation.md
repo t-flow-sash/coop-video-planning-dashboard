@@ -31,11 +31,10 @@ Der eingecheckte Scheduler ist suspendiert, nutzt `shadow`, hat `DUE_CONFIRMATIO
 Bootstrap eines Falls:
 
 1. Bei Einzel-Koops Koop-Task und kanonische HA-Video-Task, bei Paketen zusätzlich den Master live lesen. Für Pakete muss der Master Parent des Deliverables und das HA-Video ein zweiter Parent genau dieses Deliverables sein. Der Master ist nie HA-Video oder direkte HA-Quelle.
-   Der Operator liest Saschas aktuelle numerische User-ID bewusst live aus der
-   Vikunja-API zurück, verifiziert sie und trägt sie pro Fall in
-   `authorized_vikunja_user_id` ein. Es gibt keinen Default, keinen Username-Fallback
-   und keine erfundene ID; das produktive Mapping bleibt bis zu diesem manuellen
-   Bootstrap leer.
+   Die menschliche Approval-ID bleibt explizit `authorized_vikunja_user_id=1`.
+   Sie ist strikt von der dedizierten Bot-ID `2` getrennt. Es gibt keinen Default,
+   keinen Username-Fallback und keine erfundene ID; das produktive Mapping bleibt
+   bis zu diesem manuellen Bootstrap leer.
 2. Vollständigen Gmail-Thread lesen, Partner/Empfänger/Sprache/Signatur prüfen. Den
    kanonischen Digest mit derselben `thread_evidence_digest()`-Implementierung wie
    der Worker erzeugen; nie einen Mailbody oder Digest aus einer gekürzten Ansicht
@@ -102,6 +101,19 @@ sind nur Auditdaten. Kommentar-ID, Autor-ID und Approval-Fingerprint werden mit 
 erneut gelesen. Fehlende, nichtnumerische, mehrdeutige oder abweichende Actor-Provenienz
 invalidiert Approval, Pending und unattempted Outbox fail-closed.
 
+Der mit `VIKUNJA_TOKEN` authentifizierte Worker ist separat als Bot gepinnt:
+`VIKUNJA_BOT_USER_ID` muss die positive Ganzzahl `2` sein und
+`VIKUNJA_BOT_USERNAME_SHA256` muss den SHA-256 des exakten, unveränderten Usernames
+enthalten. Vor jedem Poll und unmittelbar vor dem finalen vollständigen
+Control-Plane-Read prüft der Worker mit demselben Token über `GET /api/v2/user` erneut
+die Bot-Identität. Danach ist `source.case()` der letzte externe Netzwerkread vor
+`begin_dispatch`; zwischen diesem vollständigen Case-Recheck und dem CAS sind keine
+weiteren Netzwerkreads zulässig. Nur exakt ID `2`, passender Username-Fingerprint und
+`is_admin=false` sind zulässig. Fehlende, boolesche, nichtpositive oder abweichende IDs,
+Profil-/Username-/Admin-Drift und jede Kollision mit `authorized_vikunja_user_id=1`
+stoppen fail-closed. Ein Kommentar des Bot-Users `2` ist unabhängig von Marker, Text
+oder Mapping niemals ein Approval.
+
 Koop-/Deliverable-Task und bei Package-Fällen zusätzlich der Master müssen live aktiv
 sein. `done=true`, archivierter Task oder Projekt sowie der kanonische Bucket
 `Abgeschlossen / abgesagt / archiviert` sind terminal. Fehlende, doppelte, unbekannte
@@ -157,7 +169,7 @@ werden beim Öffnen attestiert. Ein altes oder teilweise manipuliertes Ledger st
 
 Live-read-only:
 
-`VIKUNJA_URL` muss zusammen mit `VIKUNJA_URL_SHA256` (SHA-256 der normalisierten Basis-URL ohne abschließenden Slash) gesetzt sein. Zulässig sind HTTPS-Basis-URLs oder ein explizit gepinnter HTTP-Loopback-Endpunkt; nicht-loopback HTTP, URL-Credentials, Pfade, Query und Fragmente werden vor jedem Netzwerkzugriff abgelehnt. Der Loopback-Fall ist ausschließlich für einen lokalen, separat kontrollierten Tunnel/Proxy vorgesehen.
+`VIKUNJA_URL` muss zusammen mit `VIKUNJA_URL_SHA256` (SHA-256 der normalisierten Basis-URL ohne abschließenden Slash) gesetzt sein. Zusätzlich sind `VIKUNJA_BOT_USER_ID=2` und `VIKUNJA_BOT_USERNAME_SHA256` zwingend. Der Username-Fingerprint kann lokal ohne Ausgabe des Tokens mit `printf %s '<exakter-bot-username>' | sha256sum` erzeugt werden. Zulässig sind HTTPS-Basis-URLs oder ein explizit gepinnter HTTP-Loopback-Endpunkt; nicht-loopback HTTP, URL-Credentials, Pfade, Query und Fragmente werden vor jedem Netzwerkzugriff abgelehnt. Der Loopback-Fall ist ausschließlich für einen lokalen, separat kontrollierten Tunnel/Proxy vorgesehen.
 
 ```bash
 cd apps/api

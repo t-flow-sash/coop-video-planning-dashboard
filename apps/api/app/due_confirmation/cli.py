@@ -39,6 +39,9 @@ class FixtureSource:
         self._tasks: dict[str, Any] = raw["tasks"]
         self._threads: dict[str, Any] = raw["threads"]
 
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        del mappings
+
     def task(self, task_id: int) -> DueObservation:
         raw = self._tasks[str(task_id)]
         return DueObservation(**raw)

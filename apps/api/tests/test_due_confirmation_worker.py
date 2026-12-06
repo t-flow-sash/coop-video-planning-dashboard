@@ -27,6 +27,7 @@ class Source:
         self.due: str | None = due
         self.revision = revision
         self.comments: list[tuple[int, str, str]] = []
+        self.identity_checks = 0
         self.thread_messages = [
             ThreadMessage(
                 "inbound-id",
@@ -45,8 +46,12 @@ class Source:
 
     def task(self, task_id: int) -> DueObservation:
         return DueObservation(
-            task_id, self.due, self.revision, "sascha", "human", 101, True, 7, 42, "approval-v1"
+            task_id, self.due, self.revision, "sascha", "human", 101, True, 7, 1, "approval-v1"
         )
+
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        self.identity_checks += 1
+        assert all(mapping.authorized_vikunja_user_id != 2 for mapping in mappings)
 
     def case(self, mapping: object) -> CaseEvidence:
         return CaseEvidence(self.task(202), muted=False, topology_valid=True)
@@ -120,6 +125,28 @@ class ApprovalDriftImmediatelyBeforeDispatchSource(Source):
                 evidence.activity_fingerprint,
             )
         return evidence
+
+
+class BotProfileDriftImmediatelyBeforeDispatchSource(Source):
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        super().assert_bot_identity(mappings)
+        if self.identity_checks >= 3:
+            raise ValueError("vikunja_bot_identity_invalid")
+
+
+class ControlPlaneDriftDuringFinalIdentitySource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.case_reads = 0
+
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        super().assert_bot_identity(mappings)
+        if self.identity_checks >= 3:
+            self.due, self.revision = None, "r3"
+
+    def case(self, mapping: object) -> CaseEvidence:
+        self.case_reads += 1
+        return super().case(mapping)
 
 
 class TerminalImmediatelyBeforeDispatchSource(Source):
@@ -224,6 +251,10 @@ class OrderedSource(Source):
         super().__init__()
         self.events = events
 
+    def assert_bot_identity(self, mappings: list[CaseMapping]) -> None:
+        self.events.append("identity")
+        super().assert_bot_identity(mappings)
+
     def case(self, mapping: object) -> CaseEvidence:
         self.events.append("case")
         return super().case(mapping)
@@ -321,7 +352,7 @@ def mapping_file(path: Path) -> Path:
                         "signature": "Viele Grüße\\nSascha",
                         "due_date_semantics": "partner_publication_date",
                         "provenance": "sascha-approved:decision-42",
-                        "authorized_vikunja_user_id": 42,
+                        "authorized_vikunja_user_id": 1,
                         "coop_project_id": 10,
                         "coop_view_id": 20,
                         "master_project_id": None,
@@ -366,8 +397,10 @@ def test_mapping_is_explicit_versioned_and_rejects_unknown_fields(tmp_path: Path
         load_mappings(path)
 
 
-@pytest.mark.parametrize("actor_id", [None, "42", True, 0, -1])
-def test_mapping_rejects_invalid_authorized_actor_id(tmp_path: Path, actor_id: object) -> None:
+@pytest.mark.parametrize("actor_id", [None, "1", True, 0, -1, 2, 42])
+def test_mapping_rejects_authorized_actor_id_other_than_exact_int_one(
+    tmp_path: Path, actor_id: object
+) -> None:
     path = mapping_file(tmp_path / "mapping.json")
     payload = json.loads(path.read_text())
     payload["cases"][0]["authorized_vikunja_user_id"] = actor_id
@@ -386,6 +419,41 @@ def test_actor_id_drift_immediately_before_dispatch_invalidates_intent(tmp_path:
     result = LiveWorker(store, source, delivery).run(mappings)
     assert result[0]["state"] == "REVIEW_REQUIRED"
     assert result[0]["reason"] == "approval_actor_drift"
+    assert delivery.payload is None
+    assert store.pending_work("case-1") is None
+
+
+def test_bot_profile_drift_immediately_before_dispatch_fails_closed(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = BotProfileDriftImmediatelyBeforeDispatchSource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    with pytest.raises(ValueError, match="vikunja_bot_identity_invalid"):
+        LiveWorker(store, source, delivery).run(mappings)
+
+    assert delivery.payload is None
+    assert source.identity_checks == 3
+
+
+def test_final_case_recheck_blocks_control_plane_drift_during_identity_check(
+    tmp_path: Path,
+) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = ControlPlaneDriftDuringFinalIdentitySource()
+    ShadowWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    delivery = LostAckDelivery()
+
+    result = LiveWorker(store, source, delivery).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "pending_source_drift"
+    assert source.identity_checks == 3
+    assert source.case_reads == 4
     assert delivery.payload is None
     assert store.pending_work("case-1") is None
 
@@ -472,7 +540,7 @@ def test_final_gate_is_immediately_adjacent_to_dispatch_without_external_read(
     assert result[0]["state"] == "SENT_VERIFIED"
     assert delivery.calls == 1
     dispatch = events.index("begin_dispatch")
-    assert events[dispatch - 1 : dispatch + 2] == ["case", "begin_dispatch", "send"]
+    assert events[dispatch - 2 : dispatch + 2] == ["identity", "case", "begin_dispatch", "send"]
 
 
 def test_terminal_before_candidate_rebaselines_without_transition(tmp_path: Path) -> None:
