@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode="${1:-}"
+config="${2:-}"
+source_revision="${3:-}"
+[[ "$mode" == baseline || "$mode" == shadow || "$mode" == live ]]
+[[ "$config" == /* && -d "$config" && "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+activation="$config/activation.env"
+[[ -f "$activation" && ! -L "$activation" ]]
+actual="$(<"$activation")"
+if [[ "$mode" == live ]]; then
+  [[ -f "$config/armed" && ! -L "$config/armed" ]]
+  [[ "$actual" == $'DUE_CONFIRMATION_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA='"$source_revision" ]]
+else
+  [[ ! -e "$config/armed" ]]
+  [[ "$actual" == $'DUE_CONFIRMATION_ARMED=false\nKILL_SWITCH=true\nAPPROVED_SHA=' ]]
+fi

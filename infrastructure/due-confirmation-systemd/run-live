@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+mode="${1:-}"
+[[ "$mode" == baseline || "$mode" == shadow || "$mode" == live ]] || {
+  echo '{"ok":false,"error":"invalid_mode"}'
+  exit 64
+}
+config=/etc/coop-due-confirmation-live
+runtime_state=/var/lib/coop-due-confirmation-live
+state="$runtime_state/state"
+runtime=/run/coop-due-confirmation-live
+metadata="$config/image.env"
+activation="$config/activation.env"
+provider="$config/provider.env"
+mapping="$config/case-mapping.json"
+install -d -o root -g root -m 0700 "$runtime" "$runtime/docker-config"
+export DOCKER_CONFIG="$runtime/docker-config"
+
+image_id=""
+source_revision=""
+while IFS='=' read -r key value; do
+  case "$key" in
+    IMAGE_ID) image_id="$value" ;;
+    SOURCE_REVISION) source_revision="$value" ;;
+    ""|'#'*) ;;
+    *) echo '{"ok":false,"error":"image_metadata_invalid"}'; exit 1 ;;
+  esac
+done < "$metadata"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+[[ "$(docker image inspect --format '{{.Id}}' "$image_id")" == "$image_id" ]]
+[[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$source_revision" ]]
+[[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
+
+exec 9>"$runtime/run.lock"
+flock -n 9 || { echo '{"ok":false,"error":"already_running"}'; exit 75; }
+
+armed=""
+kill_switch=""
+approved_sha=""
+while IFS='=' read -r key value; do
+  case "$key" in
+    DUE_CONFIRMATION_ARMED) armed="$value" ;;
+    KILL_SWITCH) kill_switch="$value" ;;
+    APPROVED_SHA) approved_sha="$value" ;;
+    ""|'#'*) ;;
+    *) echo '{"ok":false,"error":"activation_configuration_invalid"}'; exit 1 ;;
+  esac
+done < "$activation"
+
+if [[ "$mode" == live ]]; then
+  [[ -f "$config/armed" ]]
+  [[ "$armed" == true ]]
+  [[ "$kill_switch" == false ]]
+  [[ "$approved_sha" == "$source_revision" ]]
+else
+  [[ ! -e "$config/armed" ]]
+fi
+/usr/local/libexec/coop-due-confirmation-live/validate-activation \
+  "$mode" "$config" "$source_revision"
+
+ciddir="$(mktemp -d "$runtime/container.XXXXXX")"
+cidfile="$ciddir/cid"
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM
+  owned_cid=""
+  [[ -f "$cidfile" ]] && owned_cid="$(<"$cidfile")"
+  if [[ "$owned_cid" =~ ^[0-9a-f]{12,64}$ ]]; then
+    docker rm -f "$owned_cid" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$ciddir"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+common=(docker run --rm --cidfile "$cidfile"
+  --label "com.tflow.coop.due-confirmation=live-$mode"
+  --network host
+  --read-only
+  --user 10001:10001
+  --cap-drop ALL
+  --security-opt no-new-privileges
+  --pids-limit 64
+  --memory 256m
+  --cpus 0.50
+  --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"
+  --env-file "$provider"
+  --mount "type=bind,src=$mapping,dst=/config/case-mapping.json,readonly"
+  --mount "type=bind,src=$state,dst=/state")
+if [[ "$mode" == live ]]; then
+  "${common[@]}" \
+    -e DUE_CONFIRMATION_ARMED=true \
+    -e DUE_CONFIRMATION_KILL_SWITCH=false \
+    -e "DUE_CONFIRMATION_APPROVED_SHA=$approved_sha" \
+    "$image_id" python -m app.due_confirmation.cli live \
+      --mapping /config/case-mapping.json --state /state/state.sqlite3
+else
+  "${common[@]}" "$image_id" python -m app.due_confirmation.cli shadow \
+    --mapping /config/case-mapping.json --state /state/state.sqlite3
+fi
