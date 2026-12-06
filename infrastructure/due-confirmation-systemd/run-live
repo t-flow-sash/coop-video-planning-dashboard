@@ -109,6 +109,9 @@ if [[ "$mode" == live ]]; then
     -e "DUE_CONFIRMATION_APPROVED_SHA=$approved_sha" \
     "$image_id" python -m app.due_confirmation.cli live \
       --mapping /config/case-mapping.json --state /state/state.sqlite3
+elif [[ "$mode" == baseline ]]; then
+  "${common[@]}" "$image_id" python -m app.due_confirmation.cli baseline \
+    --mapping /config/case-mapping.json --state /state/state.sqlite3
 else
   "${common[@]}" "$image_id" python -m app.due_confirmation.cli shadow \
     --mapping /config/case-mapping.json --state /state/state.sqlite3

@@ -411,7 +411,38 @@ class StateStore:
         self.path = path
         with self._connect() as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if existed and version != 5:
+            if existed and version == 5:
+                expected_v5_observations = (
+                    ("case_id", "TEXT", 0, 1),
+                    ("source_task_id", "INTEGER", 1, 0),
+                    ("due_at", "TEXT", 0, 0),
+                    ("revision", "TEXT", 1, 0),
+                    ("mapping_fingerprint", "TEXT", 1, 0),
+                    ("muted", "INTEGER", 1, 0),
+                    ("epoch", "INTEGER", 1, 0),
+                )
+                actual_v5_observations = tuple(
+                    (str(row[1]), str(row[2]), int(row[3]), int(row[5]))
+                    for row in connection.execute("PRAGMA table_info('observations')")
+                )
+                if actual_v5_observations != expected_v5_observations:
+                    raise ValueError("state_schema_drift")
+                try:
+                    populated = any(
+                        int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+                        for table in ("observations", "transitions", "outbox")
+                    )
+                except sqlite3.Error as error:
+                    raise ValueError("state_schema_drift") from error
+                if populated:
+                    raise ValueError("state_schema_migration_requires_empty")
+                connection.execute(
+                    "ALTER TABLE observations ADD COLUMN "
+                    "activity_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
+                connection.execute("PRAGMA user_version=6")
+                version = 6
+            if existed and version != 6:
                 raise ValueError("state_schema_version_invalid")
             connection.executescript(
                 """
@@ -422,7 +453,8 @@ class StateStore:
                     revision TEXT NOT NULL,
                     mapping_fingerprint TEXT NOT NULL,
                     muted INTEGER NOT NULL DEFAULT 0,
-                    epoch INTEGER NOT NULL DEFAULT 0
+                    epoch INTEGER NOT NULL DEFAULT 0,
+                    activity_fingerprint TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     transition_key TEXT PRIMARY KEY,
@@ -466,7 +498,7 @@ class StateStore:
                     gmail_message_id TEXT,
                     comment_state TEXT NOT NULL DEFAULT 'PENDING'
                 );
-                PRAGMA user_version=5;
+                PRAGMA user_version=6;
                 """
             )
             self._attest_schema(connection)
@@ -490,6 +522,7 @@ class StateStore:
                 ("mapping_fingerprint", "TEXT", 1, 0),
                 ("muted", "INTEGER", 1, 0),
                 ("epoch", "INTEGER", 1, 0),
+                ("activity_fingerprint", "TEXT", 1, 0),
             ),
             "transitions": (
                 ("transition_key", "TEXT", 0, 1),
@@ -606,8 +639,8 @@ class StateStore:
                 connection.execute(
                     "INSERT INTO observations"
                     "(case_id, source_task_id, due_at, revision, mapping_fingerprint, "
-                    "muted, epoch) "
-                    "VALUES(?,?,?,?,?,?,0)",
+                    "muted, epoch, activity_fingerprint) "
+                    "VALUES(?,?,?,?,?,?,0,?)",
                     (
                         mapping.case_id,
                         mapping.source_task_id,
@@ -615,6 +648,7 @@ class StateStore:
                         observation.revision,
                         fingerprint,
                         int(muted),
+                        activity_fingerprint,
                     ),
                 )
                 connection.commit()
@@ -649,13 +683,14 @@ class StateStore:
             if muted or was_muted:
                 new_epoch = epoch + int(muted != was_muted)
                 connection.execute(
-                    "UPDATE observations SET due_at = ?, revision = ?, muted = ?, epoch = ? "
-                    "WHERE case_id = ?",
+                    "UPDATE observations SET due_at = ?, revision = ?, muted = ?, epoch = ?, "
+                    "activity_fingerprint = ? WHERE case_id = ?",
                     (
                         observation.due_at,
                         observation.revision,
                         int(muted),
                         new_epoch,
+                        activity_fingerprint,
                         mapping.case_id,
                     ),
                 )
@@ -683,8 +718,14 @@ class StateStore:
                 connection.commit()
                 return ObservationResult("NOOP", "unchanged")
             connection.execute(
-                "UPDATE observations SET due_at = ?, revision = ? WHERE case_id = ?",
-                (observation.due_at, observation.revision, mapping.case_id),
+                "UPDATE observations SET due_at = ?, revision = ?, activity_fingerprint = ? "
+                "WHERE case_id = ?",
+                (
+                    observation.due_at,
+                    observation.revision,
+                    activity_fingerprint,
+                    mapping.case_id,
+                ),
             )
             if observation.due_at is None:
                 connection.commit()
@@ -748,6 +789,78 @@ class StateStore:
             connection.commit()
             return ObservationResult("UNINFORMED_INTERNAL_DATE", "date_changed", key)
 
+    def seed_baseline(
+        self,
+        mapping: CaseMapping,
+        observation: DueObservation,
+        *,
+        muted: bool,
+        activity_fingerprint: str,
+    ) -> ObservationResult:
+        """Persist send-free watermarks without adopting any approval artifact."""
+        if observation.task_id != mapping.source_task_id:
+            return ObservationResult("INELIGIBLE", "not_authoritative_source")
+        if mapping.due_date_semantics != "partner_publication_date":
+            return ObservationResult("INELIGIBLE", "wrong_due_date_semantics")
+        if (
+            mapping.kind not in {"dedicated", "integration"}
+            or observation.related_coop_task_id != mapping.coop_task_id
+        ):
+            return ObservationResult("REVIEW_REQUIRED", "mapping_or_relation_drift")
+        if not observation.revision or not activity_fingerprint:
+            return ObservationResult("REVIEW_REQUIRED", "baseline_evidence_invalid")
+        fingerprint = mapping_fingerprint(mapping)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT source_task_id, mapping_fingerprint FROM observations WHERE case_id=?",
+                (mapping.case_id,),
+            ).fetchone()
+            if connection.execute(
+                "SELECT 1 FROM transitions WHERE case_id=? LIMIT 1", (mapping.case_id,)
+            ).fetchone():
+                connection.rollback()
+                raise ValueError("baseline_existing_work")
+            if existing is not None:
+                if int(existing[0]) != mapping.source_task_id or str(existing[1]) != fingerprint:
+                    connection.rollback()
+                    return ObservationResult("REVIEW_REQUIRED", "mapping_drift")
+                connection.execute(
+                    "UPDATE observations SET due_at=?, revision=?, muted=?, "
+                    "activity_fingerprint=? WHERE case_id=?",
+                    (
+                        observation.due_at,
+                        observation.revision,
+                        int(muted),
+                        activity_fingerprint,
+                        mapping.case_id,
+                    ),
+                )
+                connection.commit()
+                return ObservationResult(
+                    "MUTED_BASELINE" if muted else "DATE_OBSERVED",
+                    "muted_baseline" if muted else "baseline_refreshed",
+                )
+            connection.execute(
+                "INSERT INTO observations(case_id, source_task_id, due_at, revision, "
+                "mapping_fingerprint, muted, epoch, activity_fingerprint) "
+                "VALUES(?,?,?,?,?,?,0,?)",
+                (
+                    mapping.case_id,
+                    mapping.source_task_id,
+                    observation.due_at,
+                    observation.revision,
+                    fingerprint,
+                    int(muted),
+                    activity_fingerprint,
+                ),
+            )
+            connection.commit()
+        return ObservationResult(
+            "MUTED_BASELINE" if muted else "DATE_OBSERVED",
+            "muted_baseline" if muted else "baseline_created",
+        )
+
     def block_activity(
         self,
         mapping: CaseMapping,
@@ -766,13 +879,15 @@ class StateStore:
             if previous is None:
                 connection.execute(
                     "INSERT INTO observations(case_id, source_task_id, due_at, revision, "
-                    "mapping_fingerprint, muted, epoch) VALUES(?,?,?,?,?,0,1)",
+                    "mapping_fingerprint, muted, epoch, activity_fingerprint) "
+                    "VALUES(?,?,?,?,?,0,1,?)",
                     (
                         mapping.case_id,
                         mapping.source_task_id,
                         observation.due_at,
                         observation.revision,
                         fingerprint,
+                        activity_fingerprint,
                     ),
                 )
             elif int(previous[0]) != mapping.source_task_id or str(previous[1]) != fingerprint:
@@ -780,11 +895,13 @@ class StateStore:
                 return ObservationResult("REVIEW_REQUIRED", "mapping_drift")
             else:
                 connection.execute(
-                    "UPDATE observations SET due_at=?, revision=?, epoch=? WHERE case_id=?",
+                    "UPDATE observations SET due_at=?, revision=?, epoch=?, "
+                    "activity_fingerprint=? WHERE case_id=?",
                     (
                         observation.due_at,
                         observation.revision,
                         int(previous[2]) + 1,
+                        activity_fingerprint,
                         mapping.case_id,
                     ),
                 )

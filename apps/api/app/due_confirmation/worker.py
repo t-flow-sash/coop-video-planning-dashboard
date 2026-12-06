@@ -152,6 +152,44 @@ def _report(mapping: CaseMapping, state: str, reason: str) -> dict[str, str]:
     }
 
 
+class BaselineWorker:
+    """Seed trusted control-plane watermarks without creating send-capable work."""
+
+    def __init__(self, store: StateStore, source: ReadSource) -> None:
+        self._store = store
+        self._source = source
+
+    def run(self, mappings: list[CaseMapping]) -> list[dict[str, str]]:
+        self._source.assert_bot_identity(mappings)
+        reports: list[dict[str, str]] = []
+        for mapping in mappings:
+            evidence = _normalized_evidence(self._source.case(mapping))
+            if not evidence.topology_valid:
+                reports.append(
+                    _report(
+                        mapping,
+                        "REVIEW_REQUIRED",
+                        evidence.review_reason or "safety_evidence_invalid",
+                    )
+                )
+                continue
+            if not evidence.activity_active:
+                reports.append(
+                    _report(mapping, "REVIEW_REQUIRED", evidence.review_reason or "task_inactive")
+                )
+                continue
+            # Approval is intentionally neither validated nor persisted here. Baseline is
+            # send-free; only a later due/revision mutation may bind a fresh exact approval.
+            result = self._store.seed_baseline(
+                mapping,
+                evidence.observation,
+                muted=evidence.muted,
+                activity_fingerprint=evidence.activity_fingerprint,
+            )
+            reports.append(_report(mapping, result.state, result.reason))
+        return reports
+
+
 class ShadowWorker:
     """Read/evaluate worker with no dispatch method by construction."""
 

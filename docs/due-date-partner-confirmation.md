@@ -75,7 +75,7 @@ Bootstrap eines Falls:
    niemals automatisch neu. Vorher unattempted Outbox/Pending prüfen und das
    SQLite-Ledger sichern. Einen `SEND_UNCERTAIN`-Eintrag niemals löschen oder
    rebaselinen, sondern ausschließlich gegen Gmail `SENT` reconciliieren.
-6. Erst `shadow` ausführen. Der erste Poll schreibt ausschließlich die SQLite-Baseline und erzeugt weder Transition noch Outbox.
+6. Erst `baseline`, danach `shadow` ausführen. Der dedizierte Baseline-Lauf schreibt ausschließlich die aktuellen vertrauenswürdigen Due-/Revision-, Source-, Mapping-, Mute- und Aktivitäts-Watermarks. Er übernimmt auch bei bereits vorhandenen Kommentaren keine Approval-Kommentar-ID, Autor-ID oder Approval-Fingerprint und erzeugt weder Transition noch Outbox. Ein später hinzugefügtes Approval bei unverändertem Due/Revision bleibt `NOOP`; erst eine echte spätere Due-Mutation mit neuem exakt passendem Human-ID-1-Approval ist kandidierbar.
 7. Mapping-/Relationsdrift, Master↔HA-Direktrelation, unbekannter Actor oder nicht menschliche Änderung führen zu `REVIEW_REQUIRED`. Beispiel-IDs aus manuellen Fällen werden nie produktiv hardcodiert oder allowlistet.
 
 ## Vererbbares `mute`-Gate
@@ -150,8 +150,11 @@ Inbound-Reply-Target gehen ebenfalls auf Review.
 
 Die owner-only SQLite-Datei (`0600`) läuft mit WAL, `synchronous=FULL`, `busy_timeout` und `BEGIN IMMEDIATE`.
 
-`PRAGMA user_version=5` sowie die exakten Tabellen-, Spalten- und Unique-Key-Invarianten
-werden beim Öffnen attestiert. Ein altes oder teilweise manipuliertes Ledger startet nicht.
+`PRAGMA user_version=6` sowie die exakten Tabellen-, Spalten- und Unique-Key-Invarianten
+werden beim Öffnen attestiert. Das leere v5-Ledger kann kontrolliert um den
+Aktivitäts-Watermark erweitert werden; ein befülltes v5-Ledger verlangt eine
+explizite suspendierte Rebaseline/Migration. Ein sonst altes oder teilweise
+manipuliertes Ledger startet nicht.
 
 - Transition-Key: SHA-256 über Mapping-Version, Case, Source-Task, alt, neu, Vikunja-Revision und Rebaseline-Epoch.
 - Jede Transition speichert zusätzlich Attestation-Version, Enum, Evidence-Message,
@@ -173,6 +176,9 @@ Live-read-only:
 
 ```bash
 cd apps/api
+uv run python -m app.due_confirmation.cli baseline \
+  --mapping ../../infrastructure/due-confirmation/case-mapping.json \
+  --state /var/lib/coop-due-confirmation/state.sqlite3
 uv run python -m app.due_confirmation.cli shadow \
   --mapping ../../infrastructure/due-confirmation/case-mapping.json \
   --state /var/lib/coop-due-confirmation/state.sqlite3

@@ -1,4 +1,4 @@
-f171db1991f959e3838d4506b3e688655245586509c7560939864c8e9acb1fb5  usr/local/libexec/coop-due-confirmation-live/run
+9ef5fa0d5ab421617ff2978cf8be97017f1564b3aa6f7a31ed299979bf36ab62  usr/local/libexec/coop-due-confirmation-live/run
 8a35b5f97d96892ffc75b92fa889b2d33c289164c2113635dfec7ef27de2cb1a  usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot
 717cbc2b1163cd0ad81c477feca7629f1c358a9c2adaa737ba3a3e2c386d3482  usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot
 7bcf60dfacc76cd818940b825574cee0bfbe13e97bd72dd3a75c0dbfdbc8bfe8  usr/local/libexec/coop-due-confirmation-live/validate-activation
@@ -6,6 +6,6 @@ f171db1991f959e3838d4506b3e688655245586509c7560939864c8e9acb1fb5  usr/local/libe
 11cf3d45939c948f9c06cc7cd22b25a50fcac153fb4c40bd1dff0e7660918165  usr/local/libexec/coop-due-confirmation-live/verify-installation
 81de27c218eafc9d6d33edbbe3a1771a398671520edb6839615ff4c41bfb0e4e  usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state
 9699225579b3eebb761bc8b8fab18222b0965d27879caf12e75cc161d1394a8d  usr/local/libexec/coop-due-confirmation-live/verify-live
-c1bdd246f140c9966fe8d9b1d9b8a8e84692c6cdde364dd74dd9be6437390703  usr/local/share/doc/coop-due-confirmation-live/README.md
+718857ac1618d90ce27ed5562fe51e1ab33c2447f4d054fc42df5a033eb3454a  usr/local/share/doc/coop-due-confirmation-live/README.md
 0bfd50909de1724eabbf5b8eec70b96aabdf54c09a51bc6d802ace9517e8bf35  etc/systemd/system/due-confirmation-live.service
 4582ca75f406bfb5312ea5feb57f8844a0cc46bc08f043c547f35b0ada70b8c9  etc/systemd/system/due-confirmation-live.timer
