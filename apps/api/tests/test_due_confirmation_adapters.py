@@ -206,6 +206,44 @@ def test_additional_participant_headers_are_rejected(header: str) -> None:
         _validated_headers(entry)
 
 
+def test_reply_to_is_accepted_only_when_it_is_the_exact_from_mailbox() -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Partner <partner@example.test>"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": "Replies <PARTNER@example.test>"},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    assert _validated_headers(entry)["reply-to"] == "Replies <PARTNER@example.test>"
+
+
+@pytest.mark.parametrize(
+    "reply_to",
+    [
+        "Partner <partner@example.test>, Foreign <foreign@example.test>",
+        "malformed",
+    ],
+)
+def test_ambiguous_or_malformed_same_sender_reply_to_is_rejected(reply_to: str) -> None:
+    entry = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Partner <partner@example.test>"},
+                {"name": "To", "value": "Creator <creator@example.test>"},
+                {"name": "Reply-To", "value": reply_to},
+                {"name": "Message-ID", "value": "<message@example.test>"},
+            ]
+        }
+    }
+
+    with pytest.raises(ValueError, match="gmail_additional_participant"):
+        _validated_headers(entry)
+
+
 def mapping(*, master: int | None = None) -> CaseMapping:
     return CaseMapping(
         case_id="case",

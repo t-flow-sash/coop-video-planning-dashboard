@@ -165,10 +165,13 @@ def _decode(body: Any) -> str:
         raise SemanticInputError("body_too_large")
     try:
         data = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
-        if len(data) > MAX_TEXT:
-            raise SemanticInputError("body_too_large")
+    except ValueError as error:
+        raise SemanticInputError("body_decode_invalid") from error
+    if len(data) > MAX_TEXT:
+        raise SemanticInputError("body_too_large")
+    try:
         return data.decode("utf-8", errors="strict")
-    except (ValueError, UnicodeError) as error:
+    except UnicodeError as error:
         raise SemanticInputError("body_decode_invalid") from error
 
 
@@ -235,7 +238,7 @@ def parse_message(raw: dict[str, Any]) -> ParsedMessage:
         headers[item["name"].lower()] = item["value"]
     if not headers.get("from") or not headers.get("to"):
         raise SemanticInputError("headers_invalid")
-    texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
+    texts: dict[str, list[Any]] = {"text/plain": [], "text/html": []}
     visited = 0
     attachments = False
 
@@ -260,22 +263,23 @@ def parse_message(raw: dict[str, Any]) -> ParsedMessage:
                     raise SemanticInputError("mime_invalid")
                 walk(child, depth + 1)
         elif mime in texts and not node.get("filename"):
-            decoded = _decode(node.get("body"))
-            texts[mime].append(decoded)
+            texts[mime].append(node.get("body"))
         elif node.get("filename") or (
             isinstance(node.get("body"), dict) and node["body"].get("attachmentId")
         ):
             attachments = True
 
     walk(payload, 0)
-    if texts["text/plain"]:
-        text = "\n".join(texts["text/plain"])
-    elif texts["text/html"]:
-        parser = _HTMLText()
-        parser.feed("\n".join(texts["text/html"]))
-        text = html.unescape("".join(parser.text))
-    else:
+    selected = texts["text/plain"] or texts["text/html"]
+    if not selected:
         raise SemanticInputError("no_inline_text")
+    decoded = [_decode(body) for body in selected]
+    if texts["text/plain"]:
+        text = "\n".join(decoded)
+    else:
+        parser = _HTMLText()
+        parser.feed("\n".join(decoded))
+        text = html.unescape("".join(parser.text))
     text = _new_text(text)
     if not text or len(text.encode()) > MAX_TEXT:
         raise SemanticInputError("empty_or_large_text")
