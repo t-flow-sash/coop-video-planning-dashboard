@@ -18,12 +18,13 @@ while (($#)); do
 done
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ && "$source_revision" =~ ^[0-9a-f]{40}$ ]] || { usage; exit 64; }
 [[ -f "$mapping" && ! -L "$mapping" && -f "$provider_env" && ! -L "$provider_env" ]] || { usage; exit 64; }
+base="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"$base/validate-provider-env" "$provider_env"
 root="$(realpath -e -- "$root")"
 if [[ "$root" != / ]] && [[ -n "$(find "$root" -type l -print -quit)" ]]; then
   echo "sandbox root must not contain symlinks" >&2
   exit 1
 fi
-base="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 prefix="${root%/}"
 [[ -n "$prefix" ]] || prefix=/
 config_uid=0
@@ -64,7 +65,7 @@ install -d -o "$config_uid" -g "$config_gid" -m 0700 "$(path /etc/coop-due-confi
 install -d -o "$config_uid" -g "$config_gid" -m 0700 "$(path /var/lib/coop-due-confirmation-live)"
 install -d -o "$state_uid" -g "$state_gid" -m 0700 "$(path /var/lib/coop-due-confirmation-live/state)"
 install -d -o "$config_uid" -g "$config_gid" -m 0755 "$(path /usr/local/libexec/coop-due-confirmation-live)" "$(path /usr/local/share/doc/coop-due-confirmation-live)" "$(path /etc/systemd/system)"
-install -o "$config_uid" -g "$config_gid" -m 0644 "$mapping" "$(path /etc/coop-due-confirmation-live/case-mapping.json)"
+install -o "$config_uid" -g "$config_gid" -m 0600 "$mapping" "$(path /etc/coop-due-confirmation-live/case-mapping.json)"
 install -o "$config_uid" -g "$config_gid" -m 0600 "$provider_env" "$(path /etc/coop-due-confirmation-live/provider.env)"
 umask 077
 printf 'IMAGE_ID=%s\nSOURCE_REVISION=%s\n' "$image_id" "$source_revision" > "$(path /etc/coop-due-confirmation-live/image.env.tmp)"
@@ -76,8 +77,34 @@ mv -f -- "$(path /etc/coop-due-confirmation-live/activation.env.tmp)" "$(path /e
 rm -f -- "$(path /etc/coop-due-confirmation-live/armed)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$base/run-live" "$(path /usr/local/libexec/coop-due-confirmation-live/run)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$base/validate-live-activation" "$(path /usr/local/libexec/coop-due-confirmation-live/validate-activation)"
+install -o "$config_uid" -g "$config_gid" -m 0755 "$base/validate-provider-env" "$(path /usr/local/libexec/coop-due-confirmation-live/validate-provider-env)"
+install -o "$config_uid" -g "$config_gid" -m 0755 "$base/verify-installation" "$(path /usr/local/libexec/coop-due-confirmation-live/verify-installation)"
+install -o "$config_uid" -g "$config_gid" -m 0755 "$base/verify-live-unit-state" "$(path /usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state)"
+install -o "$config_uid" -g "$config_gid" -m 0755 "$base/verify-live.sh" "$(path /usr/local/libexec/coop-due-confirmation-live/verify-live)"
 install -o "$config_uid" -g "$config_gid" -m 0644 "$base/README-live.md" "$(path /usr/local/share/doc/coop-due-confirmation-live/README.md)"
 install -o "$config_uid" -g "$config_gid" -m 0644 "$base/due-confirmation-live.service" "$(path /etc/systemd/system/due-confirmation-live.service)"
 install -o "$config_uid" -g "$config_gid" -m 0644 "$base/due-confirmation-live.timer" "$(path /etc/systemd/system/due-confirmation-live.timer)"
+manifest_tmp="$(path /etc/coop-due-confirmation-live/release.sha256.tmp)"
+runtime_manifest_tmp="$(path /etc/coop-due-confirmation-live/runtime-inputs.sha256.tmp)"
+(
+  cd "$root"
+  sha256sum \
+    usr/local/libexec/coop-due-confirmation-live/run \
+    usr/local/libexec/coop-due-confirmation-live/validate-activation \
+    usr/local/libexec/coop-due-confirmation-live/validate-provider-env \
+    usr/local/libexec/coop-due-confirmation-live/verify-installation \
+    usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state \
+    usr/local/libexec/coop-due-confirmation-live/verify-live \
+    usr/local/share/doc/coop-due-confirmation-live/README.md \
+    etc/systemd/system/due-confirmation-live.service \
+    etc/systemd/system/due-confirmation-live.timer > "$manifest_tmp"
+  sha256sum \
+    etc/coop-due-confirmation-live/case-mapping.json \
+    etc/coop-due-confirmation-live/provider.env > "$runtime_manifest_tmp"
+)
+chown "$config_uid:$config_gid" "$manifest_tmp" "$runtime_manifest_tmp"
+chmod 0600 "$manifest_tmp" "$runtime_manifest_tmp"
+mv -f -- "$manifest_tmp" "$(path /etc/coop-due-confirmation-live/release.sha256)"
+mv -f -- "$runtime_manifest_tmp" "$(path /etc/coop-due-confirmation-live/runtime-inputs.sha256)"
 if [[ "$root" == / ]]; then systemctl daemon-reload; fi
 printf 'Installed dormant live contract for %s (%s); timer remains disabled.\n' "$source_revision" "$image_id"

@@ -58,7 +58,7 @@ else
   [[ ! -e "$config/armed" ]]
 fi
 /usr/local/libexec/coop-due-confirmation-live/validate-activation \
-  "$mode" "$config" "$source_revision"
+  "$mode" "$config" "$source_revision" "$runtime"
 
 ciddir="$(mktemp -d "$runtime/container.XXXXXX")"
 cidfile="$ciddir/cid"
@@ -77,6 +77,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+/usr/local/libexec/coop-due-confirmation-live/validate-provider-env "$provider"
+provider_env=()
+while IFS='=' read -r key value; do
+  provider_env+=(--env "$key=$value")
+done < "$provider"
+
 common=(docker run --rm --cidfile "$cidfile"
   --label "com.tflow.coop.due-confirmation=live-$mode"
   --network host
@@ -88,7 +94,7 @@ common=(docker run --rm --cidfile "$cidfile"
   --memory 256m
   --cpus 0.50
   --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"
-  --env-file "$provider"
+  "${provider_env[@]}"
   --mount "type=bind,src=$mapping,dst=/config/case-mapping.json,readonly"
   --mount "type=bind,src=$state,dst=/state")
 if [[ "$mode" == live ]]; then

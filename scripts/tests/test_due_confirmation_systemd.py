@@ -15,6 +15,43 @@ IMAGE_ID = "sha256:" + "2" * 64
 
 
 class DueConfirmationSystemdContractTests(unittest.TestCase):
+    def _live_install_command(
+        self, root: Path, mapping: Path, provider: Path
+    ) -> list[str]:
+        return [
+            str(DEPLOY / "install-live.sh"),
+            "--root",
+            str(root),
+            "--image-id",
+            IMAGE_ID,
+            "--source-revision",
+            SHA,
+            "--mapping",
+            str(mapping),
+            "--provider-env",
+            str(provider),
+        ]
+
+    @staticmethod
+    def _valid_provider_text() -> str:
+        return "".join(
+            f"{key}=value\n"
+            for key in (
+                "VIKUNJA_URL",
+                "VIKUNJA_URL_SHA256",
+                "VIKUNJA_TOKEN",
+                "VIKUNJA_BOT_USER_ID",
+                "VIKUNJA_BOT_USERNAME_SHA256",
+                "GMAIL_CLIENT_ID",
+                "GMAIL_CLIENT_SECRET",
+                "GMAIL_REFRESH_TOKEN",
+                "GMAIL_ACCOUNT",
+                "GMAIL_ACCOUNT_SHA256",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+            )
+        )
+
     def test_live_units_are_marker_gated_hardened_and_dormant_after_install(
         self,
     ) -> None:
@@ -74,6 +111,47 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn("dst=/state", runner)
         self.assertIn("python -m app.due_confirmation.cli live", runner)
         self.assertIn("python -m app.due_confirmation.cli shadow", runner)
+        self.assertNotIn("--env-file", runner)
+        self.assertIn('provider_env+=(--env "$key=$value")', runner)
+
+    def test_provider_environment_is_an_exact_fail_closed_allowlist(self) -> None:
+        invalid_lines = (
+            "PYTHONPATH=/state",
+            "LD_PRELOAD=/state/evil.so",
+            "SSL_CERT_FILE=/state/ca.pem",
+            "HTTP_PROXY=http://unexpected.invalid",
+            "https_proxy=http://lowercase.invalid",
+            "DUE_CONFIRMATION_ARMED=true",
+            "UNKNOWN=value",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            mapping = base / "mapping.json"
+            mapping.write_text('{"schema_version":4,"cases":[]}\n')
+            for index, invalid in enumerate(invalid_lines):
+                root = base / f"root-{index}"
+                root.mkdir()
+                provider = base / f"provider-{index}.env"
+                provider.write_text(self._valid_provider_text() + invalid + "\n")
+                result = subprocess.run(
+                    self._live_install_command(root, mapping, provider),
+                    cwd=ROOT,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0, invalid)
+
+            duplicate_root = base / "root-duplicate"
+            duplicate_root.mkdir()
+            duplicate = base / "provider-duplicate.env"
+            duplicate.write_text(self._valid_provider_text() + "VIKUNJA_TOKEN=again\n")
+            result = subprocess.run(
+                self._live_install_command(duplicate_root, mapping, duplicate),
+                cwd=ROOT,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
 
     def test_live_sandbox_install_uses_separate_paths_and_resets_to_disarmed(
         self,
@@ -84,7 +162,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             mapping = Path(directory) / "mapping.json"
             provider = Path(directory) / "provider.env"
             mapping.write_text('{"schema_version":4,"cases":[]}\n')
-            provider.write_text("VIKUNJA_TOKEN=placeholder\n")
+            provider.write_text(self._valid_provider_text())
             command = [
                 str(DEPLOY / "install-live.sh"),
                 "--root",
@@ -163,7 +241,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 if marker:
                     armed_marker.touch()
                 return subprocess.run(
-                    [str(guard), mode, str(config), source_revision],
+                    [str(guard), mode, str(config), source_revision, str(config)],
                     cwd=ROOT,
                     check=False,
                 ).returncode
@@ -197,12 +275,214 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 0,
             )
             self.assertNotEqual(result("shadow", valid, marker=True), 0)
+            for invalid_bytes in (
+                valid.rstrip("\n"),
+                valid + "\n",
+                valid.replace("\n", "\r\n"),
+                valid + valid,
+                valid + "EXTRA",
+            ):
+                self.assertNotEqual(result("live", invalid_bytes, marker=True), 0)
+
+    def test_installed_manifest_detects_every_static_artifact_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "root"
+            root.mkdir()
+            mapping = base / "mapping.json"
+            provider = base / "provider.env"
+            mapping.write_text('{"schema_version":4,"cases":[]}\n')
+            provider.write_text(self._valid_provider_text())
+            command = self._live_install_command(root, mapping, provider)
+            subprocess.run(command, cwd=ROOT, check=True)
+            verifier = (
+                root
+                / "usr/local/libexec/coop-due-confirmation-live/verify-installation"
+            )
+            subprocess.run([str(verifier), str(root)], cwd=ROOT, check=True)
+            manifest = root / "etc/coop-due-confirmation-live/release.sha256"
+            self.assertEqual((manifest.stat().st_uid, manifest.stat().st_gid), (0, 0))
+            self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
+            artifacts = [
+                line.split("  ", 1)[1] for line in manifest.read_text().splitlines()
+            ]
+            self.assertIn(
+                "usr/local/libexec/coop-due-confirmation-live/verify-live", artifacts
+            )
+            self.assertGreaterEqual(len(artifacts), 9)
+            for relative in artifacts:
+                artifact = root / relative
+                original = artifact.read_bytes()
+                artifact.write_bytes(original + b"# mutation\n")
+                result = subprocess.run(
+                    [str(verifier), str(root)], cwd=ROOT, check=False
+                )
+                self.assertNotEqual(result.returncode, 0, relative)
+                artifact.write_bytes(original)
+            subprocess.run([str(verifier), str(root)], cwd=ROOT, check=True)
+            runtime_manifest = (
+                root / "etc/coop-due-confirmation-live/runtime-inputs.sha256"
+            )
+            self.assertEqual(
+                (runtime_manifest.stat().st_uid, runtime_manifest.stat().st_gid), (0, 0)
+            )
+            self.assertEqual(stat.S_IMODE(runtime_manifest.stat().st_mode), 0o600)
+            for line in runtime_manifest.read_text().splitlines():
+                relative = line.split("  ", 1)[1]
+                artifact = root / relative
+                original = artifact.read_bytes()
+                artifact.write_bytes(original + b"# runtime mutation\n")
+                self.assertNotEqual(
+                    subprocess.run([str(verifier), str(root)], check=False).returncode,
+                    0,
+                    relative,
+                )
+                artifact.write_bytes(original)
+
+    def test_live_install_permissions_and_numeric_owners_are_exact(self) -> None:
+        if os.geteuid() != 0:
+            self.skipTest("numeric production ownership requires root")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "root"
+            root.mkdir()
+            mapping = base / "mapping.json"
+            provider = base / "provider.env"
+            mapping.write_text('{"schema_version":4,"cases":[]}\n')
+            provider.write_text(self._valid_provider_text())
+            subprocess.run(
+                self._live_install_command(root, mapping, provider),
+                cwd=ROOT,
+                check=True,
+            )
+            config = root / "etc/coop-due-confirmation-live"
+            runtime = root / "var/lib/coop-due-confirmation-live"
+            state = runtime / "state"
+            self.assertEqual(
+                (
+                    config.stat().st_uid,
+                    config.stat().st_gid,
+                    stat.S_IMODE(config.stat().st_mode),
+                ),
+                (0, 0, 0o700),
+            )
+            self.assertEqual(
+                (
+                    runtime.stat().st_uid,
+                    runtime.stat().st_gid,
+                    stat.S_IMODE(runtime.stat().st_mode),
+                ),
+                (0, 0, 0o700),
+            )
+            self.assertEqual(
+                (
+                    state.stat().st_uid,
+                    state.stat().st_gid,
+                    stat.S_IMODE(state.stat().st_mode),
+                ),
+                (10001, 10001, 0o700),
+            )
+            self.assertEqual(
+                stat.S_IMODE((config / "case-mapping.json").stat().st_mode), 0o600
+            )
+            verifier = (
+                root
+                / "usr/local/libexec/coop-due-confirmation-live/verify-installation"
+            )
+            for path, mode in (
+                (config, 0o755),
+                (runtime, 0o755),
+                (state, 0o755),
+                (config / "case-mapping.json", 0o644),
+            ):
+                old_mode = stat.S_IMODE(path.stat().st_mode)
+                path.chmod(mode)
+                self.assertNotEqual(
+                    subprocess.run([str(verifier), str(root)], check=False).returncode,
+                    0,
+                )
+                path.chmod(old_mode)
+            for path, expected_owner in (
+                (config, (0, 0)),
+                (runtime, (0, 0)),
+                (config / "case-mapping.json", (0, 0)),
+                (state, (10001, 10001)),
+            ):
+                os.chown(path, 1234, 1234)
+                self.assertNotEqual(
+                    subprocess.run([str(verifier), str(root)], check=False).returncode,
+                    0,
+                )
+                os.chown(path, *expected_owner)
+
+    def test_expect_enabled_has_strict_scheduler_and_service_state_contract(
+        self,
+    ) -> None:
+        verifier = (DEPLOY / "verify-live.sh").read_text()
+        self.assertIn("--expect-enabled", verifier)
+        self.assertIn("UnitFileState", verifier)
+        self.assertIn("ActiveState", verifier)
+        self.assertIn("SubState", verifier)
+        self.assertIn("Result", verifier)
+        runbook = (DEPLOY / "README-live.md").read_text()
+        enable = "systemctl enable --now due-confirmation-live.timer"
+        self.assertLess(
+            runbook.index(enable), runbook.index("verify-live --expect-enabled")
+        )
+
+    def test_expect_enabled_rejects_each_scheduler_and_service_state_drift(
+        self,
+    ) -> None:
+        verifier = DEPLOY / "verify-live-unit-state"
+        valid = [
+            "enabled",
+            "loaded",
+            "enabled",
+            "active",
+            "waiting",
+            "success",
+            "loaded",
+            "inactive",
+            "dead",
+            "success",
+        ]
+        self.assertEqual(
+            subprocess.run([str(verifier), *valid], check=False).returncode, 0
+        )
+        drifts = {
+            1: "not-found",
+            2: "disabled",
+            3: "inactive",
+            4: "elapsed",
+            5: "failed",
+            6: "not-found",
+            7: "active",
+            8: "running",
+            9: "failed",
+        }
+        for index, drift in drifts.items():
+            arguments = valid.copy()
+            arguments[index] = drift
+            self.assertNotEqual(
+                subprocess.run([str(verifier), *arguments], check=False).returncode,
+                0,
+                (index, drift),
+            )
 
     def test_live_validation_checks_ownership_activation_and_disabled_timer(
         self,
     ) -> None:
-        verifier = (DEPLOY / "verify-live.sh").read_text()
-        self.assertIn("root:root", verifier)
+        verifier = "\n".join(
+            (DEPLOY / name).read_text()
+            for name in (
+                "verify-live.sh",
+                "verify-installation",
+                "validate-live-activation",
+                "verify-live-unit-state",
+            )
+        )
+        self.assertIn("%u:%g %a", verifier)
+        self.assertIn("expected_uid=0", verifier)
         self.assertIn("DUE_CONFIRMATION_ARMED=false", verifier)
         self.assertIn("KILL_SWITCH=true", verifier)
         self.assertIn("APPROVED_SHA=", verifier)
@@ -213,12 +493,21 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn("case-mapping.json", verifier)
         self.assertIn("provider.env", verifier)
         self.assertIn("image-source-revision", verifier)
+        runner = (DEPLOY / "run-live").read_text()
+        self.assertIn('"$mode" "$config" "$source_revision" "$runtime"', runner)
 
     def test_ci_checks_every_live_shell_and_unit_artifact(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         unit_verifier = (DEPLOY / "verify-units.sh").read_text()
         self.assertIn("run-live", workflow)
         self.assertIn("run-live", unit_verifier)
+        for artifact in (
+            "validate-live-activation",
+            "validate-provider-env",
+            "verify-installation",
+            "verify-live-unit-state",
+        ):
+            self.assertIn(artifact, workflow)
         self.assertIn("due-confirmation-live.service", unit_verifier)
         self.assertIn("due-confirmation-live.timer", unit_verifier)
 
@@ -384,7 +673,14 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
     def test_scripts_are_executable(self) -> None:
         for path in DEPLOY.glob("*.sh"):
             self.assertTrue(os.access(path, os.X_OK), path)
-        for name in ("run-fixture-shadow", "run-live", "validate-live-activation"):
+        for name in (
+            "run-fixture-shadow",
+            "run-live",
+            "validate-live-activation",
+            "validate-provider-env",
+            "verify-installation",
+            "verify-live-unit-state",
+        ):
             self.assertTrue(os.access(DEPLOY / name, os.X_OK), name)
 
 

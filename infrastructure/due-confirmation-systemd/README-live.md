@@ -10,7 +10,7 @@ Installation, Shadow, Arm und Scheduler-Aktivierung sind getrennte Freigabegrenz
 
 ## Voraussetzungen und Provenienz
 
-Nur einen cleanen, gepushten und durch CI geprüften Commit verwenden. Das Image muss als lokale immutable `IMAGE_ID=sha256:<64-hex>` vorliegen. `SOURCE_REVISION`, OCI-Label `org.opencontainers.image.revision` und `/app/image-source-revision` müssen exakt denselben 40-stelligen Commit-SHA enthalten. Mapping und Provider-Environment werden als dedizierte root-owned Dateien vorbereitet; Secrets oder Adressen gehören nicht in Git oder Rollout-Evidence.
+Nur einen cleanen, gepushten und durch CI geprüften Commit verwenden. Das Image muss als lokale immutable `IMAGE_ID=sha256:<64-hex>` vorliegen. `SOURCE_REVISION`, OCI-Label `org.opencontainers.image.revision` und `/app/image-source-revision` müssen exakt denselben 40-stelligen Commit-SHA enthalten. Mapping und Provider-Environment werden als dedizierte root-owned Dateien vorbereitet; Secrets oder Adressen gehören nicht in Git oder Rollout-Evidence. `provider.env` darf exakt die erforderlichen Keys `VIKUNJA_URL`, `VIKUNJA_URL_SHA256`, `VIKUNJA_TOKEN`, `VIKUNJA_BOT_USER_ID`, `VIKUNJA_BOT_USERNAME_SHA256`, `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, `GMAIL_ACCOUNT`, `GMAIL_ACCOUNT_SHA256` und optional ausschließlich `HTTPS_PROXY`, `NO_PROXY` enthalten. Unbekannte, doppelte, lowercase oder zusätzliche Proxy-/TLS-/Loader-/Python-/Activation-Keys sind verboten. Der Runner reicht nur diese einzeln validierten Werte weiter und verwendet kein Docker-`--env-file`.
 
 ```bash
 SOURCE_REVISION='<40-hex exact reviewed SHA>'
@@ -20,7 +20,7 @@ sudo ./infrastructure/due-confirmation-systemd/install-live.sh \
   --source-revision "$SOURCE_REVISION" \
   --mapping /root/protected/due-confirmation-case-mapping.json \
   --provider-env /root/protected/due-confirmation-provider.env
-sudo ./infrastructure/due-confirmation-systemd/verify-live.sh
+sudo /usr/local/libexec/coop-due-confirmation-live/verify-live
 ```
 
 Die Installation setzt atomar:
@@ -31,7 +31,7 @@ KILL_SWITCH=true
 APPROVED_SHA=
 ```
 
-und entfernt `/etc/coop-due-confirmation-live/armed`. `due-confirmation-live.timer` muss danach `disabled` und `inactive` sein. Ein Reinstall überschreibt keine State-Dateien rekursiv, erhält den persistenten State und geht erneut fail-closed auf disarmed/kill=true.
+und entfernt `/etc/coop-due-confirmation-live/armed`. `due-confirmation-live.timer` muss danach `disabled` und `inactive` sein. Ein Reinstall überschreibt keine State-Dateien rekursiv, erhält den persistenten State und geht erneut fail-closed auf disarmed/kill=true. Der Installer schreibt atomar `release.sha256` für Runner, Validatoren, Verifier, Units und Runbook sowie getrennt `runtime-inputs.sha256` für Mapping und Provider-Datei. Der Verifier prüft diese Bytes vor jeder weiteren Freigabe.
 
 ## Staged Rollout: No-Catch-up, Baseline und zwei Shadows
 
@@ -69,9 +69,9 @@ chmod 0600 "$tmp"
 mv -f -- "$tmp" activation.env
 trap - EXIT
 install -o root -g root -m 0600 /dev/null armed'
-sudo ./infrastructure/due-confirmation-systemd/verify-live.sh --expect-armed
+sudo /usr/local/libexec/coop-due-confirmation-live/verify-live --expect-armed
 sudo systemctl enable --now due-confirmation-live.timer
-systemctl show due-confirmation-live.timer -p UnitFileState -p ActiveState -p NextElapseUSecRealtime
+sudo /usr/local/libexec/coop-due-confirmation-live/verify-live --expect-enabled
 ```
 
 Der Live-Befehl läuft nur, wenn der Marker existiert und die Aktivierung exakt `DUE_CONFIRMATION_ARMED=true`, `KILL_SWITCH=false`, `APPROVED_SHA=$SOURCE_REVISION` ist. Service und Runner prüfen diese Bedingungen. Der Timer läuft alle 30 Minuten, `Persistent=false`, `RandomizedDelaySec=0`; verpasste Läufe werden nicht nachgeholt.
@@ -96,7 +96,7 @@ mv -f -- "$tmp" activation.env
 trap - EXIT'
 sudo systemctl stop due-confirmation-live.service
 sudo systemctl reset-failed due-confirmation-live.service
-sudo ./infrastructure/due-confirmation-systemd/verify-live.sh
+sudo /usr/local/libexec/coop-due-confirmation-live/verify-live
 ```
 
 Vor erneutem Arm: Ursache im Repository beheben, neuen Exact-SHA-PR/CI/Image-Beleg erzeugen, reinstallieren, No-Catch-up-Baseline neu bewerten und wieder zwei Shadows ausführen. Niemals installierte Runner/Units ad hoc patchen und niemals den persistenten State als Rollback-Schritt löschen.
