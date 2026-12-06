@@ -1,0 +1,6 @@
+9731f1dac9fb9ef36b5fb96eb14b7dc055fa1e1c99c21fac77ccace718a4ae01  /usr/local/libexec/coop-due-confirmation-probe/gate
+91ce1336437b57ecc10165ee0cf787d11b5b481d5cd0584f4607e433a5a6ef8a  /usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle
+8d7d9178b99fe9c01d7fde28ab98b6a46cb268984e9d81c9238bb2679ff99756  /usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot
+b6689ba138adf7f512e1d4fd0315ff6938a7f6cd48605eb799657586f0283ecf  /usr/local/libexec/coop-due-confirmation-probe/exit_contract.py
+1f68426fe9374290acb984eaac8940f31abe8fc423091c275f5346fab52f4cb1  /usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service
+f5be796a63ce16c18539afff1e406d3fa4e19b79895c33f12f2e2ce519a2428c  /etc/sudoers.d/coop-due-confirmation-probe

@@ -1,0 +1,48 @@
+# Root-systemd-Probe-Gate (PR62)
+
+## Sicherheitsgrenze
+
+Dieses Gate ist ausschließlich für den exakten Due-Confirmation-Lifecycle-Probe gedacht. Es ist **kein** allgemeiner sudo-, systemctl- oder Root-Script-Runner.
+
+- Der Runner `gha-coop` darf per sudo genau den argumentlosen, root-owned Pfad `/usr/local/libexec/coop-due-confirmation-probe/gate` starten.
+- stdin enthält exakt drei geordnete, newline-terminierte lowercase-40-hex Felder: `commit`, `tree`, `manifest`.
+- Alle drei Werte müssen bytegenau der root-owned Policy entsprechen. Der Runner wählt weder Unit, Kommando, Pfad, Datei, Ziel noch Argument.
+- Das Gate attestiert vor jedem Lauf die SHA-256-, UID/GID- und Mode-Werte aller installierten Probe-Artefakte. Es öffnet weder Checkout noch Runner-Workspace.
+- Der Lifecycle-Probe verwendet nur intern erzeugte Unit-Namen, feste Properties, Lock, 60-s-Timeout und Cleanup. Seine Evidence enthält keine Secrets.
+- Weder Timer noch Produktdienst werden aktiviert, installiert oder armiert.
+
+## Platform-Owner-Bootstrap
+
+Der Bootstrap ist absichtlich **kein ausführbares Repository-Root-Script**. Ein Platform-Owner prüft einen sauberen, exakten Commit und kopiert nur die unten aufgeführten, bereits gehashten Bytes in root-owned Ziele. CI darf diesen Bootstrap nie ausführen.
+
+Vor Installation:
+
+1. Branch muss der PR62-Branch sein; Worktree muss sauber sein.
+2. `commit=$(git rev-parse HEAD)`, `tree=$(git rev-parse HEAD^{tree})` und `manifest=$(git rev-parse HEAD:infrastructure/due-confirmation-systemd/expected-root-systemd-probe.sha256)` müssen jeweils lowercase 40-hex sein.
+3. `infrastructure/due-confirmation-systemd/update-root-systemd-probe-manifest --check` muss als unprivilegierter Prüfprozess erfolgreich sein.
+4. Der Platform-Owner prüft `expected-root-systemd-probe.sha256` und kopiert ausschließlich diese Zuordnung:
+
+| Repository-Quelle | Root-owned Ziel | Mode |
+|---|---|---:|
+| `root-systemd-probe-gate` | `/usr/local/libexec/coop-due-confirmation-probe/gate` | `0555` |
+| `test-live-unit-lifecycle` | `/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle` | `0555` |
+| `cleanup-runtime-snapshot` | `/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot` | `0555` |
+| `apps/api/app/due_confirmation/exit_contract.py` | `/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py` | `0444` |
+| `due-confirmation-live.service` | `/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service` | `0444` |
+| `root-systemd-probe.sudoers` | `/etc/sudoers.d/coop-due-confirmation-probe` | `0440` |
+
+Die Zielverzeichnisse sind `root:root` und nicht group/other-writable. Quellen werden niemals aus dem Checkout als Root ausgeführt. Nach dem Kopieren prüft der Platform-Owner jede installierte SHA-256 gegen das committed Manifest und validiert die sudoers-Datei mit `visudo -c`.
+
+Die root-owned `/etc/coop-due-confirmation-probe/policy.json` hat Mode `0444`, Owner `0:0` und exakt dieses Schema (keine weiteren Keys):
+
+```json
+{"schema":1,"caller_uid":992,"commit":"<40hex>","tree":"<40hex>","manifest":"<40hex>","artifacts":{"/usr/local/libexec/coop-due-confirmation-probe/gate":"<64hex>","/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle":"<64hex>","/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot":"<64hex>","/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py":"<64hex>","/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service":"<64hex>"}}
+```
+
+`caller_uid` wird über `getent passwd gha-coop` numerisch ermittelt und muss ungleich 0 sein. Die Artifact-Hashes stammen von den **installierten** root-owned Bytes und müssen zugleich dem committed Manifest entsprechen. Policy wird über eine root-private temporäre Datei atomar publiziert; nicht im Checkout erzeugt oder von CI geschrieben.
+
+## CI-Aufruf und Rotation
+
+CI berechnet nur IDs aus seinem Checkout und sendet den kanonischen Request an den festen sudo-Pfad. Ein anderer Commit, Tree oder Manifest-Blob scheitert geschlossen. Nach jeder Änderung an Commit/Tree/Manifest oder Probe-Artefakten muss der Platform-Owner die Installation und Policy auf den neuen exakten SHA rotieren; eine alte Freigabe gilt nicht weiter.
+
+Negative Pflichtproben: Extra-Argument, zusätzliches/fehlendes/umgeordnetes stdin-Feld, uppercase/verkürzte ID, nicht allowlisteter SHA, Symlink, Mode-/Owner-/Hash-Drift, Parallelaufruf sowie PATH-/`PYTHONPATH`-/Loader-/Proxy-Umgebung. Alle müssen vor systemd-Ausführung scheitern.

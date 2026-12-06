@@ -4,6 +4,13 @@ set -Eeuo pipefail
 [[ "$EUID" -eq 0 ]] || { echo "root required" >&2; exit 77; }
 systemctl show --property=Version >/dev/null
 base="/var/lib/coop-due-confirmation-live-unit-probe.$$"
+asset_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+cleanup_source="$asset_dir/cleanup-runtime-snapshot"
+exit_contract_source="$asset_dir/exit_contract.py"
+production_service="$asset_dir/due-confirmation-live.service"
+if [[ ! -f "$exit_contract_source" ]]; then
+  exit_contract_source="$asset_dir/../../apps/api/app/due_confirmation/exit_contract.py"
+fi
 install -d -o root -g root -m 0700 "$base"
 cleanup_all() {
   status=$?
@@ -16,8 +23,8 @@ trap cleanup_all EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-cp -- "$(dirname "$0")/cleanup-runtime-snapshot" "$base/cleanup-runtime-snapshot"
-cp -- "$(dirname "$0")/../../apps/api/app/due_confirmation/exit_contract.py" "$base/exit_contract.py"
+cp -- "$cleanup_source" "$base/cleanup-runtime-snapshot"
+cp -- "$exit_contract_source" "$base/exit_contract.py"
 chmod 0555 "$base/cleanup-runtime-snapshot" "$base/exit_contract.py"
 cat >"$base/runner" <<'RUNNER'
 #!/usr/bin/env bash
@@ -92,7 +99,6 @@ properties=(
   --property=DevicePolicy=closed
   --property=SystemCallArchitectures=native
 )
-production_service="$(dirname "$0")/due-confirmation-live.service"
 for property in "${properties[@]}"; do
   directive="${property#--property=}"
   grep -Fqx -- "$directive" "$production_service" || {

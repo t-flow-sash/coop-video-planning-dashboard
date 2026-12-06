@@ -203,12 +203,51 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertTrue(probe.is_file())
         self.assertIn("exit_contract.py", probe.read_text())
         if os.geteuid() != 0:
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                self.fail("exact systemd sandbox probe requires the root CI runner")
-            self.skipTest("exact systemd sandbox probe requires root")
-        result = subprocess.run(
-            [str(probe)], cwd=ROOT, check=False, capture_output=True, text=True
-        )
+            if os.environ.get("GITHUB_ACTIONS") != "true":
+                self.skipTest("exact systemd sandbox probe requires root or the CI gate")
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            tree = subprocess.run(
+                ["git", "rev-parse", "HEAD^{tree}"],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            manifest = subprocess.run(
+                [
+                    "git",
+                    "rev-parse",
+                    "HEAD:infrastructure/due-confirmation-systemd/expected-root-systemd-probe.sha256",
+                ],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            request = f"commit={commit}\ntree={tree}\nmanifest={manifest}\n"
+            result = subprocess.run(
+                [
+                    "/usr/bin/sudo",
+                    "-n",
+                    "/usr/local/libexec/coop-due-confirmation-probe/gate",
+                ],
+                input=request,
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=75,
+            )
+        else:
+            result = subprocess.run(
+                [str(probe)], cwd=ROOT, check=False, capture_output=True, text=True
+            )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         evidence = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual(evidence["sandbox"], "exact")

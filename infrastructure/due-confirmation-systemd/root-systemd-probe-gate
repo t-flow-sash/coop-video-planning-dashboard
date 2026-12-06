@@ -1,0 +1,212 @@
+#!/usr/bin/python3 -I
+"""Narrow root gate for the PR62 exact systemd lifecycle probe.
+
+The sudo entry point accepts no arguments. The unprivileged caller may provide only
+one canonical commit/tree/manifest tuple on stdin; every value must equal the
+root-owned policy. No repository path or executable is ever opened by this gate.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+POLICY = Path("/etc/coop-due-confirmation-probe/policy.json")
+LOCK = Path("/run/lock/coop-due-confirmation-root-systemd-probe.lock")
+PROBE = Path("/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+REQUEST_KEYS = ("commit", "tree", "manifest")
+REQUIRED_ARTIFACTS = {
+    "/usr/local/libexec/coop-due-confirmation-probe/gate": 0o555,
+    "/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle": 0o555,
+    "/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot": 0o555,
+    "/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py": 0o444,
+    "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service": 0o444,
+}
+EXPECTED_STATUSES = {
+    "review": [2, "success"],
+    "failure": [1, "exit-code"],
+    "send_uncertain": [1, "exit-code"],
+    "mixed": [1, "exit-code"],
+    "other_nonzero": [42, "exit-code"],
+    "cleanup_after_zero": [1, "exit-code"],
+    "cleanup_after_review": [1, "exit-code"],
+    "sigint": [130, "exit-code"],
+    "sigterm": [143, "exit-code"],
+}
+
+
+def parse_request(raw: bytes) -> dict[str, str]:
+    if len(raw) > 256 or b"\x00" in raw:
+        raise ValueError("request is not canonical")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError("request is not ASCII") from error
+    lines = text.splitlines(keepends=True)
+    if len(lines) != 3 or any(not line.endswith("\n") for line in lines):
+        raise ValueError("request must contain exactly three newline-terminated fields")
+    result: dict[str, str] = {}
+    for expected, line in zip(REQUEST_KEYS, lines, strict=True):
+        prefix = f"{expected}="
+        if not line.startswith(prefix):
+            raise ValueError("request fields are not canonical")
+        value = line[len(prefix) : -1]
+        if HEX40.fullmatch(value) is None:
+            raise ValueError("request object ID is not lowercase 40-hex")
+        result[expected] = value
+    return result
+
+
+def validate_policy(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("policy must be an object")
+    expected_keys = {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}
+    if set(value) != expected_keys or value["schema"] != 1:
+        raise ValueError("policy keys or schema are invalid")
+    uid = value["caller_uid"]
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+        raise ValueError("caller_uid must be a non-root positive integer")
+    for key in REQUEST_KEYS:
+        if not isinstance(value[key], str) or HEX40.fullmatch(value[key]) is None:
+            raise ValueError(f"policy {key} is not lowercase 40-hex")
+    artifacts = value["artifacts"]
+    if not isinstance(artifacts, dict) or set(artifacts) != set(REQUIRED_ARTIFACTS):
+        raise ValueError("policy artifact inventory is not exact")
+    for digest in artifacts.values():
+        if not isinstance(digest, str) or HEX64.fullmatch(digest) is None:
+            raise ValueError("policy artifact hash is invalid")
+    return value
+
+
+def read_attested_file(
+    path: Path,
+    expected_uid: int,
+    label: str,
+    mode: int = 0o444,
+    expected_gid: int = 0,
+) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise PermissionError(f"{label} is not a regular file")
+        if metadata.st_uid != expected_uid or metadata.st_gid != expected_gid:
+            raise PermissionError(f"{label} owner is invalid")
+        if stat.S_IMODE(metadata.st_mode) != mode:
+            raise PermissionError(f"{label} mode is invalid")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 1_048_576:
+                raise ValueError(f"{label} is too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _read_stdin() -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(0, 257 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > 256:
+            raise ValueError("request is too large")
+        chunks.append(chunk)
+
+
+def _attest_runtime(policy: dict[str, Any]) -> None:
+    for name, mode in REQUIRED_ARTIFACTS.items():
+        data = read_attested_file(Path(name), 0, name, mode)
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != policy["artifacts"][name]:
+            raise PermissionError(f"artifact hash mismatch: {name}")
+
+
+def _run_probe() -> dict[str, Any]:
+    result = subprocess.run(
+        [
+            "/usr/bin/timeout",
+            "--signal=TERM",
+            "--kill-after=5",
+            "60",
+            str(PROBE),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=70,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"probe failed with status {result.returncode}")
+    lines = result.stdout.splitlines()
+    if not lines:
+        raise RuntimeError("probe emitted no evidence")
+    evidence = json.loads(lines[-1])
+    if evidence != {
+        "sandbox": "exact",
+        "snapshots_remaining": 0,
+        "statuses": EXPECTED_STATUSES,
+    }:
+        raise RuntimeError("probe evidence did not match the exact contract")
+    return evidence
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) != 1:
+            raise ValueError("arguments are forbidden")
+        if os.geteuid() != 0:
+            raise PermissionError("root execution is required")
+        request = parse_request(_read_stdin())
+        policy_bytes = read_attested_file(POLICY, 0, "policy", 0o444)
+        policy = validate_policy(json.loads(policy_bytes.decode("ascii")))
+        if os.getuid() != 0:
+            raise PermissionError("unexpected real UID")
+        sudo_uid_text = os.environ.get("SUDO_UID", "")
+        if not sudo_uid_text.isascii() or not sudo_uid_text.isdecimal():
+            raise PermissionError("missing canonical sudo caller UID")
+        caller_uid = int(sudo_uid_text)
+        if caller_uid != policy["caller_uid"] or pwd.getpwuid(caller_uid).pw_uid == 0:
+            raise PermissionError("caller is not allowlisted")
+        if request != {key: policy[key] for key in REQUEST_KEYS}:
+            raise PermissionError("requested tuple is not allowlisted")
+        _attest_runtime(policy)
+        lock_descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            lock_metadata = os.fstat(lock_descriptor)
+            if lock_metadata.st_uid != 0 or stat.S_IMODE(lock_metadata.st_mode) != 0o600:
+                raise PermissionError("lock metadata is invalid")
+            fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            evidence = _run_probe()
+        finally:
+            os.close(lock_descriptor)
+        output = {**request, **evidence}
+        print(json.dumps(output, sort_keys=True, separators=(",", ":")))
+        return 0
+    except (OSError, ValueError, PermissionError, RuntimeError, json.JSONDecodeError) as error:
+        print(f"root-systemd-probe-gate: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
