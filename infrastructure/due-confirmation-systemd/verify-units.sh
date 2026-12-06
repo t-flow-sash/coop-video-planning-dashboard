@@ -25,4 +25,4 @@ systemd-analyze verify --root="$tmp" \
   due-confirmation-live.service due-confirmation-live.timer
 # Keep all executable runtime artifacts in the syntax/static-check surface.
 bash -n "$base/run-live"
-bash -n "$base/validate-provider-env" "$base/verify-installation"
+bash -n "$base/validate-provider-env" "$base/verify-installation" "$base/verify-runtime-snapshot"

@@ -88,5 +88,15 @@ if [[ "$mode" == live ]]; then
 else
   [[ ! -e "$config/armed" ]] || exit 1
 fi
+snapshot_hash_files=(runtime-inputs.sha256 image.env provider.env case-mapping.json)
+if [[ "$mode" == live ]]; then snapshot_hash_files+=(activation.env armed); fi
+(
+  cd "$snapshot"
+  sha256sum -- "${snapshot_hash_files[@]}" > snapshot.sha256
+)
+while IFS= read -r -d '' sealed_file; do
+  chmod 0444 "$sealed_file"
+done < <(find "$snapshot" -maxdepth 1 -type f -print0)
+chmod 0555 "$snapshot"
 trap - EXIT INT TERM
 printf '%s\n' "$snapshot"

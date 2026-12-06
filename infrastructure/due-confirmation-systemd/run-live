@@ -22,6 +22,7 @@ flock -n 9 || { echo '{"ok":false,"error":"already_running"}'; exit 75; }
 snapshot="$(/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot \
   "$mode" "$config" "$runtime")"
 [[ "$snapshot" == "$runtime"/snapshot.* && -d "$snapshot" && ! -L "$snapshot" ]] || exit 1
+/usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot "$mode" "$snapshot"
 metadata="$snapshot/image.env"
 provider="$snapshot/provider.env"
 mapping="$snapshot/case-mapping.json"
@@ -100,6 +101,7 @@ common=(docker run --rm --cidfile "$cidfile"
   "${provider_env[@]}"
   --mount "type=bind,src=$mapping,dst=/config/case-mapping.json,readonly"
   --mount "type=bind,src=$state,dst=/state")
+/usr/local/libexec/coop-due-confirmation-live/verify-runtime-snapshot "$mode" "$snapshot"
 if [[ "$mode" == live ]]; then
   "${common[@]}" \
     -e DUE_CONFIRMATION_ARMED=true \

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode="${1:-}"
+snapshot="${2:-}"
+(($# == 2)) || { echo "Usage: $0 baseline|shadow|live SNAPSHOT" >&2; exit 64; }
+[[ "$mode" == baseline || "$mode" == shadow || "$mode" == live ]] || exit 64
+[[ "$snapshot" == /* && -d "$snapshot" && ! -L "$snapshot" ]] || exit 1
+expected_uid="$EUID"
+expected_gid="$(id -g)"
+[[ "$(stat -c '%u:%g %a' -- "$snapshot")" == "$expected_uid:$expected_gid 555" ]] || exit 1
+
+expected_inventory=(case-mapping.json image.env provider.env runtime-inputs.sha256 snapshot.sha256)
+expected_hash_paths=(runtime-inputs.sha256 image.env provider.env case-mapping.json)
+if [[ "$mode" == live ]]; then
+  expected_inventory=(activation.env armed "${expected_inventory[@]}")
+  expected_hash_paths+=(activation.env armed)
+fi
+mapfile -t actual_inventory < <(find "$snapshot" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+mapfile -t sorted_expected < <(printf '%s\n' "${expected_inventory[@]}" | LC_ALL=C sort)
+[[ "${#actual_inventory[@]}" -eq "${#sorted_expected[@]}" ]] || exit 1
+for index in "${!sorted_expected[@]}"; do
+  [[ "${actual_inventory[$index]}" == "${sorted_expected[$index]}" ]] || exit 1
+done
+for name in "${expected_inventory[@]}"; do
+  target="$snapshot/$name"
+  [[ -f "$target" && ! -L "$target" ]] || exit 1
+  [[ "$(stat -c '%u:%g %a' -- "$target")" == "$expected_uid:$expected_gid 444" ]] || exit 1
+done
+
+seal_paths=()
+while read -r hash relative extra; do
+  [[ -z "$extra" && "$hash" =~ ^[0-9a-f]{64}$ && "$relative" != /* && "$relative" != *..* ]] || exit 1
+  seal_paths+=("$relative")
+done < "$snapshot/snapshot.sha256"
+[[ "${#seal_paths[@]}" -eq "${#expected_hash_paths[@]}" ]] || exit 1
+for index in "${!expected_hash_paths[@]}"; do
+  [[ "${seal_paths[$index]}" == "${expected_hash_paths[$index]}" ]] || exit 1
+done
+(
+  cd "$snapshot"
+  sha256sum --strict --check snapshot.sha256
+)
+
+runtime_expected_paths=(
+  etc/coop-due-confirmation-live/case-mapping.json
+  etc/coop-due-confirmation-live/provider.env
+  etc/coop-due-confirmation-live/image.env
+)
+runtime_index=0
+while read -r expected_hash relative extra; do
+  [[ -z "$extra" && "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  [[ "$runtime_index" -lt "${#runtime_expected_paths[@]}" ]] || exit 1
+  [[ "$relative" == "${runtime_expected_paths[$runtime_index]}" ]] || exit 1
+  name="${relative##*/}"
+  actual_hash="$(sha256sum -- "$snapshot/$name")"
+  [[ "${actual_hash%% *}" == "$expected_hash" ]] || exit 1
+  ((runtime_index += 1))
+done < "$snapshot/runtime-inputs.sha256"
+[[ "$runtime_index" -eq "${#runtime_expected_paths[@]}" ]] || exit 1
+
+"$(dirname "$0")/validate-provider-env" "$snapshot/provider.env"
+image_id=""
+source_revision=""
+declare -A metadata_seen=()
+while IFS='=' read -r key value; do
+  case "$key" in
+    IMAGE_ID) image_id="$value" ;;
+    SOURCE_REVISION) source_revision="$value" ;;
+    *) exit 1 ;;
+  esac
+  [[ -z "${metadata_seen[$key]+x}" ]] || exit 1
+  metadata_seen[$key]=1
+done < "$snapshot/image.env"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+[[ "${#metadata_seen[@]}" -eq 2 ]]
+if [[ "$mode" == live ]]; then
+  "$(dirname "$0")/validate-activation" live "$snapshot" "$source_revision" "$(dirname "$snapshot")"
+else
+  [[ ! -e "$snapshot/activation.env" && ! -e "$snapshot/armed" ]]
+fi
