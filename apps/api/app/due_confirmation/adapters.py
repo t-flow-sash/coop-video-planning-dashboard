@@ -9,7 +9,7 @@ import json
 import os
 import re
 import urllib.parse
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -178,7 +178,7 @@ class LiveReadSource:
             or not all(isinstance(item, dict) for item in raw["items"])
         ):
             raise ValueError("vikunja_collection_invalid")
-        return raw["items"]
+        return cast(list[dict[str, Any]], raw["items"])
 
     def _task_raw(self, task_id: int) -> dict[str, Any]:
         raw = self._get_json(f"/tasks/{task_id}")
