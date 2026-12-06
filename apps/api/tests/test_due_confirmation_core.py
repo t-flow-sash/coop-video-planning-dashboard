@@ -79,7 +79,7 @@ def test_first_observation_is_baseline_without_event(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "state.sqlite3") as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
         transition_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info('transitions')")
         }
@@ -148,6 +148,33 @@ def test_unversioned_existing_sqlite_is_rejected(tmp_path: Path) -> None:
         connection.execute("CREATE TABLE legacy(value TEXT)")
 
     with pytest.raises(ValueError, match="state_schema_version_invalid"):
+        StateStore(state)
+
+
+def test_empty_v5_ledger_migrates_to_activity_watermark_schema(tmp_path: Path) -> None:
+    state = tmp_path / "state.sqlite3"
+    StateStore(state)
+    with sqlite3.connect(state) as connection:
+        connection.execute("ALTER TABLE observations DROP COLUMN activity_fingerprint")
+        connection.execute("PRAGMA user_version=5")
+
+    StateStore(state)
+
+    with sqlite3.connect(state) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(observations)")}
+    assert "activity_fingerprint" in columns
+
+
+def test_nonempty_v5_ledger_requires_explicit_rebaseline_migration(tmp_path: Path) -> None:
+    state = tmp_path / "state.sqlite3"
+    store = StateStore(state)
+    store.observe(mapping(), observation())
+    with sqlite3.connect(state) as connection:
+        connection.execute("ALTER TABLE observations DROP COLUMN activity_fingerprint")
+        connection.execute("PRAGMA user_version=5")
+
+    with pytest.raises(ValueError, match="state_schema_migration_requires_empty"):
         StateStore(state)
 
 

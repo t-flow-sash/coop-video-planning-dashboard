@@ -109,6 +109,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn("dst=/state", runner)
         self.assertIn("python -m app.due_confirmation.cli live", runner)
         self.assertIn("python -m app.due_confirmation.cli shadow", runner)
+        self.assertIn("python -m app.due_confirmation.cli baseline", runner)
         self.assertNotIn("--env-file", runner)
         self.assertIn('provider_env+=(--env "$key=$value")', runner)
 

@@ -17,7 +17,7 @@ from app.due_confirmation.core import (
     evaluate_thread,
     thread_evidence_digest,
 )
-from app.due_confirmation.worker import LiveWorker, ShadowWorker, load_mappings
+from app.due_confirmation.worker import BaselineWorker, LiveWorker, ShadowWorker, load_mappings
 
 pytestmark = pytest.mark.no_db
 
@@ -62,6 +62,38 @@ class Source:
 
     def append_comment(self, task_id: int, comment: str, event_key: str) -> None:
         self.comments.append((task_id, comment, event_key))
+
+
+class MutableApprovalSource(Source):
+    def __init__(self) -> None:
+        super().__init__()
+        self.approval_comment_id: int | None = None
+        self.approval_author_user_id: int | None = None
+        self.approval_fingerprint = ""
+
+    def task(self, task_id: int) -> DueObservation:
+        approved = (
+            self.approval_comment_id is not None
+            and self.approval_author_user_id == 1
+            and bool(self.approval_fingerprint)
+        )
+        return DueObservation(
+            task_id,
+            self.due,
+            self.revision,
+            "",
+            "human" if approved else "unknown",
+            101,
+            approved,
+            self.approval_comment_id,
+            self.approval_author_user_id,
+            self.approval_fingerprint,
+        )
+
+    def approve(self, comment_id: int, author_user_id: int = 1) -> None:
+        self.approval_comment_id = comment_id
+        self.approval_author_user_id = author_user_id
+        self.approval_fingerprint = f"approval-{comment_id}-{author_user_id}"
 
 
 class DueClearedImmediatelyBeforeDispatchSource(Source):
@@ -870,4 +902,117 @@ def test_shadow_baseline_and_candidate_are_redacted_without_send_capability(tmp_
     assert "body" not in candidate[0]
     assert "recipient" not in candidate[0]
     assert not hasattr(worker, "send")
+    assert store.count("outbox") == 0
+
+
+def test_baseline_without_approval_seeds_watermark_without_work(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = MutableApprovalSource()
+
+    result = BaselineWorker(store, source).run(mappings)
+
+    assert result[0]["state"] == "DATE_OBSERVED"
+    assert result[0]["reason"] == "baseline_created"
+    assert source.identity_checks == 1
+    with sqlite3.connect(store.path) as connection:
+        watermark = connection.execute(
+            "SELECT source_task_id, due_at, revision, mapping_fingerprint, muted, "
+            "activity_fingerprint FROM observations"
+        ).fetchone()
+    assert watermark is not None
+    assert watermark[:3] == (202, "2026-03-10", "r1")
+    assert watermark[3]
+    assert watermark[4:] == (0, "fixture-active")
+    assert store.count("observations") == 1
+    assert store.count("transitions") == 0
+    assert store.count("outbox") == 0
+
+
+def test_baseline_rerun_refreshes_current_send_free_watermarks(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = MutableApprovalSource()
+    BaselineWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-12", "r3"
+
+    result = BaselineWorker(store, source).run(mappings)
+
+    assert result[0]["state"] == "DATE_OBSERVED"
+    assert result[0]["reason"] == "baseline_refreshed"
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute(
+            "SELECT due_at, revision FROM observations WHERE case_id='case-1'"
+        ).fetchone() == ("2026-03-12", "r3")
+    assert store.count("transitions") == 0
+    assert store.count("outbox") == 0
+
+
+def test_baseline_ignores_preexisting_approval_identity_and_fingerprint(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = MutableApprovalSource()
+    source.approve(41)
+
+    BaselineWorker(store, source).run(mappings)
+
+    with sqlite3.connect(store.path) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(observations)")}
+    assert "approval_comment_id" not in columns
+    assert "approval_author_user_id" not in columns
+    assert "approval_fingerprint" not in columns
+    assert store.count("transitions") == 0
+    assert store.count("outbox") == 0
+
+
+def test_bot_approval_is_never_accepted_after_baseline(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = MutableApprovalSource()
+    BaselineWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    source.approve(42, author_user_id=2)
+
+    result = ShadowWorker(store, source).run(mappings)
+
+    assert result[0]["state"] == "REVIEW_REQUIRED"
+    assert result[0]["reason"] == "approval_actor_invalid"
+    assert store.count("transitions") == 0
+    assert store.count("outbox") == 0
+
+
+def test_approval_added_after_baseline_without_due_change_does_not_catch_up(
+    tmp_path: Path,
+) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = MutableApprovalSource()
+    BaselineWorker(store, source).run(mappings)
+    source.approve(43)
+
+    result = ShadowWorker(store, source).run(mappings)
+
+    assert result[0]["state"] == "NOOP"
+    assert result[0]["reason"] == "unchanged"
+    assert store.count("transitions") == 0
+    assert store.count("outbox") == 0
+
+
+def test_post_baseline_due_change_with_new_human_approval_is_eligible(tmp_path: Path) -> None:
+    mappings = load_mappings(mapping_file(tmp_path / "mapping.json"))
+    store = StateStore(tmp_path / "state.sqlite3")
+    source = MutableApprovalSource()
+    BaselineWorker(store, source).run(mappings)
+    source.due, source.revision = "2026-03-11", "r2"
+    source.approve(44)
+
+    result = ShadowWorker(store, source).run(mappings)
+
+    assert result[0]["state"] == "SEND_READY_INITIAL"
+    pending = store.pending_work("case-1")
+    assert pending is not None
+    assert pending.approval_comment_id == 44
+    assert pending.approval_author_user_id == 1
+    assert pending.approval_fingerprint == "approval-44-1"
+    assert store.count("transitions") == 1
     assert store.count("outbox") == 0

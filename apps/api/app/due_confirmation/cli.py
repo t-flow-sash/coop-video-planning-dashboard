@@ -15,7 +15,7 @@ from app.due_confirmation.core import (
     StateStore,
     ThreadMessage,
 )
-from app.due_confirmation.worker import ShadowWorker, load_mappings
+from app.due_confirmation.worker import BaselineWorker, ShadowWorker, load_mappings
 
 SAFE_ERROR_CODES = {
     "fixture_forbidden_in_live",
@@ -55,7 +55,7 @@ class FixtureSource:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.due_confirmation.cli")
-    parser.add_argument("command", choices=("shadow", "live"))
+    parser.add_argument("command", choices=("baseline", "shadow", "live"))
     parser.add_argument("--mapping", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--fixture", type=Path)
@@ -63,14 +63,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         mappings = load_mappings(arguments.mapping)
         store = StateStore(arguments.state)
-        if arguments.command == "shadow":
+        if arguments.command in {"baseline", "shadow"}:
             if arguments.fixture:
                 source: Any = FixtureSource(arguments.fixture)
             else:
                 from app.due_confirmation.adapters import LiveReadSource
 
                 source = LiveReadSource()
-            report = ShadowWorker(store, source).run(mappings)
+            worker = (
+                BaselineWorker(store, source)
+                if arguments.command == "baseline"
+                else ShadowWorker(store, source)
+            )
+            report = worker.run(mappings)
         else:
             if arguments.fixture:
                 raise ValueError("fixture_forbidden_in_live")

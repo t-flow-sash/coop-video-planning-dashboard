@@ -37,7 +37,7 @@ und entfernt `/etc/coop-due-confirmation-live/armed`. `due-confirmation-live.tim
 
 **No-Catch-up** bedeutet: Alle beim initialen Baseline-Lauf bereits vorhandenen Due Dates, Gmail-Ereignisse, Kommentare und Freigaben werden nur als gesehen persistiert. Sie dürfen nach Arm nicht nachträglich gesendet werden. Auch Unmute muss neu baselinen statt alte Kandidaten nachzuholen.
 
-Baseline und Shadows verwenden exakt dasselbe produktive Mapping, Provider-Environment, Image, State-Verzeichnis und denselben Lock wie Live. Sie verwenden aber ausschließlich den CLI-`shadow`-Pfad; `delivery.py` und der Gmail-Send werden dabei nicht importiert.
+Baseline und Shadows verwenden exakt dasselbe produktive Mapping, Provider-Environment, Image, State-Verzeichnis und denselben Lock wie Live. Baseline verwendet den dedizierten send-freien CLI-`baseline`-Pfad, Shadows den CLI-`shadow`-Pfad; `delivery.py` und der Gmail-Send werden dabei nicht importiert. Die Baseline persistiert Due/Revision, Source, Mapping, Mute und Aktivitäts-Fingerprint auch ohne Approval, übernimmt dabei aber ausdrücklich keine Kommentar-ID, Autor-ID oder Approval-Fingerprint.
 
 ```bash
 sudo /usr/local/libexec/coop-due-confirmation-live/run baseline
