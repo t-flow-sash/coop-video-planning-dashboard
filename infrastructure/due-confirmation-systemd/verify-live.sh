@@ -13,7 +13,13 @@ config=/etc/coop-due-confirmation-live
 runtime=/run/coop-due-confirmation-live
 install -d -o root -g root -m 0700 "$runtime"
 /usr/local/libexec/coop-due-confirmation-live/verify-installation /
-/usr/local/libexec/coop-due-confirmation-live/validate-provider-env "$config/provider.env"
+snapshot_mode=shadow
+[[ "$expectation" == disarmed ]] || snapshot_mode=live
+snapshot="$(/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot \
+  "$snapshot_mode" "$config" "$runtime")"
+cleanup() { rm -rf -- "$snapshot"; }
+trap cleanup EXIT INT TERM
+
 image_id=""
 source_revision=""
 declare -A metadata_seen=()
@@ -25,22 +31,18 @@ while IFS='=' read -r key value; do
   [[ -z "${metadata_seen[$key]+x}" ]] || exit 1
   metadata_seen[$key]=1
   if [[ "$key" == IMAGE_ID ]]; then image_id="$value"; else source_revision="$value"; fi
-done < "$config/image.env"
+done < "$snapshot/image.env"
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ && "$source_revision" =~ ^[0-9a-f]{40}$ ]]
 [[ "$(docker image inspect --format '{{.Id}}' "$image_id")" == "$image_id" ]]
 [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$source_revision" ]]
 [[ "$(docker run --rm --network none --read-only --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
 systemd-analyze verify /etc/systemd/system/due-confirmation-live.service /etc/systemd/system/due-confirmation-live.timer
 if [[ "$expectation" == disarmed ]]; then
-  /usr/local/libexec/coop-due-confirmation-live/validate-activation shadow "$config" "$source_revision" "$runtime"
   /usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state disarmed \
     "$(systemctl show --property=UnitFileState --value due-confirmation-live.timer)" \
     "$(systemctl show --property=ActiveState --value due-confirmation-live.timer)" \
     "$(systemctl show --property=ActiveState --value due-confirmation-live.service)" \
     "$(systemctl show --property=Result --value due-confirmation-live.service)"
-else
-  /usr/local/libexec/coop-due-confirmation-live/validate-activation live "$config" "$source_revision" "$runtime"
-  [[ "$(stat -c '%u:%g %a' "$config/armed")" == "0:0 600" ]]
 fi
 if [[ "$expectation" == enabled ]]; then
   /usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state enabled \

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode="${1:-}"
+config="${2:-}"
+runtime="${3:-}"
+(($# == 3)) || { echo "Usage: $0 baseline|shadow|live CONFIG RUNTIME" >&2; exit 64; }
+[[ "$mode" == baseline || "$mode" == shadow || "$mode" == live ]] || exit 64
+[[ -d "$config" && ! -L "$config" ]] || exit 1
+expected_uid="$EUID"
+expected_gid="$(id -g)"
+[[ "$(stat -c '%u:%g %a' -- "$config")" == "$expected_uid:$expected_gid 700" ]] || exit 1
+install -d -o "$expected_uid" -g "$expected_gid" -m 0700 "$runtime"
+snapshot="$(mktemp -d "$runtime/snapshot.XXXXXX")"
+cleanup_snapshot() { rm -rf -- "$snapshot"; }
+trap cleanup_snapshot EXIT INT TERM
+
+assert_source() {
+  local name="$1" mode_expected="$2" source
+  source="$config/$name"
+  [[ -f "$source" && ! -L "$source" ]] || exit 1
+  [[ "$(stat -c '%u:%g %a' -- "$source")" == "$expected_uid:$expected_gid $mode_expected" ]] || exit 1
+}
+copy_private() {
+  local name="$1"
+  assert_source "$name" 600
+  cp --no-dereference --preserve=mode,ownership -- "$config/$name" "$snapshot/$name"
+  [[ -f "$snapshot/$name" && ! -L "$snapshot/$name" ]] || exit 1
+  [[ "$(stat -c '%u:%g %a' -- "$snapshot/$name")" == "$expected_uid:$expected_gid 600" ]] || exit 1
+}
+expected_hash() {
+  local relative="$1" manifest="$snapshot/runtime-inputs.sha256" hash path extra
+  hash=""
+  while read -r hash_candidate path extra; do
+    [[ -z "$extra" && "$hash_candidate" =~ ^[0-9a-f]{64}$ ]] || exit 1
+    if [[ "$path" == "$relative" ]]; then
+      [[ -z "$hash" ]] || exit 1
+      hash="$hash_candidate"
+    fi
+  done < "$manifest"
+  [[ -n "$hash" ]] || exit 1
+  printf '%s' "$hash"
+}
+verify_snapshot_hash() {
+  local name="$1" relative="$2" expected actual
+  expected="$(expected_hash "$relative")"
+  actual="$(sha256sum -- "$snapshot/$name")"
+  actual="${actual%% *}"
+  [[ "$actual" == "$expected" ]] || exit 1
+}
+
+copy_private runtime-inputs.sha256
+runtime_paths=()
+while read -r runtime_hash runtime_path runtime_extra; do
+  [[ -z "$runtime_extra" && "$runtime_hash" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  runtime_paths+=("$runtime_path")
+done < "$snapshot/runtime-inputs.sha256"
+expected_runtime_paths=(
+  etc/coop-due-confirmation-live/case-mapping.json
+  etc/coop-due-confirmation-live/provider.env
+  etc/coop-due-confirmation-live/image.env
+)
+[[ "${#runtime_paths[@]}" -eq "${#expected_runtime_paths[@]}" ]] || exit 1
+for index in "${!expected_runtime_paths[@]}"; do
+  [[ "${runtime_paths[$index]}" == "${expected_runtime_paths[$index]}" ]] || exit 1
+done
+copy_private image.env
+copy_private provider.env
+copy_private case-mapping.json
+verify_snapshot_hash image.env etc/coop-due-confirmation-live/image.env
+verify_snapshot_hash provider.env etc/coop-due-confirmation-live/provider.env
+verify_snapshot_hash case-mapping.json etc/coop-due-confirmation-live/case-mapping.json
+chmod 0444 "$snapshot/case-mapping.json"
+
+"$(dirname "$0")/validate-provider-env" "$snapshot/provider.env"
+source_revision=""
+while IFS='=' read -r key value; do
+  case "$key" in
+    IMAGE_ID) [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1 ;;
+    SOURCE_REVISION) source_revision="$value" ;;
+    *) exit 1 ;;
+  esac
+done < "$snapshot/image.env"
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
+if [[ "$mode" == live ]]; then
+  copy_private activation.env
+  copy_private armed
+  "$(dirname "$0")/validate-activation" live "$snapshot" "$source_revision" "$runtime"
+else
+  [[ ! -e "$config/armed" ]] || exit 1
+fi
+trap - EXIT INT TERM
+printf '%s\n' "$snapshot"

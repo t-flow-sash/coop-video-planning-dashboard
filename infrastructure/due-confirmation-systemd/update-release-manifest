@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Deterministically update/check the reviewed static release manifest."""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+MANIFEST = BASE / "expected-release.sha256"
+ARTIFACTS = (
+    ("run-live", "usr/local/libexec/coop-due-confirmation-live/run"),
+    ("prepare-runtime-snapshot", "usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot"),
+    ("validate-live-activation", "usr/local/libexec/coop-due-confirmation-live/validate-activation"),
+    ("validate-provider-env", "usr/local/libexec/coop-due-confirmation-live/validate-provider-env"),
+    ("verify-installation", "usr/local/libexec/coop-due-confirmation-live/verify-installation"),
+    ("verify-live-unit-state", "usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state"),
+    ("verify-live.sh", "usr/local/libexec/coop-due-confirmation-live/verify-live"),
+    ("README-live.md", "usr/local/share/doc/coop-due-confirmation-live/README.md"),
+    ("due-confirmation-live.service", "etc/systemd/system/due-confirmation-live.service"),
+    ("due-confirmation-live.timer", "etc/systemd/system/due-confirmation-live.timer"),
+)
+
+
+def expected() -> bytes:
+    lines = []
+    for source, destination in ARTIFACTS:
+        digest = hashlib.sha256((BASE / source).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {destination}\n")
+    return "".join(lines).encode()
+
+
+def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "--check":
+        if not MANIFEST.is_file() or MANIFEST.read_bytes() != expected():
+            print("expected-release.sha256 is stale; run update-release-manifest", file=sys.stderr)
+            return 1
+        return 0
+    if len(sys.argv) != 1:
+        print(f"Usage: {sys.argv[0]} [--check]", file=sys.stderr)
+        return 64
+    temporary = MANIFEST.with_suffix(".sha256.tmp")
+    temporary.write_bytes(expected())
+    temporary.replace(MANIFEST)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

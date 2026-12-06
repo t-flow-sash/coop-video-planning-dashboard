@@ -10,55 +10,22 @@ config=/etc/coop-due-confirmation-live
 runtime_state=/var/lib/coop-due-confirmation-live
 state="$runtime_state/state"
 runtime=/run/coop-due-confirmation-live
-metadata="$config/image.env"
-activation="$config/activation.env"
-provider="$config/provider.env"
-mapping="$config/case-mapping.json"
 install -d -o root -g root -m 0700 "$runtime" "$runtime/docker-config"
 export DOCKER_CONFIG="$runtime/docker-config"
-
-image_id=""
-source_revision=""
-while IFS='=' read -r key value; do
-  case "$key" in
-    IMAGE_ID) image_id="$value" ;;
-    SOURCE_REVISION) source_revision="$value" ;;
-    ""|'#'*) ;;
-    *) echo '{"ok":false,"error":"image_metadata_invalid"}'; exit 1 ;;
-  esac
-done < "$metadata"
-[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-[[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
-[[ "$(docker image inspect --format '{{.Id}}' "$image_id")" == "$image_id" ]]
-[[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$source_revision" ]]
-[[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
 
 exec 9>"$runtime/run.lock"
 flock -n 9 || { echo '{"ok":false,"error":"already_running"}'; exit 75; }
 
-armed=""
-kill_switch=""
-approved_sha=""
-while IFS='=' read -r key value; do
-  case "$key" in
-    DUE_CONFIRMATION_ARMED) armed="$value" ;;
-    KILL_SWITCH) kill_switch="$value" ;;
-    APPROVED_SHA) approved_sha="$value" ;;
-    ""|'#'*) ;;
-    *) echo '{"ok":false,"error":"activation_configuration_invalid"}'; exit 1 ;;
-  esac
-done < "$activation"
-
-if [[ "$mode" == live ]]; then
-  [[ -f "$config/armed" ]]
-  [[ "$armed" == true ]]
-  [[ "$kill_switch" == false ]]
-  [[ "$approved_sha" == "$source_revision" ]]
-else
-  [[ ! -e "$config/armed" ]]
-fi
-/usr/local/libexec/coop-due-confirmation-live/validate-activation \
-  "$mode" "$config" "$source_revision" "$runtime"
+# This gate is deliberately inside the run lock and immediately before the
+# immutable runtime snapshot used by this invocation.
+/usr/local/libexec/coop-due-confirmation-live/verify-installation /
+snapshot="$(/usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot \
+  "$mode" "$config" "$runtime")"
+[[ "$snapshot" == "$runtime"/snapshot.* && -d "$snapshot" && ! -L "$snapshot" ]] || exit 1
+metadata="$snapshot/image.env"
+provider="$snapshot/provider.env"
+mapping="$snapshot/case-mapping.json"
+activation="$snapshot/activation.env"
 
 ciddir="$(mktemp -d "$runtime/container.XXXXXX")"
 cidfile="$ciddir/cid"
@@ -70,12 +37,48 @@ cleanup() {
   if [[ "$owned_cid" =~ ^[0-9a-f]{12,64}$ ]]; then
     docker rm -f "$owned_cid" >/dev/null 2>&1 || true
   fi
-  rm -rf -- "$ciddir"
+  rm -rf -- "$ciddir" "$snapshot"
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+image_id=""
+source_revision=""
+declare -A metadata_seen=()
+while IFS='=' read -r key value; do
+  case "$key" in
+    IMAGE_ID|SOURCE_REVISION) ;;
+    *) echo '{"ok":false,"error":"image_metadata_invalid"}'; exit 1 ;;
+  esac
+  [[ -z "${metadata_seen[$key]+x}" ]] || exit 1
+  metadata_seen[$key]=1
+  if [[ "$key" == IMAGE_ID ]]; then image_id="$value"; else source_revision="$value"; fi
+done < "$metadata"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+[[ "$(docker image inspect --format '{{.Id}}' "$image_id")" == "$image_id" ]]
+[[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$source_revision" ]]
+[[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
+
+approved_sha=""
+if [[ "$mode" == live ]]; then
+  armed=""
+  kill_switch=""
+  while IFS='=' read -r key value; do
+    case "$key" in
+      DUE_CONFIRMATION_ARMED) armed="$value" ;;
+      KILL_SWITCH) kill_switch="$value" ;;
+      APPROVED_SHA) approved_sha="$value" ;;
+      *) echo '{"ok":false,"error":"activation_configuration_invalid"}'; exit 1 ;;
+    esac
+  done < "$activation"
+  [[ -f "$snapshot/armed" ]]
+  [[ "$armed" == true ]]
+  [[ "$kill_switch" == false ]]
+  [[ "$approved_sha" == "$source_revision" ]]
+fi
 
 /usr/local/libexec/coop-due-confirmation-live/validate-provider-env "$provider"
 provider_env=()

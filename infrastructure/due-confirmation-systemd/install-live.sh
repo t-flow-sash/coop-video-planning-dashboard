@@ -20,6 +20,34 @@ done
 [[ -f "$mapping" && ! -L "$mapping" && -f "$provider_env" && ! -L "$provider_env" ]] || { usage; exit 64; }
 base="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 "$base/validate-provider-env" "$provider_env"
+expected_manifest="$base/expected-release.sha256"
+[[ -f "$expected_manifest" && ! -L "$expected_manifest" ]] || { echo "reviewed release manifest missing" >&2; exit 1; }
+expected_source() {
+  case "$1" in
+    usr/local/libexec/coop-due-confirmation-live/run) printf '%s/run-live' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot) printf '%s/prepare-runtime-snapshot' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/validate-activation) printf '%s/validate-live-activation' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/validate-provider-env) printf '%s/validate-provider-env' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/verify-installation) printf '%s/verify-installation' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state) printf '%s/verify-live-unit-state' "$base" ;;
+    usr/local/libexec/coop-due-confirmation-live/verify-live) printf '%s/verify-live.sh' "$base" ;;
+    usr/local/share/doc/coop-due-confirmation-live/README.md) printf '%s/README-live.md' "$base" ;;
+    etc/systemd/system/due-confirmation-live.service) printf '%s/due-confirmation-live.service' "$base" ;;
+    etc/systemd/system/due-confirmation-live.timer) printf '%s/due-confirmation-live.timer' "$base" ;;
+    *) return 1 ;;
+  esac
+}
+declare -A release_seen=()
+release_count=0
+while read -r expected_hash destination extra; do
+  [[ -z "$extra" && "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "reviewed release manifest invalid" >&2; exit 1; }
+  source_file="$(expected_source "$destination")" || { echo "reviewed release manifest path invalid" >&2; exit 1; }
+  [[ -z "${release_seen[$destination]+x}" ]] || { echo "reviewed release manifest duplicate" >&2; exit 1; }
+  [[ "$(sha256sum -- "$source_file")" == "$expected_hash  $source_file" ]] || { echo "source artifact does not match reviewed release manifest: $destination" >&2; exit 1; }
+  release_seen[$destination]=1
+  ((release_count += 1))
+done < "$expected_manifest"
+[[ "$release_count" -eq 10 ]] || { echo "reviewed release manifest incomplete" >&2; exit 1; }
 root="$(realpath -e -- "$root")"
 if [[ "$root" != / ]] && [[ -n "$(find "$root" -type l -print -quit)" ]]; then
   echo "sandbox root must not contain symlinks" >&2
@@ -76,6 +104,7 @@ mv -f -- "$(path /etc/coop-due-confirmation-live/image.env.tmp)" "$(path /etc/co
 mv -f -- "$(path /etc/coop-due-confirmation-live/activation.env.tmp)" "$(path /etc/coop-due-confirmation-live/activation.env)"
 rm -f -- "$(path /etc/coop-due-confirmation-live/armed)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$base/run-live" "$(path /usr/local/libexec/coop-due-confirmation-live/run)"
+install -o "$config_uid" -g "$config_gid" -m 0755 "$base/prepare-runtime-snapshot" "$(path /usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$base/validate-live-activation" "$(path /usr/local/libexec/coop-due-confirmation-live/validate-activation)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$base/validate-provider-env" "$(path /usr/local/libexec/coop-due-confirmation-live/validate-provider-env)"
 install -o "$config_uid" -g "$config_gid" -m 0755 "$base/verify-installation" "$(path /usr/local/libexec/coop-due-confirmation-live/verify-installation)"
@@ -84,27 +113,19 @@ install -o "$config_uid" -g "$config_gid" -m 0755 "$base/verify-live.sh" "$(path
 install -o "$config_uid" -g "$config_gid" -m 0644 "$base/README-live.md" "$(path /usr/local/share/doc/coop-due-confirmation-live/README.md)"
 install -o "$config_uid" -g "$config_gid" -m 0644 "$base/due-confirmation-live.service" "$(path /etc/systemd/system/due-confirmation-live.service)"
 install -o "$config_uid" -g "$config_gid" -m 0644 "$base/due-confirmation-live.timer" "$(path /etc/systemd/system/due-confirmation-live.timer)"
-manifest_tmp="$(path /etc/coop-due-confirmation-live/release.sha256.tmp)"
+manifest_tmp="$(path /etc/coop-due-confirmation-live/expected-release.sha256.tmp)"
 runtime_manifest_tmp="$(path /etc/coop-due-confirmation-live/runtime-inputs.sha256.tmp)"
+install -o "$config_uid" -g "$config_gid" -m 0600 "$expected_manifest" "$manifest_tmp"
 (
   cd "$root"
   sha256sum \
-    usr/local/libexec/coop-due-confirmation-live/run \
-    usr/local/libexec/coop-due-confirmation-live/validate-activation \
-    usr/local/libexec/coop-due-confirmation-live/validate-provider-env \
-    usr/local/libexec/coop-due-confirmation-live/verify-installation \
-    usr/local/libexec/coop-due-confirmation-live/verify-live-unit-state \
-    usr/local/libexec/coop-due-confirmation-live/verify-live \
-    usr/local/share/doc/coop-due-confirmation-live/README.md \
-    etc/systemd/system/due-confirmation-live.service \
-    etc/systemd/system/due-confirmation-live.timer > "$manifest_tmp"
-  sha256sum \
     etc/coop-due-confirmation-live/case-mapping.json \
-    etc/coop-due-confirmation-live/provider.env > "$runtime_manifest_tmp"
+    etc/coop-due-confirmation-live/provider.env \
+    etc/coop-due-confirmation-live/image.env > "$runtime_manifest_tmp"
 )
 chown "$config_uid:$config_gid" "$manifest_tmp" "$runtime_manifest_tmp"
 chmod 0600 "$manifest_tmp" "$runtime_manifest_tmp"
-mv -f -- "$manifest_tmp" "$(path /etc/coop-due-confirmation-live/release.sha256)"
+mv -f -- "$manifest_tmp" "$(path /etc/coop-due-confirmation-live/expected-release.sha256)"
 mv -f -- "$runtime_manifest_tmp" "$(path /etc/coop-due-confirmation-live/runtime-inputs.sha256)"
 if [[ "$root" == / ]]; then systemctl daemon-reload; fi
 printf 'Installed dormant live contract for %s (%s); timer remains disabled.\n' "$source_revision" "$image_id"

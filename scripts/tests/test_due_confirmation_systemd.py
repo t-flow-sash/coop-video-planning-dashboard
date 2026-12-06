@@ -47,8 +47,6 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 "GMAIL_REFRESH_TOKEN",
                 "GMAIL_ACCOUNT",
                 "GMAIL_ACCOUNT_SHA256",
-                "HTTPS_PROXY",
-                "NO_PROXY",
             )
         )
 
@@ -95,7 +93,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn("/var/lib/coop-due-confirmation-live", runner)
         self.assertIn("/run/coop-due-confirmation-live", runner)
         self.assertIn('exec 9>"$runtime/run.lock"', runner)
-        self.assertIn('[[ -f "$config/armed" ]]', runner)
+        self.assertIn('[[ -f "$snapshot/armed" ]]', runner)
         self.assertIn('[[ "$armed" == true ]]', runner)
         self.assertIn('[[ "$kill_switch" == false ]]', runner)
         self.assertIn('[[ "$approved_sha" == "$source_revision" ]]', runner)
@@ -120,7 +118,13 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "LD_PRELOAD=/state/evil.so",
             "SSL_CERT_FILE=/state/ca.pem",
             "HTTP_PROXY=http://unexpected.invalid",
+            "HTTPS_PROXY=http://unexpected.invalid",
+            "NO_PROXY=localhost",
+            "http_proxy=http://lowercase.invalid",
             "https_proxy=http://lowercase.invalid",
+            "no_proxy=localhost",
+            "ALL_PROXY=socks5://unexpected.invalid",
+            "all_proxy=socks5://unexpected.invalid",
             "DUE_CONFIRMATION_ARMED=true",
             "UNKNOWN=value",
         )
@@ -152,6 +156,174 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(result.returncode, 0)
+
+    def test_expected_release_manifest_is_committed_current_and_source_bound(
+        self,
+    ) -> None:
+        manifest = DEPLOY / "expected-release.sha256"
+        helper = DEPLOY / "update-release-manifest"
+        self.assertTrue(manifest.is_file())
+        subprocess.run([str(helper), "--check"], cwd=ROOT, check=True)
+        entries = manifest.read_text().splitlines()
+        self.assertGreaterEqual(len(entries), 10)
+        self.assertTrue(
+            any(
+                line.endswith("  usr/local/libexec/coop-due-confirmation-live/run")
+                for line in entries
+            )
+        )
+        self.assertTrue(
+            any(
+                line.endswith(
+                    "  usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot"
+                )
+                for line in entries
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / "deploy"
+            subprocess.run(["cp", "-a", str(DEPLOY), str(copied)], check=True)
+            (copied / "run-live").write_bytes(
+                (copied / "run-live").read_bytes() + b"# mutation\n"
+            )
+            base = Path(directory)
+            root = base / "root"
+            root.mkdir()
+            mapping = base / "mapping.json"
+            provider = base / "provider.env"
+            mapping.write_text('{"schema_version":4,"cases":[]}\n')
+            provider.write_text(self._valid_provider_text())
+            command = self._live_install_command(root, mapping, provider)
+            command[0] = str(copied / "install-live.sh")
+            self.assertNotEqual(
+                subprocess.run(command, cwd=ROOT, check=False).returncode, 0
+            )
+
+    def test_runtime_snapshot_pins_attested_inputs_and_rejects_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "root"
+            root.mkdir()
+            mapping = base / "mapping.json"
+            provider = base / "provider.env"
+            mapping.write_text('{"schema_version":4,"cases":[]}\n')
+            provider.write_text(self._valid_provider_text())
+            subprocess.run(
+                self._live_install_command(root, mapping, provider),
+                cwd=ROOT,
+                check=True,
+            )
+            config = root / "etc/coop-due-confirmation-live"
+            runtime = root / "run/coop-due-confirmation-live"
+            runtime.mkdir(parents=True)
+            helper = (
+                root
+                / "usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot"
+            )
+            snapshot = Path(
+                subprocess.run(
+                    [str(helper), "shadow", str(config), str(runtime)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+            )
+            pinned_mapping = (snapshot / "case-mapping.json").read_bytes()
+            pinned_provider = (snapshot / "provider.env").read_bytes()
+            pinned_image = (snapshot / "image.env").read_bytes()
+            pinned_runtime_manifest = (snapshot / "runtime-inputs.sha256").read_bytes()
+            (config / "case-mapping.json").write_text("{}\n")
+            (config / "provider.env").write_text("HTTPS_PROXY=http://evil.invalid\n")
+            (config / "image.env").write_text(
+                f"IMAGE_ID={IMAGE_ID}\nSOURCE_REVISION={'3' * 40}\n"
+            )
+            (config / "runtime-inputs.sha256").write_text("0" * 64 + "  invalid\n")
+            self.assertEqual(
+                (snapshot / "case-mapping.json").read_bytes(), pinned_mapping
+            )
+            self.assertEqual((snapshot / "provider.env").read_bytes(), pinned_provider)
+            self.assertEqual((snapshot / "image.env").read_bytes(), pinned_image)
+            self.assertEqual(
+                (snapshot / "runtime-inputs.sha256").read_bytes(),
+                pinned_runtime_manifest,
+            )
+            launched_mapping = subprocess.run(
+                [
+                    "python3",
+                    "-c",
+                    "import pathlib,sys; sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())",
+                    str(snapshot / "case-mapping.json"),
+                ],
+                check=True,
+                capture_output=True,
+            ).stdout
+            self.assertEqual(launched_mapping, pinned_mapping)
+            self.assertNotEqual(
+                subprocess.run(
+                    [str(helper), "shadow", str(config), str(runtime)], check=False
+                ).returncode,
+                0,
+            )
+
+    def test_runner_verifies_then_uses_only_runtime_snapshot_inputs(self) -> None:
+        runner = (DEPLOY / "run-live").read_text()
+        verify_index = runner.index("verify-installation")
+        snapshot_index = runner.index("prepare-runtime-snapshot")
+        docker_index = runner.index("common=(docker run")
+        self.assertLess(verify_index, snapshot_index)
+        self.assertLess(snapshot_index, docker_index)
+        self.assertIn('metadata="$snapshot/image.env"', runner)
+        self.assertIn('provider="$snapshot/provider.env"', runner)
+        self.assertIn('mapping="$snapshot/case-mapping.json"', runner)
+        self.assertIn('activation="$snapshot/activation.env"', runner)
+        self.assertNotIn('provider="$config/provider.env"', runner)
+        self.assertNotIn('mapping="$config/case-mapping.json"', runner)
+
+    def test_live_snapshot_pins_activation_and_marker_after_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "root"
+            root.mkdir()
+            mapping = base / "mapping.json"
+            provider = base / "provider.env"
+            mapping.write_text('{"schema_version":4,"cases":[]}\n')
+            provider.write_text(self._valid_provider_text())
+            subprocess.run(
+                self._live_install_command(root, mapping, provider),
+                cwd=ROOT,
+                check=True,
+            )
+            config = root / "etc/coop-due-confirmation-live"
+            runtime = root / "run/coop-due-confirmation-live"
+            runtime.mkdir(parents=True)
+            activation = config / "activation.env"
+            approved = (
+                f"DUE_CONFIRMATION_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA={SHA}\n"
+            )
+            activation.write_text(approved)
+            activation.chmod(0o600)
+            marker = config / "armed"
+            marker.touch()
+            marker.chmod(0o600)
+            helper = (
+                root
+                / "usr/local/libexec/coop-due-confirmation-live/prepare-runtime-snapshot"
+            )
+            snapshot = Path(
+                subprocess.run(
+                    [str(helper), "live", str(config), str(runtime)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+            )
+            activation.write_text(
+                "DUE_CONFIRMATION_ARMED=false\nKILL_SWITCH=true\nAPPROVED_SHA=\n"
+            )
+            marker.unlink()
+            self.assertEqual((snapshot / "activation.env").read_text(), approved)
+            self.assertTrue((snapshot / "armed").is_file())
 
     def test_live_sandbox_install_uses_separate_paths_and_resets_to_disarmed(
         self,
@@ -300,7 +472,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 / "usr/local/libexec/coop-due-confirmation-live/verify-installation"
             )
             subprocess.run([str(verifier), str(root)], cwd=ROOT, check=True)
-            manifest = root / "etc/coop-due-confirmation-live/release.sha256"
+            manifest = root / "etc/coop-due-confirmation-live/expected-release.sha256"
             self.assertEqual((manifest.stat().st_uid, manifest.stat().st_gid), (0, 0))
             self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
             artifacts = [
@@ -327,6 +499,10 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 (runtime_manifest.stat().st_uid, runtime_manifest.stat().st_gid), (0, 0)
             )
             self.assertEqual(stat.S_IMODE(runtime_manifest.stat().st_mode), 0o600)
+            self.assertIn(
+                "etc/coop-due-confirmation-live/image.env",
+                runtime_manifest.read_text(),
+            )
             for line in runtime_manifest.read_text().splitlines():
                 relative = line.split("  ", 1)[1]
                 artifact = root / relative
@@ -494,7 +670,7 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
         self.assertIn("provider.env", verifier)
         self.assertIn("image-source-revision", verifier)
         runner = (DEPLOY / "run-live").read_text()
-        self.assertIn('"$mode" "$config" "$source_revision" "$runtime"', runner)
+        self.assertIn('"$mode" "$config" "$runtime"', runner)
 
     def test_ci_checks_every_live_shell_and_unit_artifact(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -506,6 +682,8 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "validate-provider-env",
             "verify-installation",
             "verify-live-unit-state",
+            "prepare-runtime-snapshot",
+            "update-release-manifest",
         ):
             self.assertIn(artifact, workflow)
         self.assertIn("due-confirmation-live.service", unit_verifier)
@@ -680,6 +858,8 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             "validate-provider-env",
             "verify-installation",
             "verify-live-unit-state",
+            "prepare-runtime-snapshot",
+            "update-release-manifest",
         ):
             self.assertTrue(os.access(DEPLOY / name, os.X_OK), name)
 

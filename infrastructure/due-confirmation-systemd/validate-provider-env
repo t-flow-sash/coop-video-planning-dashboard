@@ -19,7 +19,7 @@ while IFS= read -r line; do
   key="${line%%=*}"
   value="${line#*=}"
   case "$key" in
-    VIKUNJA_URL|VIKUNJA_URL_SHA256|VIKUNJA_TOKEN|VIKUNJA_BOT_USER_ID|VIKUNJA_BOT_USERNAME_SHA256|GMAIL_CLIENT_ID|GMAIL_CLIENT_SECRET|GMAIL_REFRESH_TOKEN|GMAIL_ACCOUNT|GMAIL_ACCOUNT_SHA256|HTTPS_PROXY|NO_PROXY) ;;
+    VIKUNJA_URL|VIKUNJA_URL_SHA256|VIKUNJA_TOKEN|VIKUNJA_BOT_USER_ID|VIKUNJA_BOT_USERNAME_SHA256|GMAIL_CLIENT_ID|GMAIL_CLIENT_SECRET|GMAIL_REFRESH_TOKEN|GMAIL_ACCOUNT|GMAIL_ACCOUNT_SHA256) ;;
     *) echo "provider environment key is not allowed: $key" >&2; exit 1 ;;
   esac
   [[ -z "${seen[$key]+x}" ]] || { echo "duplicate provider environment key: $key" >&2; exit 1; }
