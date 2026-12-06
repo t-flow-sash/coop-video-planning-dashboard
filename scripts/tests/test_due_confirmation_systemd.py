@@ -501,7 +501,8 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
                 root / "etc/coop-due-confirmation-live/runtime-inputs.sha256"
             )
             self.assertEqual(
-                (runtime_manifest.stat().st_uid, runtime_manifest.stat().st_gid), (0, 0)
+                (runtime_manifest.stat().st_uid, runtime_manifest.stat().st_gid),
+                expected_owner,
             )
             self.assertEqual(stat.S_IMODE(runtime_manifest.stat().st_mode), 0o600)
             self.assertIn(
