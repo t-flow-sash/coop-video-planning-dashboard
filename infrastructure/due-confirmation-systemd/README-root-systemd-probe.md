@@ -44,6 +44,8 @@ Die root-owned `/etc/coop-due-confirmation-probe/policy.json` hat Mode `0444`, O
 
 ## CI-Aufruf und Rotation
 
+Der self-hosted `quality`-Job leitet unmittelbar nach `actions/checkout` `commit`, `tree` und den Blob von `expected-root-systemd-probe.sha256` ausschließlich mit festen `git rev-parse --verify`-Objektausdrücken aus `HEAD` ab, prüft alle IDs auf lowercase 40-hex sowie den Manifest-Objekttyp `blob` und sendet exakt diese feste Reihenfolge an den einzigen argumentlosen Aufruf `sudo -n /usr/local/libexec/coop-due-confirmation-probe/gate`. Durch `set -Eeuo pipefail` bricht jede Ableitungs-, Typ-, sudo- oder Gate-Abweichung den Job ab; nur nach erfolgreichem Gate erscheint `ROOT_SYSTEMD_LIFECYCLE_PASS` im CI-Log.
+
 CI berechnet nur IDs aus seinem Checkout und sendet den kanonischen Request an den festen sudo-Pfad. Ein anderer Commit, Tree oder Manifest-Blob scheitert geschlossen. Nach jeder Änderung an Commit/Tree/Manifest oder Probe-Artefakten muss der Platform-Owner die Installation und Policy auf den neuen exakten SHA rotieren; eine alte Freigabe gilt nicht weiter.
 
 Negative Pflichtproben: Extra-Argument, zusätzliches/fehlendes/umgeordnetes stdin-Feld, uppercase/verkürzte ID, nicht allowlisteter SHA, Symlink, Mode-/Owner-/Hash-Drift, Parallelaufruf sowie PATH-/`PYTHONPATH`-/Loader-/Proxy-Umgebung. Alle müssen vor systemd-Ausführung scheitern.

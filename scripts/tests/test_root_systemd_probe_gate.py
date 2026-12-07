@@ -159,6 +159,38 @@ class RootSystemdProbeGateTests(unittest.TestCase):
         self.assertNotIn("os.system", gate_text)
         self.assertNotIn("/bin/sh", gate_text)
 
+    def test_self_hosted_ci_invokes_exact_checkout_bound_root_gate(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        expected = """      - name: Run exact root systemd lifecycle gate
+        run: |
+          set -Eeuo pipefail
+          commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          manifest="$(git rev-parse --verify 'HEAD:infrastructure/due-confirmation-systemd/expected-root-systemd-probe.sha256')"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$manifest" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git cat-file -t "$manifest")" == blob ]]
+          printf 'commit=%s\\ntree=%s\\nmanifest=%s\\n' "$commit" "$tree" "$manifest" \\
+            | sudo -n /usr/local/libexec/coop-due-confirmation-probe/gate
+          printf 'ROOT_SYSTEMD_LIFECYCLE_PASS\\n'
+"""
+        self.assertEqual(workflow.count(expected), 1)
+        self.assertEqual(
+            workflow.count(
+                "sudo -n /usr/local/libexec/coop-due-confirmation-probe/gate"
+            ),
+            1,
+        )
+        checkout = workflow.index("- uses: actions/checkout@")
+        gate = workflow.index(expected)
+        self.assertLess(checkout, gate)
+        quality = workflow.split("  quality:\n", 1)[1]
+        self.assertIn(
+            "runs-on: [self-hosted, linux, x64, repo-coop-video-planning-dashboard]",
+            quality,
+        )
+
     def test_exact_sha_negative_matrix_is_a_root_owned_install_artifact(self) -> None:
         gate = load_gate()
         destination = (
