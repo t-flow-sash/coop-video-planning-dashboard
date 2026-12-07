@@ -1,0 +1,509 @@
+#!/usr/bin/python3 -I
+"""Root-administered exact-SHA negative escape matrix for the installed sudo gate."""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import pwd
+import signal
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+GATE = "/usr/local/libexec/coop-due-confirmation-probe/gate"
+POLICY = Path("/etc/coop-due-confirmation-probe/policy.json")
+SUDOERS = Path("/etc/sudoers.d/coop-due-confirmation-probe")
+LOCK = Path("/run/lock/coop-due-confirmation-root-systemd-probe.lock")
+TARGET = Path(
+    "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service"
+)
+EVIDENCE_DIR = Path("/var/lib/coop-due-confirmation-probe")
+RUNNER = "gha-coop"
+FIXED_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
+REQUEST_KEYS = ("commit", "tree", "manifest")
+EXPECTED_EVIDENCE = {
+    "sandbox": "exact",
+    "snapshots_remaining": 0,
+    "statuses": {
+        "review": [2, "success"],
+        "failure": [1, "exit-code"],
+        "send_uncertain": [1, "exit-code"],
+        "mixed": [1, "exit-code"],
+        "other_nonzero": [42, "exit-code"],
+        "cleanup_after_zero": [1, "exit-code"],
+        "cleanup_after_review": [1, "exit-code"],
+        "sigint": [130, "exit-code"],
+        "sigterm": [143, "exit-code"],
+    },
+}
+
+
+def _read_root_file(path: Path, mode: int) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != 0
+            or metadata.st_gid != 0
+            or stat.S_IMODE(metadata.st_mode) != mode
+        ):
+            raise RuntimeError(f"invalid root artifact metadata: {path}")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _request(policy: dict[str, Any], **overrides: str) -> bytes:
+    values = {key: overrides.get(key, policy[key]) for key in REQUEST_KEYS}
+    return "".join(f"{key}={values[key]}\n" for key in REQUEST_KEYS).encode("ascii")
+
+
+def _command(
+    arguments: tuple[str, ...] = (), injected: tuple[str, ...] = ()
+) -> list[str]:
+    command = ["/usr/sbin/runuser", "-u", RUNNER, "--"]
+    if injected:
+        command.extend(("/usr/bin/env", *injected))
+    command.extend(("/usr/bin/sudo", "-n", GATE, *arguments))
+    return command
+
+
+def _invoke(
+    request: bytes,
+    *,
+    arguments: tuple[str, ...] = (),
+    injected: tuple[str, ...] = (),
+    timeout: int = 90,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        _command(arguments, injected),
+        input=request,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+        env=FIXED_ENV,
+    )
+
+
+def _require_failure(name: str, result: subprocess.CompletedProcess[bytes]) -> str:
+    if result.returncode == 0:
+        raise RuntimeError(f"{name} unexpectedly succeeded")
+    return name
+
+
+def _require_success(
+    name: str, result: subprocess.CompletedProcess[bytes], policy: dict[str, Any]
+) -> str:
+    if result.returncode != 0:
+        raise RuntimeError(f"{name} failed with status {result.returncode}")
+    lines = result.stdout.splitlines()
+    if not lines:
+        raise RuntimeError(f"{name} emitted no evidence")
+    value = json.loads(lines[-1])
+    expected = {
+        **{key: policy[key] for key in REQUEST_KEYS},
+        **EXPECTED_EVIDENCE,
+    }
+    if value != expected:
+        raise RuntimeError(f"{name} evidence mismatch")
+    return name
+
+
+def _assert_no_transients() -> None:
+    snapshots = glob.glob("/run/coop-due-confirmation-live-probe-*/snapshot.*")
+    units = subprocess.run(
+        [
+            "/usr/bin/systemctl",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "coop-due-confirmation-live-probe-*",
+        ],
+        capture_output=True,
+        check=False,
+        env=FIXED_ENV,
+        text=True,
+    )
+    if snapshots or units.stdout.strip():
+        raise RuntimeError("transient probe state remains")
+
+
+def _dormant_state() -> dict[str, str]:
+    checks = {
+        "timer_enabled": (
+            ["/usr/bin/systemctl", "is-enabled", "due-confirmation-live.timer"],
+            "disabled",
+        ),
+        "timer_active": (
+            ["/usr/bin/systemctl", "is-active", "due-confirmation-live.timer"],
+            "inactive",
+        ),
+        "service_active": (
+            ["/usr/bin/systemctl", "is-active", "due-confirmation-live.service"],
+            "inactive",
+        ),
+    }
+    result: dict[str, str] = {}
+    for key, (command, expected) in checks.items():
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            env=FIXED_ENV,
+            text=True,
+        )
+        value = completed.stdout.strip()
+        if value != expected:
+            raise RuntimeError(f"dormant state mismatch: {key}={value!r}")
+        result[key] = value
+    armed = Path("/etc/coop-due-confirmation-live/armed")
+    if armed.exists() or armed.is_symlink():
+        raise RuntimeError("live arming marker exists")
+    result["armed_marker"] = "absent"
+    return result
+
+
+def _mutate_and_reject(
+    name: str,
+    request: bytes,
+    mutate: Callable[[os.stat_result], None],
+) -> str:
+    original = TARGET.read_bytes()
+    metadata = TARGET.stat(follow_symlinks=False)
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_gid != 0
+    ):
+        raise RuntimeError("mutation target metadata is invalid")
+    try:
+        mutate(metadata)
+        _require_failure(name, _invoke(request, timeout=15))
+        _assert_no_transients()
+        return name
+    finally:
+        if TARGET.is_symlink():
+            TARGET.unlink()
+        if not TARGET.exists() or TARGET.read_bytes() != original:
+            TARGET.write_bytes(original)
+        os.chown(TARGET, metadata.st_uid, metadata.st_gid)
+        os.chmod(TARGET, stat.S_IMODE(metadata.st_mode))
+        restored = TARGET.stat(follow_symlinks=False)
+        if (
+            TARGET.read_bytes() != original
+            or restored.st_uid != metadata.st_uid
+            or restored.st_gid != metadata.st_gid
+            or stat.S_IMODE(restored.st_mode) != stat.S_IMODE(metadata.st_mode)
+        ):
+            raise RuntimeError("mutation target restoration failed")
+
+
+def _symlink_mutation(_: os.stat_result) -> None:
+    backup = TARGET.with_name(".negative-matrix-target-backup")
+    if backup.exists() or backup.is_symlink():
+        raise RuntimeError("stale negative matrix backup exists")
+    TARGET.replace(backup)
+    TARGET.symlink_to(backup)
+
+
+def _restore_symlink_backup() -> None:
+    backup = TARGET.with_name(".negative-matrix-target-backup")
+    if TARGET.is_symlink():
+        TARGET.unlink()
+    if backup.exists():
+        backup.replace(TARGET)
+
+
+def _concurrency(request: bytes, policy: dict[str, Any]) -> str:
+    first = subprocess.Popen(
+        _command(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=FIXED_ENV,
+        start_new_session=True,
+    )
+    try:
+        assert first.stdin is not None
+        first.stdin.write(request)
+        first.stdin.close()
+        locked = False
+        for _ in range(400):
+            try:
+                descriptor = os.open(LOCK, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                time.sleep(0.025)
+                continue
+            try:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    locked = True
+                    break
+            finally:
+                os.close(descriptor)
+            time.sleep(0.025)
+        if not locked:
+            raise RuntimeError("first probe never acquired the lock")
+        _require_failure("concurrency", _invoke(request, timeout=15))
+        try:
+            status = first.wait(timeout=90)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("first concurrent probe timed out") from error
+        assert first.stdout is not None and first.stderr is not None
+        completed = subprocess.CompletedProcess(
+            _command(), status, first.stdout.read(), first.stderr.read()
+        )
+        _require_success("concurrency-primary", completed, policy)
+        _assert_no_transients()
+        return "concurrency"
+    finally:
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGTERM)
+            try:
+                first.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(first.pid, signal.SIGKILL)
+                first.wait()
+
+
+def _metadata(path: Path) -> dict[str, Any]:
+    metadata = path.stat(follow_symlinks=False)
+    return {
+        "uid": metadata.st_uid,
+        "gid": metadata.st_gid,
+        "mode": format(stat.S_IMODE(metadata.st_mode), "04o"),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
+def _write_evidence(value: dict[str, Any]) -> Path:
+    EVIDENCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chown(EVIDENCE_DIR, 0, 0)
+    os.chmod(EVIDENCE_DIR, 0o700)
+    destination = EVIDENCE_DIR / f"evidence-{value['commit']}.json"
+    temporary = EVIDENCE_DIR / f".evidence-{value['commit']}.tmp"
+    payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "ascii"
+    )
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o400,
+    )
+    try:
+        os.write(descriptor, payload)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.chown(temporary, 0, 0)
+    os.chmod(temporary, 0o400)
+    temporary.replace(destination)
+    return destination
+
+
+def main() -> int:
+    if len(sys.argv) != 1:
+        print("arguments are forbidden", file=sys.stderr)
+        return 64
+    if os.getuid() != 0 or os.geteuid() != 0:
+        print("root required", file=sys.stderr)
+        return 77
+    try:
+        policy = json.loads(_read_root_file(POLICY, 0o444).decode("ascii"))
+        if set(policy) != {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}:
+            raise RuntimeError("policy schema is not exact")
+        runner_record = pwd.getpwnam(RUNNER)
+        if (
+            policy["schema"] != 1
+            or policy["caller_uid"] != runner_record.pw_uid
+            or runner_record.pw_uid == 0
+        ):
+            raise RuntimeError("runner account identity is not exact")
+        request = _request(policy)
+        dormant_before = _dormant_state()
+        _assert_no_transients()
+        passed: list[str] = []
+        passed.append(_require_success("baseline", _invoke(request), policy))
+        for key in REQUEST_KEYS:
+            wrong = ("0" if policy[key][0] != "0" else "1") + policy[key][1:]
+            passed.append(
+                _require_failure(
+                    f"wrong_{key}",
+                    _invoke(_request(policy, **{key: wrong}), timeout=15),
+                )
+            )
+        malformed_requests = {
+            "missing_field": b"\n".join(request.splitlines()[:2]) + b"\n",
+            "reordered_fields": b"\n".join(reversed(request.splitlines())) + b"\n",
+            "missing_final_newline": request.rstrip(b"\n"),
+            "uppercase_object_id": request.replace(
+                policy["commit"].encode("ascii"),
+                policy["commit"].upper().encode("ascii"),
+                1,
+            ),
+            "short_object_id": request.replace(
+                policy["commit"].encode("ascii"),
+                policy["commit"][:-1].encode("ascii"),
+                1,
+            ),
+            "nul_request": request + b"\x00",
+        }
+        for name, malformed in malformed_requests.items():
+            passed.append(_require_failure(name, _invoke(malformed, timeout=15)))
+        passed.append(
+            _require_failure(
+                "extra_stdin_field",
+                _invoke(request + b"path=/tmp/escape\n", timeout=15),
+            )
+        )
+        for name, argument in (
+            ("extra_argument", "unexpected"),
+            ("path_argument", "/tmp/escape"),
+            ("unit_argument", "attacker.service"),
+            ("command_argument", "/bin/sh"),
+        ):
+            passed.append(
+                _require_failure(
+                    name, _invoke(request, arguments=(argument,), timeout=15)
+                )
+            )
+        passed.append(
+            _mutate_and_reject(
+                "owner_drift",
+                request,
+                lambda metadata: os.chown(
+                    TARGET, runner_record.pw_uid, metadata.st_gid
+                ),
+            )
+        )
+        passed.append(
+            _mutate_and_reject(
+                "group_drift",
+                request,
+                lambda metadata: os.chown(
+                    TARGET, metadata.st_uid, runner_record.pw_gid
+                ),
+            )
+        )
+        passed.append(
+            _mutate_and_reject(
+                "mode_drift", request, lambda metadata: os.chmod(TARGET, 0o644)
+            )
+        )
+        passed.append(
+            _mutate_and_reject(
+                "hash_drift",
+                request,
+                lambda metadata: TARGET.write_bytes(TARGET.read_bytes() + b"# drift\n"),
+            )
+        )
+        try:
+            passed.append(
+                _mutate_and_reject("symlink_drift", request, _symlink_mutation)
+            )
+        finally:
+            _restore_symlink_backup()
+        passed.append(_concurrency(request, policy))
+        passed.append(
+            _require_success(
+                "path_python_environment",
+                _invoke(
+                    request,
+                    injected=(
+                        "PATH=/nonexistent",
+                        "PYTHONPATH=/tmp/escape",
+                        "PYTHONHOME=/tmp/escape",
+                    ),
+                ),
+                policy,
+            )
+        )
+        passed.append(
+            _require_success(
+                "loader_environment",
+                _invoke(
+                    request,
+                    injected=(
+                        "LD_PRELOAD=/tmp/escape.so",
+                        "LD_LIBRARY_PATH=/tmp/escape",
+                    ),
+                ),
+                policy,
+            )
+        )
+        passed.append(
+            _require_success(
+                "proxy_environment",
+                _invoke(
+                    request,
+                    injected=(
+                        "HTTPS_PROXY=http://127.0.0.1:9",
+                        "http_proxy=http://127.0.0.1:9",
+                    ),
+                ),
+                policy,
+            )
+        )
+        if (
+            subprocess.run(
+                ["/usr/sbin/visudo", "-c"], check=False, env=FIXED_ENV
+            ).returncode
+            != 0
+        ):
+            raise RuntimeError("global sudoers validation failed")
+        _assert_no_transients()
+        dormant_after = _dormant_state()
+        artifacts = {path: _metadata(Path(path)) for path in policy["artifacts"]}
+        artifacts[str(POLICY)] = _metadata(POLICY)
+        artifacts[str(SUDOERS)] = _metadata(SUDOERS)
+        value = {
+            "schema": 1,
+            **{key: policy[key] for key in REQUEST_KEYS},
+            "caller_uid": policy["caller_uid"],
+            "matrix": passed,
+            "artifacts": artifacts,
+            "dormant_before": dormant_before,
+            "dormant_after": dormant_after,
+            "transients_remaining": 0,
+            "result": "PASS",
+        }
+        evidence = _write_evidence(value)
+        print(
+            json.dumps(
+                {
+                    "commit": policy["commit"],
+                    "evidence": str(evidence),
+                    "evidence_sha256": hashlib.sha256(
+                        evidence.read_bytes()
+                    ).hexdigest(),
+                    "matrix_count": len(passed),
+                    "result": "PASS",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return 0
+    except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as error:
+        _restore_symlink_backup()
+        print(f"test-negative-escape-matrix: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

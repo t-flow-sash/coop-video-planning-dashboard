@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+[[ "$EUID" -eq 0 ]] || { echo "root required" >&2; exit 77; }
+[[ "$#" -eq 3 ]] || { echo "exact pinned artifact descriptors required" >&2; exit 64; }
+systemctl show --property=Version >/dev/null
+base="/var/lib/coop-due-confirmation-live-unit-probe.$$"
+cleanup_source="$1"
+exit_contract_source="$2"
+production_service="$3"
+install -d -o root -g root -m 0700 "$base"
+cleanup_all() {
+  status=$?
+  trap - EXIT INT TERM
+  systemctl reset-failed 'coop-due-confirmation-live-probe-*' >/dev/null 2>&1 || true
+  rm -rf -- "$base"
+  exit "$status"
+}
+trap cleanup_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cp -- "$cleanup_source" "$base/cleanup-runtime-snapshot"
+cp -- "$exit_contract_source" "$base/exit_contract.py"
+chmod 0555 "$base/cleanup-runtime-snapshot" "$base/exit_contract.py"
+cat >"$base/runner" <<'RUNNER'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+contract="${1:?}"
+cleanup_must_fail="${2:?}"
+signal_mode="${3:?}"
+runtime="${RUNTIME_DIRECTORY:?}"
+snapshot=""
+cleanup() {
+  original=$?
+  trap - EXIT INT TERM
+  failed=false
+  if [[ -n "$snapshot" ]]; then
+    "${STATE_DIRECTORY:?}/cleanup-runtime-snapshot" "$runtime" "$snapshot" || failed=true
+  fi
+  [[ "$cleanup_must_fail" == false ]] || failed=true
+  [[ "$failed" == false ]] || original=1
+  exit "$original"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+snapshot="$(mktemp -d "$runtime/snapshot.XXXXXX")"
+printf 'sealed\n' >"$snapshot/probe"
+chmod 0444 "$snapshot/probe"
+chmod 0555 "$snapshot"
+if [[ "$signal_mode" == true ]]; then
+  : >"$runtime/ready"
+  while :; do sleep 1; done
+fi
+if [[ "$contract" == exit:* ]]; then
+  exit "${contract#exit:}"
+fi
+set +e
+python3 "${STATE_DIRECTORY:?}/exit_contract.py" "$contract"
+status=$?
+set -e
+exit "$status"
+RUNNER
+chmod 0555 "$base/runner"
+
+properties=(
+  --property=Type=oneshot
+  --property=SuccessExitStatus=2
+  --property=User=root
+  --property=Group=root
+  --property=RuntimeDirectoryMode=0700
+  --property=UMask=0077
+  --property=NoNewPrivileges=yes
+  --property=ProtectSystem=strict
+  --property=ProtectHome=yes
+  --property=PrivateTmp=yes
+  --property=PrivateDevices=yes
+  --property=PrivateNetwork=yes
+  --property=ProtectKernelTunables=yes
+  --property=ProtectKernelModules=yes
+  --property=ProtectKernelLogs=yes
+  --property=ProtectControlGroups=yes
+  --property=ProtectClock=yes
+  --property=ProtectHostname=yes
+  --property=ProtectProc=invisible
+  --property=ProcSubset=pid
+  --property=RestrictAddressFamilies=AF_UNIX
+  --property=RestrictNamespaces=yes
+  --property=RestrictRealtime=yes
+  --property=RestrictSUIDSGID=yes
+  --property=LockPersonality=yes
+  --property=MemoryDenyWriteExecute=yes
+  --property=CapabilityBoundingSet=
+  --property=AmbientCapabilities=
+  --property=DevicePolicy=closed
+  --property=SystemCallArchitectures=native
+)
+for property in "${properties[@]}"; do
+  directive="${property#--property=}"
+  grep -Fqx -- "$directive" "$production_service" || {
+    echo "probe sandbox drifted from production unit: $directive" >&2
+    exit 1
+  }
+done
+grep -Fqx 'RuntimeDirectory=coop-due-confirmation-live' "$production_service"
+grep -Fqx 'ReadWritePaths=/var/lib/coop-due-confirmation-live /run/coop-due-confirmation-live' "$production_service"
+
+declare -A statuses=()
+run_case() {
+  local name="$1" contract="$2" cleanup_fail="$3"
+  local unit="coop-due-confirmation-live-probe-${name}-$$"
+  local runtime="${unit%.service}"
+  systemd-run --quiet --no-block --unit="$unit" \
+    --property="RuntimeDirectory=$runtime" \
+    --property="StateDirectory=${base#/var/lib/}" \
+    --property="ReadOnlyPaths=$base" \
+    --property="ReadWritePaths=$base /run/$runtime" \
+    --property=RemainAfterExit=yes \
+    "${properties[@]}" -- "$base/runner" "$contract" "$cleanup_fail" false \
+    >/dev/null 2>&1
+  for _ in {1..100}; do
+    [[ "$(systemctl show "$unit.service" --property=SubState --value)" =~ ^(exited|failed)$ ]] && break
+    sleep 0.05
+  done
+  local main result
+  main="$(systemctl show "$unit.service" --property=ExecMainStatus --value)"
+  result="$(systemctl show "$unit.service" --property=Result --value)"
+  statuses[$name]="$main,$result"
+  if [[ "$cleanup_fail" == true ]]; then
+    [[ -n "$(find "/run/$runtime" -maxdepth 1 -name 'snapshot.*' -print -quit 2>/dev/null)" ]] && {
+      echo "cleanup failure did not run the real cleanup helper" >&2
+      exit 1
+    }
+  fi
+  systemctl stop "$unit.service" >/dev/null 2>&1 || true
+  systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
+}
+
+run_signal() {
+  local name="$1" signal="$2" expected="$3"
+  local unit="coop-due-confirmation-live-probe-${name}-$$"
+  local runtime="${unit%.service}"
+  systemd-run --quiet --no-block --unit="$unit" \
+    --property="RuntimeDirectory=$runtime" \
+    --property="StateDirectory=${base#/var/lib/}" \
+    --property="ReadOnlyPaths=$base" \
+    --property="ReadWritePaths=$base /run/$runtime" \
+    "${properties[@]}" -- "$base/runner" '[]' false true >/dev/null
+  for _ in {1..100}; do
+    [[ -e "/run/$runtime/ready" ]] && break
+    sleep 0.05
+  done
+  [[ -e "/run/$runtime/ready" ]]
+  systemctl kill --kill-whom=main --signal="$signal" "$unit.service"
+  for _ in {1..100}; do
+    [[ "$(systemctl show "$unit.service" --property=ActiveState --value)" != activating ]] && break
+    sleep 0.05
+  done
+  local main result
+  main="$(systemctl show "$unit.service" --property=ExecMainStatus --value)"
+  result="$(systemctl show "$unit.service" --property=Result --value)"
+  [[ "$main" == "$expected" ]]
+  statuses[$name]="$main,$result"
+  [[ -z "$(find "/run/$runtime" -maxdepth 1 -name 'snapshot.*' -print -quit 2>/dev/null)" ]]
+  systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
+}
+
+run_case review '[{"state":"REVIEW_REQUIRED"}]' false
+run_case failure '{' false
+run_case send_uncertain '[{"state":"SEND_UNCERTAIN"}]' false
+run_case mixed '[{"state":"REVIEW_REQUIRED"},{"state":"NOOP"}]' false
+run_case other_nonzero exit:42 false
+run_case cleanup_after_zero '[]' true
+run_case cleanup_after_review '[{"state":"REVIEW_REQUIRED"}]' true
+run_signal sigint INT 130
+run_signal sigterm TERM 143
+
+remaining="$(find /run -maxdepth 2 -path '/run/coop-due-confirmation-live-probe-*/*' -name 'snapshot.*' -print 2>/dev/null | wc -l)"
+printf '{"sandbox":"exact","snapshots_remaining":%s,"statuses":{' "$remaining"
+first=true
+for name in review failure send_uncertain mixed other_nonzero cleanup_after_zero cleanup_after_review sigint sigterm; do
+  IFS=, read -r code result <<<"${statuses[$name]}"
+  [[ "$first" == true ]] || printf ','
+  first=false
+  printf '"%s":[%s,"%s"]' "$name" "$code" "$result"
+done
+printf '}}\n'

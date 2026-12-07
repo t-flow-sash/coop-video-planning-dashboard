@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+runtime="${1:-}"
+snapshot="${2:-}"
+(($# == 2)) || { echo "Usage: $0 RUNTIME SNAPSHOT" >&2; exit 64; }
+[[ "$runtime" == /* && "$snapshot" == /* ]] || exit 1
+[[ -d "$runtime" && ! -L "$runtime" ]] || exit 1
+expected_uid="$EUID"
+expected_gid="$(id -g)"
+[[ "$(stat -c '%u:%g %a' -- "$runtime")" == "$expected_uid:$expected_gid 700" ]] || exit 1
+runtime_real="$(realpath -e -- "$runtime")"
+[[ "$runtime" == "$runtime_real" ]] || exit 1
+[[ "$(dirname -- "$snapshot")" == "$runtime_real" ]] || exit 1
+snapshot_name="${snapshot##*/}"
+[[ "$snapshot_name" =~ ^snapshot\.[A-Za-z0-9]{6}$ ]] || exit 1
+[[ -d "$snapshot" && ! -L "$snapshot" ]] || exit 1
+snapshot_real="$(realpath -e -- "$snapshot")"
+[[ "$snapshot" == "$snapshot_real" ]] || exit 1
+[[ "$(stat -c '%u:%g %a' -- "$snapshot")" == "$expected_uid:$expected_gid 555" ]] || exit 1
+[[ -z "$(find "$snapshot" -mindepth 1 -maxdepth 1 ! -type f -print -quit)" ]] || exit 1
+
+# The snapshot stays sealed for the complete worker run. Only this post-run
+# cleanup boundary makes its trusted, flat directory writable for removal.
+chmod 0700 -- "$snapshot"
+find "$snapshot" -mindepth 1 -maxdepth 1 -type f -delete
+rmdir -- "$snapshot"
+[[ ! -e "$snapshot" && ! -L "$snapshot" ]]

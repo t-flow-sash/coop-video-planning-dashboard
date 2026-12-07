@@ -15,6 +15,7 @@ from app.due_confirmation.core import (
     StateStore,
     ThreadMessage,
 )
+from app.due_confirmation.exit_contract import report_exit_code
 from app.due_confirmation.worker import BaselineWorker, ShadowWorker, load_mappings
 
 SAFE_ERROR_CODES = {
@@ -98,9 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(json.dumps({"ok": True, "cases": report}, sort_keys=True, separators=(",", ":")))
-    if any(item["state"] in {"SEND_UNCERTAIN", "REVIEW_REQUIRED"} for item in report):
-        return 2
-    return 0
+    return report_exit_code(report)
 
 
 if __name__ == "__main__":

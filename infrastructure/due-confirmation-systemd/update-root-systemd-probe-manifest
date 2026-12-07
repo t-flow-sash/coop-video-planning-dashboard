@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Deterministically update/check the root systemd probe source manifest."""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+MANIFEST = BASE / "expected-root-systemd-probe.sha256"
+ARTIFACTS = (
+    ("root-systemd-probe-gate", "/usr/local/libexec/coop-due-confirmation-probe/gate"),
+    (
+        "test-live-unit-lifecycle",
+        "/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle",
+    ),
+    (
+        "cleanup-runtime-snapshot",
+        "/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot",
+    ),
+    (
+        "../../apps/api/app/due_confirmation/exit_contract.py",
+        "/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py",
+    ),
+    (
+        "due-confirmation-live.service",
+        "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service",
+    ),
+    (
+        "test-negative-escape-matrix",
+        "/usr/local/libexec/coop-due-confirmation-probe/test-negative-escape-matrix",
+    ),
+    ("root-systemd-probe.sudoers", "/etc/sudoers.d/coop-due-confirmation-probe"),
+)
+
+
+def expected() -> bytes:
+    return "".join(
+        f"{hashlib.sha256((BASE / source).read_bytes()).hexdigest()}  {destination}\n"
+        for source, destination in ARTIFACTS
+    ).encode("ascii")
+
+
+def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "--check":
+        if not MANIFEST.is_file() or MANIFEST.read_bytes() != expected():
+            print(
+                "expected-root-systemd-probe.sha256 is stale; run update-root-systemd-probe-manifest",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+    if len(sys.argv) != 1:
+        print(f"Usage: {sys.argv[0]} [--check]", file=sys.stderr)
+        return 64
+    temporary = MANIFEST.with_suffix(".sha256.tmp")
+    temporary.write_bytes(expected())
+    temporary.replace(MANIFEST)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

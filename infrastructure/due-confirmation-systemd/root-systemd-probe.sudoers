@@ -1,0 +1,1 @@
+gha-coop ALL=(root) NOPASSWD: /usr/local/libexec/coop-due-confirmation-probe/gate ""
