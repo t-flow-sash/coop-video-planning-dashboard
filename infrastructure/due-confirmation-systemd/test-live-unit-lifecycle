@@ -2,15 +2,12 @@
 set -Eeuo pipefail
 
 [[ "$EUID" -eq 0 ]] || { echo "root required" >&2; exit 77; }
+[[ "$#" -eq 3 ]] || { echo "exact pinned artifact descriptors required" >&2; exit 64; }
 systemctl show --property=Version >/dev/null
 base="/var/lib/coop-due-confirmation-live-unit-probe.$$"
-asset_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-cleanup_source="$asset_dir/cleanup-runtime-snapshot"
-exit_contract_source="$asset_dir/exit_contract.py"
-production_service="$asset_dir/due-confirmation-live.service"
-if [[ ! -f "$exit_contract_source" ]]; then
-  exit_contract_source="$asset_dir/../../apps/api/app/due_confirmation/exit_contract.py"
-fi
+cleanup_source="$1"
+exit_contract_source="$2"
+production_service="$3"
 install -d -o root -g root -m 0700 "$base"
 cleanup_all() {
   status=$?

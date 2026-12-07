@@ -23,6 +23,13 @@ from typing import Any
 POLICY = Path("/etc/coop-due-confirmation-probe/policy.json")
 LOCK = Path("/run/lock/coop-due-confirmation-root-systemd-probe.lock")
 PROBE = Path("/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle")
+CLEANUP = Path(
+    "/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot"
+)
+EXIT_CONTRACT = Path("/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py")
+SERVICE = Path(
+    "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service"
+)
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 REQUEST_KEYS = ("commit", "tree", "manifest")
@@ -32,6 +39,7 @@ REQUIRED_ARTIFACTS = {
     "/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot": 0o555,
     "/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py": 0o444,
     "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service": 0o444,
+    "/usr/local/libexec/coop-due-confirmation-probe/test-negative-escape-matrix": 0o555,
 }
 EXPECTED_STATUSES = {
     "review": [2, "success"],
@@ -89,13 +97,13 @@ def validate_policy(value: Any) -> dict[str, Any]:
     return value
 
 
-def read_attested_file(
+def open_attested_file(
     path: Path,
     expected_uid: int,
     label: str,
     mode: int = 0o444,
     expected_gid: int = 0,
-) -> bytes:
+) -> tuple[int, bytes]:
     descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         metadata = os.fstat(descriptor)
@@ -115,9 +123,23 @@ def read_attested_file(
             if total > 1_048_576:
                 raise ValueError(f"{label} is too large")
             chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        return descriptor, b"".join(chunks)
+    except BaseException:
         os.close(descriptor)
+        raise
+
+
+def read_attested_file(
+    path: Path,
+    expected_uid: int,
+    label: str,
+    mode: int = 0o444,
+    expected_gid: int = 0,
+) -> bytes:
+    descriptor, data = open_attested_file(path, expected_uid, label, mode, expected_gid)
+    os.close(descriptor)
+    return data
 
 
 def _read_stdin() -> bytes:
@@ -133,28 +155,51 @@ def _read_stdin() -> bytes:
         chunks.append(chunk)
 
 
-def _attest_runtime(policy: dict[str, Any]) -> None:
-    for name, mode in REQUIRED_ARTIFACTS.items():
-        data = read_attested_file(Path(name), 0, name, mode)
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != policy["artifacts"][name]:
-            raise PermissionError(f"artifact hash mismatch: {name}")
+def _attest_runtime(policy: dict[str, Any]) -> dict[str, int]:
+    descriptors: dict[str, int] = {}
+    try:
+        for name, mode in REQUIRED_ARTIFACTS.items():
+            descriptor, data = open_attested_file(Path(name), 0, name, mode)
+            descriptors[name] = descriptor
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != policy["artifacts"][name]:
+                raise PermissionError(f"artifact hash mismatch: {name}")
+        return descriptors
+    except BaseException:
+        for descriptor in descriptors.values():
+            os.close(descriptor)
+        raise
 
 
-def _run_probe() -> dict[str, Any]:
-    result = subprocess.run(
+def build_probe_command(
+    descriptors: dict[str, int],
+) -> tuple[list[str], tuple[int, ...]]:
+    inherited = tuple(
+        descriptors[str(path)] for path in (PROBE, CLEANUP, EXIT_CONTRACT, SERVICE)
+    )
+    return (
         [
             "/usr/bin/timeout",
             "--signal=TERM",
             "--kill-after=5",
             "60",
-            str(PROBE),
+            "/usr/bin/bash",
+            *(f"/proc/self/fd/{descriptor}" for descriptor in inherited),
         ],
+        inherited,
+    )
+
+
+def _run_probe(descriptors: dict[str, int]) -> dict[str, Any]:
+    command, inherited = build_probe_command(descriptors)
+    result = subprocess.run(
+        command,
         check=False,
         capture_output=True,
         text=True,
         timeout=70,
         env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+        pass_fds=inherited,
     )
     if result.returncode != 0:
         raise RuntimeError(f"probe failed with status {result.returncode}")
@@ -190,20 +235,35 @@ def main() -> int:
             raise PermissionError("caller is not allowlisted")
         if request != {key: policy[key] for key in REQUEST_KEYS}:
             raise PermissionError("requested tuple is not allowlisted")
-        _attest_runtime(policy)
-        lock_descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        artifact_descriptors = _attest_runtime(policy)
         try:
-            lock_metadata = os.fstat(lock_descriptor)
-            if lock_metadata.st_uid != 0 or stat.S_IMODE(lock_metadata.st_mode) != 0o600:
-                raise PermissionError("lock metadata is invalid")
-            fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            evidence = _run_probe()
+            lock_descriptor = os.open(
+                LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+            )
+            try:
+                lock_metadata = os.fstat(lock_descriptor)
+                if (
+                    lock_metadata.st_uid != 0
+                    or stat.S_IMODE(lock_metadata.st_mode) != 0o600
+                ):
+                    raise PermissionError("lock metadata is invalid")
+                fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                evidence = _run_probe(artifact_descriptors)
+            finally:
+                os.close(lock_descriptor)
         finally:
-            os.close(lock_descriptor)
+            for descriptor in artifact_descriptors.values():
+                os.close(descriptor)
         output = {**request, **evidence}
         print(json.dumps(output, sort_keys=True, separators=(",", ":")))
         return 0
-    except (OSError, ValueError, PermissionError, RuntimeError, json.JSONDecodeError) as error:
+    except (
+        OSError,
+        ValueError,
+        PermissionError,
+        RuntimeError,
+        json.JSONDecodeError,
+    ) as error:
         print(f"root-systemd-probe-gate: {error}", file=sys.stderr)
         return 1
 

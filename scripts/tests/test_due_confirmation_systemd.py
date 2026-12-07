@@ -246,7 +246,16 @@ class DueConfirmationSystemdContractTests(unittest.TestCase):
             )
         else:
             result = subprocess.run(
-                [str(probe)], cwd=ROOT, check=False, capture_output=True, text=True
+                [
+                    str(probe),
+                    str(DEPLOY / "cleanup-runtime-snapshot"),
+                    str(ROOT / "apps/api/app/due_confirmation/exit_contract.py"),
+                    str(DEPLOY / "due-confirmation-live.service"),
+                ],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         evidence = json.loads(result.stdout.splitlines()[-1])

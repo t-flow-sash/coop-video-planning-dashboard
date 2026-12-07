@@ -11,10 +11,26 @@ BASE = Path(__file__).resolve().parent
 MANIFEST = BASE / "expected-root-systemd-probe.sha256"
 ARTIFACTS = (
     ("root-systemd-probe-gate", "/usr/local/libexec/coop-due-confirmation-probe/gate"),
-    ("test-live-unit-lifecycle", "/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle"),
-    ("cleanup-runtime-snapshot", "/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot"),
-    ("../../apps/api/app/due_confirmation/exit_contract.py", "/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py"),
-    ("due-confirmation-live.service", "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service"),
+    (
+        "test-live-unit-lifecycle",
+        "/usr/local/libexec/coop-due-confirmation-probe/test-live-unit-lifecycle",
+    ),
+    (
+        "cleanup-runtime-snapshot",
+        "/usr/local/libexec/coop-due-confirmation-probe/cleanup-runtime-snapshot",
+    ),
+    (
+        "../../apps/api/app/due_confirmation/exit_contract.py",
+        "/usr/local/libexec/coop-due-confirmation-probe/exit_contract.py",
+    ),
+    (
+        "due-confirmation-live.service",
+        "/usr/local/libexec/coop-due-confirmation-probe/due-confirmation-live.service",
+    ),
+    (
+        "test-negative-escape-matrix",
+        "/usr/local/libexec/coop-due-confirmation-probe/test-negative-escape-matrix",
+    ),
     ("root-systemd-probe.sudoers", "/etc/sudoers.d/coop-due-confirmation-probe"),
 )
 
