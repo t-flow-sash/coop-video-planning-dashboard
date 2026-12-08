@@ -25,6 +25,7 @@ readonly suspend_order=(
   kustomization/coop-migration
   kustomization/coop-import
   kustomization/coop-semantic
+  kustomization/coop-gmail-vikunja
   kustomization/coop-database
 )
 readonly resume_order=(
@@ -33,6 +34,7 @@ readonly resume_order=(
   kustomization/coop-migration
   kustomization/coop-import
   kustomization/coop-semantic
+  kustomization/coop-gmail-vikunja
   kustomization/coop-apps
   kustomization/coop-ingress
   kustomization/coop-backup
@@ -102,6 +104,18 @@ raise SystemExit(0 if valid else 1)
 verify_semantic_quarantine() {
   local worker_json
   worker_json="$(kubectl -n "$NAMESPACE" get cronjob gmail-semantic-worker -o json)"
+  python3 -c '
+import json, sys
+obj = json.load(sys.stdin)
+raise SystemExit(0 if obj.get("spec", {}).get("suspend") is True
+    and (obj.get("metadata", {}).get("annotations") or {}).get(
+        "kustomize.toolkit.fluxcd.io/reconcile") == "disabled" else 1)
+' <<<"$worker_json"
+}
+
+verify_gmail_vikunja_quarantine() {
+  local worker_json
+  worker_json="$(kubectl -n "$NAMESPACE" get cronjob gmail-vikunja-writer -o json)"
   python3 -c '
 import json, sys
 obj = json.load(sys.stdin)
@@ -222,7 +236,7 @@ fail_closed() {
       quarantine_proven=false
     fi
   done
-  for cronjob in postgres-backup coop-seed gmail-import-full gmail-import-bootstrap gmail-import-delta gmail-semantic-worker; do
+  for cronjob in postgres-backup coop-seed gmail-import-full gmail-import-bootstrap gmail-import-delta gmail-semantic-worker gmail-vikunja-writer; do
     if ! kubectl -n "$NAMESPACE" patch cronjob "$cronjob" --type=merge \
       -p '{"spec":{"suspend":true}}' >/dev/null 2>&1; then
       quarantine_proven=false
@@ -243,6 +257,13 @@ fail_closed() {
     quarantine_proven=false
   fi
   if ! verify_semantic_quarantine >/dev/null 2>&1; then
+    quarantine_proven=false
+  fi
+  if ! kubectl -n "$NAMESPACE" patch cronjob gmail-vikunja-writer --type=merge \
+    -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null 2>&1; then
+    quarantine_proven=false
+  fi
+  if ! verify_gmail_vikunja_quarantine >/dev/null 2>&1; then
     quarantine_proven=false
   fi
   if ! kubectl -n "$NAMESPACE" scale deployment/coop-api --replicas=0 >/dev/null 2>&1; then
@@ -367,7 +388,7 @@ done
 # CronJobs remain live objects after their owning Flux Kustomization is
 # suspended. Close every schedule race explicitly before the first writer
 # query; seed and every Gmail collector are never resumed here.
-for cronjob in postgres-backup coop-seed gmail-import-full gmail-import-bootstrap gmail-import-delta gmail-semantic-worker; do
+for cronjob in postgres-backup coop-seed gmail-import-full gmail-import-bootstrap gmail-import-delta gmail-semantic-worker gmail-vikunja-writer; do
   kubectl -n "$NAMESPACE" patch cronjob "$cronjob" --type=merge \
     -p '{"spec":{"suspend":true}}' >/dev/null
   [[ "$(kubectl -n "$NAMESPACE" get cronjob "$cronjob" -o jsonpath='{.spec.suspend}')" == true ]] || {
@@ -390,6 +411,12 @@ kubectl -n "$NAMESPACE" patch cronjob gmail-semantic-worker --type=merge \
   -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null
 verify_semantic_quarantine || {
   echo "Failed to establish Flux quarantine for cronjob/gmail-semantic-worker." >&2
+  exit 5
+}
+kubectl -n "$NAMESPACE" patch cronjob gmail-vikunja-writer --type=merge \
+  -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null
+verify_gmail_vikunja_quarantine || {
+  echo "Failed to establish Flux quarantine for cronjob/gmail-vikunja-writer." >&2
   exit 5
 }
 
@@ -552,10 +579,14 @@ resume_and_reconcile() {
 }
 
 for resource in "${resume_order[@]}"; do
-  if [[ "$resource" == kustomization/coop-semantic ]]; then
-    # Its Git desired state is suspended; do not resume this new writer owner.
+  if [[ "$resource" == kustomization/coop-semantic || "$resource" == kustomization/coop-gmail-vikunja ]]; then
+    # Writer quarantines remain suspended pending separate post-restore review.
     verify_semantic_quarantine || {
       echo "Flux quarantine for cronjob/gmail-semantic-worker was lost." >&2
+      exit 5
+    }
+    verify_gmail_vikunja_quarantine || {
+      echo "Flux quarantine for cronjob/gmail-vikunja-writer was lost." >&2
       exit 5
     }
     continue
@@ -585,6 +616,10 @@ verify_delta_quarantine || {
 }
 verify_semantic_quarantine || {
   echo "Flux quarantine for cronjob/gmail-semantic-worker did not survive reconciliation." >&2
+  exit 5
+}
+verify_gmail_vikunja_quarantine || {
+  echo "Flux quarantine for cronjob/gmail-vikunja-writer did not survive reconciliation." >&2
   exit 5
 }
 restore_succeeded=true

@@ -307,6 +307,11 @@ def readonly_scope_violations(root: Path) -> list[str]:
         ("infrastructure/import/gmail-recurring-cronjobs.yaml", "CronJob", "gmail-import-delta"),
         ("infrastructure/semantic/semantic-cronjob.yaml", "CronJob", "gmail-semantic-worker"),
         (
+            "infrastructure/gmail-vikunja/writer-cronjob.yaml",
+            "CronJob",
+            "gmail-vikunja-writer",
+        ),
+        (
             "infrastructure/due-confirmation/cronjob.yaml",
             "CronJob",
             "due-confirmation-shadow",

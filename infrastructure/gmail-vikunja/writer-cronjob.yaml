@@ -1,0 +1,78 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gmail-vikunja-writer
+  labels: &labels
+    app.kubernetes.io/name: gmail-vikunja-writer
+    app.kubernetes.io/part-of: coop-video-planning
+    coop.example.com/gmail-vikunja-writer: "true"
+    coop.example.com/postgres-client: "true"
+spec:
+  suspend: true
+  schedule: "41 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: *labels
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels: *labels
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: writer
+              image: 127.0.0.1:5000/coop-api:git-000000000000@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "app.gmail_vikunja_sync.worker"]
+              env:
+                - {name: GMAIL_VIKUNJA_MODE, value: "shadow"}
+                - {name: GMAIL_VIKUNJA_ARMED, value: "false"}
+                - {name: VIKUNJA_PROJECT_ID, value: "3"}
+                - {name: VIKUNJA_VIEW_ID, value: "16"}
+                - {name: VIKUNJA_DEFAULT_BUCKET_ID, value: "17"}
+                - {name: VIKUNJA_REVIEW_LABEL_ID, value: "1"}
+                - {name: VIKUNJA_INSTANCE_KEY, value: "production"}
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef: {name: gmail-vikunja-db, key: DATABASE_URL}
+                - name: VIKUNJA_URL
+                  valueFrom:
+                    secretKeyRef: {name: vikunja-coop-bot, key: URL}
+                - name: VIKUNJA_URL_SHA256
+                  valueFrom:
+                    secretKeyRef: {name: vikunja-coop-bot, key: URL_SHA256}
+                - name: VIKUNJA_TOKEN
+                  valueFrom:
+                    secretKeyRef: {name: vikunja-coop-bot, key: TOKEN}
+                - name: VIKUNJA_BOT_USER_ID
+                  valueFrom:
+                    secretKeyRef: {name: vikunja-coop-bot, key: BOT_USER_ID}
+                - name: VIKUNJA_BOT_USERNAME_SHA256
+                  valueFrom:
+                    secretKeyRef: {name: vikunja-coop-bot, key: BOT_USERNAME_SHA256}
+              resources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 512Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: ["ALL"]}
+              volumeMounts:
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: tmp
+              emptyDir: {sizeLimit: 64Mi}

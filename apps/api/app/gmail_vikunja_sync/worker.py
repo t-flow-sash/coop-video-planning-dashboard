@@ -1,0 +1,441 @@
+"""Scheduled Gmail evidence to Vikunja intake worker.
+
+The metadata and semantic workers remain the only Gmail clients. This worker
+consumes their durable database decisions and can call Vikunja only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from typing import Any
+from uuid import UUID
+
+import httpx
+from sqlalchemy import and_, or_, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from app.db import engine as default_engine
+from app.gmail_vikunja_sync.contract import (
+    CaseShape,
+    FieldState,
+    SemanticEvent,
+    SyncMode,
+    build_plan,
+)
+from app.gmail_vikunja_sync.models import (
+    GmailVikunjaCaseBinding,
+    GmailVikunjaEvent,
+    GmailVikunjaOperation,
+    GmailVikunjaSyncCheckpoint,
+)
+from app.gmail_vikunja_sync.runtime import (
+    RuntimeConfig,
+    VikunjaIntakeClient,
+    classify_cli_preflight,
+)
+from app.models import (
+    Coop,
+    ReviewedDomainTrack,
+    SemanticMessageState,
+    SemanticTrackRoute,
+    SourceRecord,
+    SourceRecordRevision,
+)
+
+_MAX_BATCH = 25
+
+
+def _stable_deliverables(raw: list[dict[str, Any]] | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    result: list[str] = []
+    for item in raw:
+        if item.get("fulfilled") is True:
+            continue
+        key = item.get("key")
+        if not isinstance(key, str) or not key or len(key) > 160:
+            raise ValueError("deliverables_invalid")
+        result.append(key)
+    if len(set(result)) != len(result):
+        raise ValueError("deliverables_invalid")
+    return tuple(result)
+
+
+def semantic_event_from_rows(
+    state: SemanticMessageState,
+    revision: SourceRecordRevision,
+    route: SemanticTrackRoute,
+    coop: Coop,
+) -> SemanticEvent | None:
+    metadata = revision.metadata_json
+    labels = metadata.get("label_ids")
+    if not isinstance(labels, list) or not all(isinstance(item, str) for item in labels):
+        raise ValueError("revision_labels_invalid")
+    if {item.upper() for item in labels}.intersection({"SENT", "DRAFT"}):
+        return None
+    message_id = metadata.get("message_id")
+    thread_id = metadata.get("thread_id")
+    if (
+        not isinstance(message_id, str)
+        or not message_id
+        or not isinstance(thread_id, str)
+        or not thread_id
+        or state.source_id != revision.source_id
+        or route.source_id != revision.source_id
+        or route.record_key != coop.record_key
+    ):
+        raise ValueError("revision_identity_invalid")
+    provenance = state.provenance
+    applied = provenance.get("applied_fields", {})
+    proposed = provenance.get("proposed_fields", {})
+    baselines = provenance.get("field_baselines", {})
+    conflict_fields = provenance.get("conflict_fields", [])
+    if not all(
+        isinstance(value, dict) for value in (applied, proposed, baselines)
+    ) or not isinstance(conflict_fields, list):
+        raise ValueError("semantic_provenance_invalid")
+    fields: dict[str, FieldState] = {}
+    for key in sorted(set(applied) | set(proposed) | set(conflict_fields)):
+        if not isinstance(key, str) or not hasattr(coop, key):
+            raise ValueError("semantic_field_invalid")
+        value = proposed[key] if key in proposed else applied.get(key)
+        fields[key] = FieldState(value=value, baseline=baselines.get(key), local=getattr(coop, key))
+    deliverables = _stable_deliverables(coop.deliverables)
+    shape = CaseShape.PACKAGE if deliverables else CaseShape.SINGLE
+    observed_at = revision.observed_at
+    if observed_at.tzinfo is None:
+        raise ValueError("revision_time_invalid")
+    return SemanticEvent(
+        source_id=str(revision.source_id),
+        revision_id=str(revision.id),
+        track_key=route.track_key,
+        record_key=route.record_key,
+        coop_id=str(coop.id),
+        message_id=message_id,
+        thread_id=thread_id,
+        observed_at=observed_at,
+        outcome=state.outcome,
+        title=route.title,
+        shape=shape,
+        fields=fields,
+        deliverables=deliverables,
+        master_track_key=None,
+        muted=False,
+        topology_known=True,
+    )
+
+
+def _config_from_env() -> RuntimeConfig:
+    return RuntimeConfig(
+        mode=os.environ.get("GMAIL_VIKUNJA_MODE", ""),
+        armed=os.environ.get("GMAIL_VIKUNJA_ARMED") == "true",
+        base_url=os.environ.get("VIKUNJA_URL", ""),
+        base_url_sha256=os.environ.get("VIKUNJA_URL_SHA256", ""),
+        token=os.environ.get("VIKUNJA_TOKEN", ""),
+        bot_user_id=int(os.environ.get("VIKUNJA_BOT_USER_ID", "0")),
+        bot_username_sha256=os.environ.get("VIKUNJA_BOT_USERNAME_SHA256", ""),
+        project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "0")),
+        view_id=int(os.environ.get("VIKUNJA_VIEW_ID", "0")),
+        default_bucket_id=int(os.environ.get("VIKUNJA_DEFAULT_BUCKET_ID", "0")),
+        review_label_id=int(os.environ.get("VIKUNJA_REVIEW_LABEL_ID", "0")),
+        instance_key=os.environ.get("VIKUNJA_INSTANCE_KEY", ""),
+    )
+
+
+def _existing(binding: GmailVikunjaCaseBinding | None, events: list[str]) -> dict[str, Any] | None:
+    if binding is None:
+        return None
+    return {
+        "task_id": binding.task_id,
+        "shape": binding.shape,
+        "task_snapshot_sha256": binding.task_snapshot_sha256,
+        "fields": binding.field_baselines,
+        "source_revision_id": str(binding.source_revision_id),
+        "event_keys": events,
+    }
+
+
+def _payload_digest(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
+def _rows(
+    session: Session, source_id: UUID, checkpoint: GmailVikunjaSyncCheckpoint
+) -> list[tuple[Any, ...]]:
+    statement = (
+        select(SemanticMessageState, SourceRecordRevision)
+        .join(SourceRecordRevision, SourceRecordRevision.id == SemanticMessageState.revision_id)
+        .where(
+            SemanticMessageState.source_id == source_id,
+            SemanticMessageState.outcome.in_(("CREATED", "UPDATED", "UNCHANGED")),
+        )
+        .order_by(SourceRecordRevision.observed_at, SourceRecordRevision.id)
+        .limit(_MAX_BATCH)
+    )
+    if checkpoint.baseline_observed_at is not None and checkpoint.baseline_revision_id is not None:
+        statement = statement.where(
+            or_(
+                SourceRecordRevision.observed_at > checkpoint.baseline_observed_at,
+                and_(
+                    SourceRecordRevision.observed_at == checkpoint.baseline_observed_at,
+                    SourceRecordRevision.id > checkpoint.baseline_revision_id,
+                ),
+            )
+        )
+    return list(session.execute(statement).all())
+
+
+def _resolve(
+    session: Session, state: SemanticMessageState, revision: SourceRecordRevision
+) -> tuple[SemanticTrackRoute, Coop] | None:
+    thread_id = revision.metadata_json.get("thread_id")
+    if not isinstance(thread_id, str):
+        return None
+    thread = session.scalar(
+        select(SourceRecord).where(
+            SourceRecord.source_id == revision.source_id,
+            SourceRecord.record_type == "GMAIL_THREAD",
+            SourceRecord.external_id == thread_id,
+        )
+    )
+    route = session.get(SemanticTrackRoute, thread.id) if thread else None
+    if route is None:
+        return None
+    link = session.get(ReviewedDomainTrack, route.track_key)
+    coop = session.get(Coop, link.coop_id) if link and link.coop_id else None
+    if coop is None:
+        return None
+    return route, coop
+
+
+def _stage(session: Session, plan_digest: str, operation: Any) -> GmailVikunjaOperation:
+    row = session.scalar(
+        select(GmailVikunjaOperation).where(
+            GmailVikunjaOperation.stable_key == operation.stable_key
+        )
+    )
+    payload_digest = _payload_digest(operation.payload)
+    if row is not None:
+        if row.payload_digest != payload_digest or row.candidate_digest != plan_digest:
+            raise ValueError("operation_key_collision")
+        return row
+    row = GmailVikunjaOperation(
+        stable_key=operation.stable_key,
+        kind=operation.kind,
+        candidate_digest=plan_digest,
+        payload_digest=payload_digest,
+        status="PENDING",
+        task_id=operation.task_id,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def run_once(
+    engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient
+) -> dict[str, Any]:
+    mode = SyncMode(config.mode)
+    with Session(engine) as session, session.begin():
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtext('gmail-vikunja-slice-a-v1'))"))
+        source_id = session.scalar(
+            select(SemanticMessageState.source_id)
+            .order_by(SemanticMessageState.updated_at.desc())
+            .limit(1)
+        )
+        if source_id is None:
+            return {"processed": 0, "created": 0, "updated": 0, "review": 0}
+        checkpoint = session.get(GmailVikunjaSyncCheckpoint, source_id)
+        if checkpoint is None:
+            latest = session.execute(
+                select(SourceRecordRevision.id, SourceRecordRevision.observed_at)
+                .where(SourceRecordRevision.source_id == source_id)
+                .order_by(SourceRecordRevision.observed_at.desc(), SourceRecordRevision.id.desc())
+                .limit(1)
+            ).first()
+            checkpoint = GmailVikunjaSyncCheckpoint(
+                source_id=source_id,
+                mode=mode.value,
+                baseline_revision_id=latest[0] if latest else None,
+                baseline_observed_at=latest[1] if latest else None,
+            )
+            session.add(checkpoint)
+            return {"processed": 0, "created": 0, "updated": 0, "review": 0}
+        if checkpoint.mode == SyncMode.BASELINE.value:
+            checkpoint.mode = mode.value
+        candidates = _rows(session, source_id, checkpoint)
+        plans: list[tuple[SemanticEvent, Any, GmailVikunjaCaseBinding | None]] = []
+        for state, revision in candidates:
+            resolved = _resolve(session, state, revision)
+            if resolved is None:
+                continue
+            route, coop = resolved
+            event = semantic_event_from_rows(state, revision, route, coop)
+            if event is None:
+                checkpoint.last_success_revision_id = revision.id
+                continue
+            binding = session.scalar(
+                select(GmailVikunjaCaseBinding).where(
+                    GmailVikunjaCaseBinding.source_id == source_id,
+                    GmailVikunjaCaseBinding.track_key == route.track_key,
+                )
+            )
+            event_keys = list(
+                session.scalars(
+                    select(GmailVikunjaEvent.event_key).where(
+                        GmailVikunjaEvent.source_id == source_id,
+                        GmailVikunjaEvent.binding_id == (binding.id if binding else None),
+                    )
+                )
+            )
+            plan = build_plan(event, mode=mode, existing=_existing(binding, event_keys))
+            plans.append((event, plan, binding))
+            if mode is SyncMode.BASELINE:
+                checkpoint.last_success_revision_id = revision.id
+            if mode is SyncMode.LIVE:
+                for operation in plan.operations:
+                    _stage(session, plan.candidate_digest, operation)
+        checkpoint.mode = mode.value
+    if mode is not SyncMode.LIVE:
+        shadow_digest = hashlib.sha256(
+            "\n".join(sorted(plan.candidate_digest for _, plan, _ in plans)).encode()
+        ).hexdigest()
+        return {
+            "processed": len(plans),
+            "created": 0,
+            "updated": 0,
+            "review": 0,
+            "candidate_digest": shadow_digest,
+        }
+
+    counts = {
+        "processed": len(plans),
+        "created": 0,
+        "updated": 0,
+        "review": 0,
+    }
+    for event, plan, binding in plans:
+        if event.shape is CaseShape.PACKAGE:
+            counts["review"] += 1
+            continue
+        task_id = binding.task_id if binding else None
+        for operation in plan.operations:
+            if operation.kind == "CREATE_TASK":
+                task_id = client.create_task(
+                    stable_key=operation.stable_key,
+                    title=str(operation.payload["title"]),
+                    description=str(operation.payload["description"]),
+                )
+                snapshot = hashlib.sha256(
+                    f"{operation.payload['title']}\x1f{operation.payload['description']}".encode()
+                ).hexdigest()
+                with Session(engine) as session, session.begin():
+                    binding = GmailVikunjaCaseBinding(
+                        source_id=UUID(event.source_id),
+                        track_key=event.track_key,
+                        coop_id=UUID(event.coop_id),
+                        instance_key=config.instance_key,
+                        project_id=config.project_id,
+                        task_id=task_id,
+                        shape=event.shape.value,
+                        source_revision_id=UUID(event.revision_id),
+                        field_baselines={key: state.value for key, state in event.fields.items()},
+                        task_snapshot_sha256=snapshot,
+                        muted=event.muted,
+                    )
+                    session.add(binding)
+                counts["created"] += 1
+            elif operation.kind == "UPDATE_TASK" and task_id is not None and binding is not None:
+                snapshot = client.update_task(
+                    task_id,
+                    title=str(operation.payload["title"]),
+                    description=str(operation.payload["description"]),
+                    expected_snapshot_sha256=str(operation.payload["expected_snapshot_sha256"]),
+                )
+                with Session(engine) as session, session.begin():
+                    current = session.get(GmailVikunjaCaseBinding, binding.id)
+                    if current is None:
+                        raise ValueError("binding_missing")
+                    current.task_snapshot_sha256 = snapshot
+                    current.source_revision_id = UUID(event.revision_id)
+                    current.field_baselines = {
+                        key: state.value for key, state in event.fields.items()
+                    }
+                counts["updated"] += 1
+            elif operation.kind == "APPEND_IN" and task_id is not None:
+                comment_id = client.append_in_comment(
+                    task_id, str(operation.payload["comment"]), str(operation.payload["event_key"])
+                )
+                with Session(engine) as session, session.begin():
+                    current_binding = session.scalar(
+                        select(GmailVikunjaCaseBinding).where(
+                            GmailVikunjaCaseBinding.source_id == UUID(event.source_id),
+                            GmailVikunjaCaseBinding.track_key == event.track_key,
+                        )
+                    )
+                    if current_binding is None:
+                        raise ValueError("binding_missing")
+                    session.add(
+                        GmailVikunjaEvent(
+                            source_id=UUID(event.source_id),
+                            revision_id=UUID(event.revision_id),
+                            binding_id=current_binding.id,
+                            message_id=event.message_id,
+                            thread_id=event.thread_id,
+                            event_key=str(operation.payload["event_key"]),
+                            direction="IN",
+                            status="DELIVERED",
+                            vikunja_comment_id=comment_id,
+                            observed_at=event.observed_at,
+                        )
+                    )
+            elif operation.kind == "MARK_REVIEW":
+                counts["review"] += 1
+            with Session(engine) as session, session.begin():
+                staged = session.scalar(
+                    select(GmailVikunjaOperation).where(
+                        GmailVikunjaOperation.stable_key == operation.stable_key
+                    )
+                )
+                if staged is None:
+                    raise ValueError("operation_missing")
+                staged.status = "REVIEW" if operation.kind == "MARK_REVIEW" else "APPLIED"
+                staged.task_id = task_id
+        with Session(engine) as session, session.begin():
+            checkpoint = session.get(GmailVikunjaSyncCheckpoint, UUID(event.source_id))
+            if checkpoint is None:
+                raise ValueError("checkpoint_missing")
+            checkpoint.last_success_revision_id = UUID(event.revision_id)
+    return counts
+
+
+def main() -> int:
+    try:
+        config = _config_from_env()
+        preflight = classify_cli_preflight(config)
+    except (TypeError, ValueError):
+        print(json.dumps({"outcome": "CONFIG_INVALID"}), file=sys.stderr)
+        return 2
+    if preflight != "OK":
+        print(json.dumps({"outcome": preflight}), file=sys.stderr)
+        return 2
+    try:
+        with httpx.Client(timeout=30, follow_redirects=False) as transport:
+            client = VikunjaIntakeClient(config, transport)
+            client.attest()
+            summary = run_once(default_engine, config, client)
+    except Exception:
+        print(json.dumps({"outcome": "FAILED"}), file=sys.stderr)
+        return 2
+    print(json.dumps(summary, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

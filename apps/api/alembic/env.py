@@ -6,6 +6,7 @@ from alembic import context
 from app import models  # noqa: F401
 from app.config import get_settings
 from app.db import Base
+from app.gmail_vikunja_sync import models as gmail_vikunja_sync_models  # noqa: F401
 from app.vikunja_agent_bridge import models as vikunja_bridge_models  # noqa: F401
 
 config = context.config
