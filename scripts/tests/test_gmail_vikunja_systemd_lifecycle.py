@@ -142,6 +142,10 @@ class LifecycleBase(unittest.TestCase):
         mode = 0o400 if credential else 0o600
         for name, content in (
             ("runtime.env", "".join(f"{k}={v}\n" for k, v in RUNTIME_KEYS.items())),
+            (
+                "network.env",
+                "DB_IP=192.0.2.10\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.11\nVIKUNJA_PORT=443\n",
+            ),
             ("image.env", f"IMAGE_ID={IMAGE_ID}\nSOURCE_REVISION={SHA}\n"),
             (
                 "activation",
@@ -219,7 +223,14 @@ class RunLifecycleTests(LifecycleBase):
         credential = self.tmp / "credentials"
         credential.mkdir()
         for name, content in (
-            ("runtime.env", "".join(f"{k}={v}\n" for k, v in RUNTIME_KEYS.items())),
+            (
+                "runtime.env",
+                "".join(f"{k}={v}\n" for k, v in RUNTIME_KEYS.items()),
+            ),
+            (
+                "network.env",
+                "DB_IP=192.0.2.10\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.11\nVIKUNJA_PORT=443\n",
+            ),
             ("image.env", f"IMAGE_ID={IMAGE_ID}\nSOURCE_REVISION={SHA}\n"),
             ("activation", f"GMAIL_VIKUNJA_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA={SHA}\n"),
             ("armed", "armed\n"),
@@ -236,6 +247,25 @@ class RunLifecycleTests(LifecycleBase):
         self.state(root)
         (root / "etc/coop-gmail-vikunja/armed").unlink()
         result = self.run_shadow(root, "live")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("WORKER_ARGV:", self.log.read_text())
+
+    def test_loopback_target_is_refused_at_run_time(self) -> None:
+        root = self.tmp / "root"
+        self.bundle(root)
+        state = self.state(root)
+        (state / "network.env").write_text(
+            "DB_IP=127.0.0.1\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.11\nVIKUNJA_PORT=443\n"
+        )
+        (state / "network.env").chmod(0o600)
+        runtime_env = state / "runtime.env"
+        # Rewrite the DB host in the runtime URL so only the binding validator
+        # can catch the loopback target.
+        runtime_env.write_text(
+            runtime_env.read_text().replace("192.0.2.10", "127.0.0.1")
+        )
+        runtime_env.chmod(0o600)
+        result = self.run_shadow(root)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertNotIn("WORKER_ARGV:", self.log.read_text())
 

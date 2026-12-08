@@ -19,6 +19,7 @@ Environment=DOCKER_CONFIG=/run/coop-gmail-vikunja/docker-config
 # Root-owned 0600 state files are injected as 0400 credentials so the
 # unprivileged service user never needs read access to /etc/coop-gmail-vikunja.
 LoadCredential=runtime.env:/etc/coop-gmail-vikunja/runtime.env
+LoadCredential=network.env:/etc/coop-gmail-vikunja/network.env
 LoadCredential=image.env:/etc/coop-gmail-vikunja/image.env
 LoadCredential=activation:/etc/coop-gmail-vikunja/activation
 LoadCredential=armed:/etc/coop-gmail-vikunja/armed

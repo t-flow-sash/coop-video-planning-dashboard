@@ -72,13 +72,14 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
     def test_service_receives_protected_state_as_credentials(self) -> None:
         service = read("coop-gmail-vikunja.service")
         runner = read("run")
-        for name in ("runtime.env", "image.env", "activation", "armed"):
+        for name in ("runtime.env", "network.env", "image.env", "activation", "armed"):
             self.assertIn(f"LoadCredential={name}:/etc/coop-gmail-vikunja/{name}", service)
         # The service user attests the credential copies itself; there is no
         # privileged pre-validation that could read the 0600 source files.
         self.assertIn('CREDENTIALS_DIRECTORY', runner)
         self.assertIn('validator_args+=(--credential)', runner)
         self.assertIn('"${validator_args[@]}" "$env_file"', runner)
+        self.assertIn('"$libexec/validate-network-bindings" "$env_file" "$network_file"', runner)
         self.assertIn('--env-file "$env_file"', runner)
         # Secrets must never be assembled as argv entries.
         self.assertNotIn('--env "$line"', runner)

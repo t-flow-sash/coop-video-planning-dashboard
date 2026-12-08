@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# One run per ref: a new push cancels the superseded run instead of letting two
+# jobs fight over the same 127.0.0.1:55435 service port and the root probe lock.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   quality:
     runs-on: [self-hosted, linux, x64, repo-coop-video-planning-dashboard]

@@ -47,6 +47,12 @@ quarantine_file="$state_dir/restore-quarantine"
 validator_args=()
 if [[ "$credential" == true ]]; then validator_args+=(--credential); fi
 "$libexec/validate-runtime-env" "${validator_args[@]}" "$env_file"
+# The same validator that install and verify call runs on every start, so a
+# hostname, IPv6, loopback or link-local target can never reach the worker.
+network_file="$state_dir/network.env"
+[[ -f "$network_file" && ! -L "$network_file" ]] || exit 2
+[[ "$(stat -c '%u %a' "$network_file")" == "$(id -u) $file_mode" ]] || exit 2
+"$libexec/validate-network-bindings" "$env_file" "$network_file"
 [[ -f "$image_file" && ! -L "$image_file" ]] || exit 2
 [[ "$(stat -c '%u %a' "$image_file")" == "$(id -u) $file_mode" ]] || exit 2
 
