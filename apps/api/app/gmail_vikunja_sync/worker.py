@@ -335,7 +335,18 @@ def _persist_operation_remote_id(engine: Engine, stable_key: str, remote_id: int
         row.remote_id = remote_id
 
 
-def _revalidate_planned_event(session: Session, event: SemanticEvent) -> None:
+def _handoff_digest(*rows: Any) -> str:
+    snapshot = [
+        {column.key: getattr(row, column.key) for column in row.__table__.columns} for row in rows
+    ]
+    return hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
+def _revalidate_planned_event(
+    session: Session, event: SemanticEvent, expected_handoff_digest: str
+) -> None:
     revision_id = UUID(event.revision_id)
     state = session.get(SemanticMessageState, revision_id)
     revision = session.get(SourceRecordRevision, revision_id)
@@ -346,8 +357,54 @@ def _revalidate_planned_event(session: Session, event: SemanticEvent) -> None:
         raise ValueError("writer_handoff_changed")
     route, coop = resolved
     current = semantic_event_from_rows(state, revision, route, coop)
-    if current != event:
+    if current != event or _handoff_digest(state, revision, route, coop) != expected_handoff_digest:
         raise ValueError("writer_handoff_changed")
+
+
+def _reconcile_committed_operation(
+    operation: GmailVikunjaOperation, client: VikunjaIntakeClient
+) -> None:
+    if operation.payload_digest != _payload_digest(operation.payload):
+        raise ValueError("operation_commitment_invalid")
+    payload = operation.payload
+    if operation.kind in {"CREATE_TASK", "CREATE_MASTER", "CREATE_DELIVERABLE"}:
+        client.reconcile_created_task(
+            title=str(payload["title"]),
+            description=str(payload["description"]),
+            remote_id=operation.remote_id,
+        )
+        return
+    if operation.task_id is None:
+        raise ValueError("operation_target_missing")
+    if operation.kind == "UPDATE_TASK":
+        client.reconcile_updated_task(
+            operation.task_id,
+            title=str(payload["title"]),
+            description=str(payload["description"]),
+        )
+    elif operation.kind in {"APPEND_IN", "MARK_REVIEW"}:
+        client.reconcile_comment(
+            operation.task_id,
+            comment=str(payload["comment"]),
+            key=str(payload["event_key"]),
+        )
+    elif operation.kind == "LINK_DELIVERABLE":
+        client.reconcile_relation(int(payload["parent_task_id"]), int(payload["child_task_id"]))
+    else:
+        raise ValueError("operation_not_reconcilable")
+
+
+def _reconcile_open_operations(engine: Engine, client: VikunjaIntakeClient) -> None:
+    with Session(engine) as session:
+        operations = list(
+            session.scalars(
+                select(GmailVikunjaOperation)
+                .where(GmailVikunjaOperation.status.in_(("ATTEMPTING", "UNCERTAIN")))
+                .order_by(GmailVikunjaOperation.created_at, GmailVikunjaOperation.id)
+            )
+        )
+        for operation in operations:
+            _reconcile_committed_operation(operation, client)
 
 
 def run_once(engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient) -> dict[str, Any]:
@@ -367,6 +424,7 @@ def _run_once_locked(
     engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient
 ) -> dict[str, Any]:
     mode = SyncMode(config.mode)
+    _reconcile_open_operations(engine, client)
     with Session(engine) as session, session.begin():
         source_id = UUID(config.source_id)
         source_exists = session.scalar(
@@ -396,7 +454,7 @@ def _run_once_locked(
         validate_mode_transition(stored_mode, mode)
         candidates = _rows(session, source_id, checkpoint)
         ensure_candidate_window_complete(len(candidates))
-        plans: list[tuple[SemanticEvent, Any, GmailVikunjaCaseBinding | None]] = []
+        plans: list[tuple[SemanticEvent, Any, GmailVikunjaCaseBinding | None, str]] = []
         planned_tracks: set[str] = set()
         for state, revision in candidates:
             resolved = _resolve(session, state, revision)
@@ -439,11 +497,11 @@ def _run_once_locked(
             )
             existing = None if replay_full_create else _existing(binding, event_keys)
             plan = build_plan(event, mode=mode, existing=existing)
-            plans.append((event, plan, binding))
+            plans.append((event, plan, binding, _handoff_digest(state, revision, route, coop)))
             if mode is SyncMode.BASELINE:
                 checkpoint.last_success_revision_id = revision.id
         candidate_digest = hashlib.sha256(
-            "\n".join(sorted(plan.candidate_digest for _, plan, _ in plans)).encode()
+            "\n".join(sorted(plan.candidate_digest for _, plan, _, _ in plans)).encode()
         ).hexdigest()
         if mode is SyncMode.SHADOW:
             if (
@@ -463,9 +521,10 @@ def _run_once_locked(
                 or checkpoint.shadow_candidate_count != len(plans)
             ):
                 raise ValueError("shadow_gate_not_satisfied")
-            for _event, plan, _binding in plans:
+            for _event, plan, _binding, _handoff in plans:
                 for operation in plan.operations:
-                    _stage(session, plan.candidate_digest, operation)
+                    if operation.kind != "LINK_DELIVERABLE":
+                        _stage(session, plan.candidate_digest, operation)
         checkpoint.mode = mode.value
     if mode is not SyncMode.LIVE:
         return {
@@ -482,11 +541,26 @@ def _run_once_locked(
         "updated": 0,
         "review": 0,
     }
-    for event, plan, binding in plans:
+    for event, plan, binding, handoff_digest in plans:
         task_id = binding.task_id if binding else None
         master_binding_id = binding.id if binding else None
         deliverable_task_ids: dict[str, int] = {}
         for operation in plan.operations:
+            if operation.kind == "LINK_DELIVERABLE":
+                linked_task_id = deliverable_task_ids.get(str(operation.payload["deliverable_key"]))
+                if task_id is None or linked_task_id is None:
+                    raise ValueError("deliverable_binding_missing")
+                operation = replace(
+                    operation,
+                    payload={
+                        **operation.payload,
+                        "parent_task_id": task_id,
+                        "child_task_id": linked_task_id,
+                    },
+                    task_id=task_id,
+                )
+                with Session(engine) as session, session.begin():
+                    _stage(session, plan.candidate_digest, operation)
             with Session(engine) as session, session.begin():
                 staged = session.scalar(
                     select(GmailVikunjaOperation).where(
@@ -513,7 +587,11 @@ def _run_once_locked(
                     raise ValueError("operation_requires_reconciliation")
                 if not reconcile_only:
                     operation_dispatch_identity_gate(client)
-                    _revalidate_planned_event(session, event)
+                    _revalidate_planned_event(session, event, handoff_digest)
+                    if staged.task_id is None and task_id is not None:
+                        staged.task_id = task_id
+                    elif task_id is not None and staged.task_id != task_id:
+                        raise ValueError("operation_target_conflict")
                     staged.status = "ATTEMPTING"
                     staged.attempts += 1
             operation_result_task_id = task_id
@@ -786,7 +864,6 @@ def main() -> int:
     try:
         with httpx.Client(timeout=30, follow_redirects=False) as transport:
             client = VikunjaIntakeClient(config, transport)
-            client.attest()
             summary = run_once(default_engine, config, client)
     except Exception:
         print(json.dumps({"outcome": "FAILED"}), file=sys.stderr)

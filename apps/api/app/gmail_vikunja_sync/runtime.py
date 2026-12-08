@@ -207,6 +207,18 @@ class VikunjaIntakeClient:
             and marker in task["description"].splitlines()
         ]
 
+    def _attest_created_task_id(self, task_id: int, title: str, description: str) -> int:
+        readback = self._get(f"/tasks/{task_id}")
+        if (
+            not isinstance(readback, dict)
+            or readback.get("id") != task_id
+            or readback.get("project_id") != self._config.project_id
+            or readback.get("title") != title
+            or readback.get("description") != description
+        ):
+            raise ValueError("vikunja_task_readback_failed")
+        return task_id
+
     def create_task(
         self,
         *,
@@ -231,7 +243,10 @@ class VikunjaIntakeClient:
                 or not isinstance(existing[0].get("id"), int)
             ):
                 raise ValueError("case_marker_conflict")
-            return int(existing[0]["id"])
+            task_id = int(existing[0]["id"])
+            if persist_remote_id is not None:
+                persist_remote_id(task_id)
+            return self._attest_created_task_id(task_id, title, description)
         try:
             status, created = self._request(
                 "POST",
@@ -251,22 +266,16 @@ class VikunjaIntakeClient:
                 or matches[0].get("description") != description
             ):
                 raise ValueError("vikunja_task_write_uncertain")
-            return int(matches[0]["id"])
+            task_id = int(matches[0]["id"])
+            if persist_remote_id is not None:
+                persist_remote_id(task_id)
+            return self._attest_created_task_id(task_id, title, description)
         if not isinstance(created, dict) or not isinstance(created.get("id"), int):
             raise ValueError("vikunja_task_write_uncertain")
         task_id = int(created["id"])
         if persist_remote_id is not None:
             persist_remote_id(task_id)
-        readback = self._get(f"/tasks/{task_id}")
-        if (
-            not isinstance(readback, dict)
-            or readback.get("id") != task_id
-            or readback.get("project_id") != self._config.project_id
-            or readback.get("title") != title
-            or readback.get("description") != description
-        ):
-            raise ValueError("vikunja_task_readback_failed")
-        return task_id
+        return self._attest_created_task_id(task_id, title, description)
 
     def update_task(
         self,

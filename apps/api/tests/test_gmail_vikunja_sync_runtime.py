@@ -238,6 +238,8 @@ def test_ambiguous_create_response_reconciles_before_retry() -> None:
             if list_count == 1:
                 return httpx.Response(200, json={"items": [], "total": 0, "total_pages": 1})
             return httpx.Response(200, json={"items": [task], "total": 1, "total_pages": 1})
+        if request.url.path == "/api/v2/tasks/55":
+            return httpx.Response(200, json=task)
         raise AssertionError(request.url)
 
     client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
