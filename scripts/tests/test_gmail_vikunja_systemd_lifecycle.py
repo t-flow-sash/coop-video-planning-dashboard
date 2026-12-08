@@ -164,7 +164,10 @@ class RunLifecycleTests(LifecycleBase):
         self, root: Path, *args: str, **extra: str
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(root / "usr/local/libexec/coop-gmail-vikunja/run"), *(args or ("shadow",))],
+            [
+                str(root / "usr/local/libexec/coop-gmail-vikunja/run"),
+                *(args or ("shadow",)),
+            ],
             env=self.environment(COOP_GMAIL_VIKUNJA_ROOT=str(root), **extra),
             capture_output=True,
             text=True,
@@ -189,7 +192,9 @@ class RunLifecycleTests(LifecycleBase):
         # Exit 2 is the worker's own failure status; a failing cleanup must not
         # rewrite it to 1.
         self.assertEqual(result.returncode, 2, result.stderr)
-        result = self.run_shadow(root, STUB_WORKER_EXIT="7", STUB_PRESENT_EXIT="0", STUB_RM_EXIT="1")
+        result = self.run_shadow(
+            root, STUB_WORKER_EXIT="7", STUB_PRESENT_EXIT="0", STUB_RM_EXIT="1"
+        )
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertIn("container cleanup failed", result.stderr)
 
@@ -197,7 +202,9 @@ class RunLifecycleTests(LifecycleBase):
         root = self.tmp / "root"
         self.bundle(root)
         self.state(root)
-        result = self.run_shadow(root, STUB_WORKER_EXIT="0", STUB_PRESENT_EXIT="0", STUB_RM_EXIT="0")
+        result = self.run_shadow(
+            root, STUB_WORKER_EXIT="0", STUB_PRESENT_EXIT="0", STUB_RM_EXIT="0"
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("docker rm -f stub-container-id", self.log.read_text())
 
@@ -207,13 +214,13 @@ class RunLifecycleTests(LifecycleBase):
         self.state(root)
         runtime = root / "run" / "coop-gmail-vikunja"
         runtime.mkdir(parents=True, exist_ok=True)
-        lock = open(runtime / "run.lock", "a+", encoding="utf-8")
-        try:
+        lock_path = runtime / "run.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = self.run_shadow(root)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            lock.close()
+            try:
+                result = self.run_shadow(root)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertNotIn("WORKER_ARGV:", self.log.read_text())
 
@@ -232,7 +239,10 @@ class RunLifecycleTests(LifecycleBase):
                 "DB_IP=192.0.2.10\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.11\nVIKUNJA_PORT=443\n",
             ),
             ("image.env", f"IMAGE_ID={IMAGE_ID}\nSOURCE_REVISION={SHA}\n"),
-            ("activation", f"GMAIL_VIKUNJA_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA={SHA}\n"),
+            (
+                "activation",
+                f"GMAIL_VIKUNJA_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA={SHA}\n",
+            ),
             ("armed", "armed\n"),
         ):
             path = credential / name
@@ -292,10 +302,20 @@ class InstallLifecycleTests(LifecycleBase):
         subprocess.run(
             [str(bundle / "update-release-manifest")], check=True, capture_output=True
         )
-        git = ["git", "-C", str(bundle), "-c", "user.name=ci", "-c", "user.email=ci@example.invalid"]
+        git = [
+            "git",
+            "-C",
+            str(bundle),
+            "-c",
+            "user.name=ci",
+            "-c",
+            "user.email=ci@example.invalid",
+        ]
         subprocess.run([*git, "init", "--quiet"], check=True, capture_output=True)
         subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
-        subprocess.run([*git, "commit", "--quiet", "-m", "bundle"], check=True, capture_output=True)
+        subprocess.run(
+            [*git, "commit", "--quiet", "-m", "bundle"], check=True, capture_output=True
+        )
         revision = subprocess.run(
             ["git", "-C", str(bundle), "rev-parse", "HEAD"],
             check=True,
@@ -347,11 +367,23 @@ class InstallLifecycleTests(LifecycleBase):
         result = self.install(bundle, root, revision)
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = {}
-        for line in (DEPLOY / "expected-release.sha256").read_text().splitlines():
+        for line in (bundle / "expected-release.sha256").read_text().splitlines():
             digest, name = line.split(maxsplit=1)
             manifest[name.strip()] = digest
+        updater_digest, updater_name = (
+            (bundle / "expected-release-updater.sha256").read_text().split(maxsplit=1)
+        )
+        manifest[updater_name.strip()] = updater_digest
         libexec = root / "usr/local/libexec/coop-gmail-vikunja"
-        for name in ("run", "rollback", "validate-network-bindings", "verify"):
+        for name in (
+            "run",
+            "rollback",
+            "validate-network-bindings",
+            "verify",
+            "install",
+            "verify-units",
+            "update-release-manifest",
+        ):
             self.assertEqual(sha256(libexec / name), manifest[name], name)
             self.assertEqual((libexec / name).stat().st_mode & 0o777, 0o755)
         doc = root / "usr/local/share/doc/coop-gmail-vikunja/README.md"
@@ -376,9 +408,17 @@ class InstallLifecycleTests(LifecycleBase):
             (state / "network.env").read_text(),
             "DB_IP=192.0.2.10\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.11\nVIKUNJA_PORT=443\n",
         )
-        self.assertEqual((state / "restore-quarantine").read_text(), "restore-quarantine\n")
+        self.assertEqual(
+            (state / "restore-quarantine").read_text(), "restore-quarantine\n"
+        )
         self.assertFalse((state / "armed").exists())
-        for name in ("runtime.env", "image.env", "activation", "network.env", "restore-quarantine"):
+        for name in (
+            "runtime.env",
+            "image.env",
+            "activation",
+            "network.env",
+            "restore-quarantine",
+        ):
             self.assertEqual((state / name).stat().st_mode & 0o777, 0o600, name)
 
     def test_install_refuses_wrong_revision_and_dirty_tree(self) -> None:
@@ -433,7 +473,9 @@ class InstallLifecycleTests(LifecycleBase):
                 "--vikunja-port",
                 "443",
             ],
-            env=self.environment(STUB_SOURCE_REVISION=revision, COOP_GMAIL_VIKUNJA_EXPORT="1"),
+            env=self.environment(
+                STUB_SOURCE_REVISION=revision, COOP_GMAIL_VIKUNJA_EXPORT="1"
+            ),
             capture_output=True,
             text=True,
             check=False,

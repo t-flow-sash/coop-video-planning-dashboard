@@ -107,8 +107,11 @@ def main() -> int:
             "schema_drift": drifted,
         }
         if uncertain:
+            # Exit 4, not 3: the oneshot unit maps exit 3 to SuccessExitStatus
+            # because that code means "another run holds the lock". A hung
+            # ATTEMPTING/UNCERTAIN operation must stay a failed unit.
             print(json.dumps({**result, "outcome": "UNCERTAIN_OPERATIONS"}), file=sys.stderr)
-            return 3
+            return 4
         if drifted:
             print(json.dumps({**result, "outcome": "SCHEMA_DRIFT"}), file=sys.stderr)
             return 2

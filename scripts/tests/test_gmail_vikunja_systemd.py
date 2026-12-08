@@ -60,6 +60,7 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         ):
             self.assertIn(required, service)
         self.assertNotIn("SuccessExitStatus=2", service)
+        self.assertNotIn("SuccessExitStatus=4", service)
         self.assertNotIn("TimeoutStartSec=30min", service)
         # Lock contention (exit 3) must stay below the 15min timer period.
         timer = read("coop-gmail-vikunja.timer")
@@ -73,13 +74,17 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         service = read("coop-gmail-vikunja.service")
         runner = read("run")
         for name in ("runtime.env", "network.env", "image.env", "activation", "armed"):
-            self.assertIn(f"LoadCredential={name}:/etc/coop-gmail-vikunja/{name}", service)
+            self.assertIn(
+                f"LoadCredential={name}:/etc/coop-gmail-vikunja/{name}", service
+            )
         # The service user attests the credential copies itself; there is no
         # privileged pre-validation that could read the 0600 source files.
-        self.assertIn('CREDENTIALS_DIRECTORY', runner)
-        self.assertIn('validator_args+=(--credential)', runner)
+        self.assertIn("CREDENTIALS_DIRECTORY", runner)
+        self.assertIn("validator_args+=(--credential)", runner)
         self.assertIn('"${validator_args[@]}" "$env_file"', runner)
-        self.assertIn('"$libexec/validate-network-bindings" "$env_file" "$network_file"', runner)
+        self.assertIn(
+            '"$libexec/validate-network-bindings" "$env_file" "$network_file"', runner
+        )
         self.assertIn('--env-file "$env_file"', runner)
         # Secrets must never be assembled as argv entries.
         self.assertNotIn('--env "$line"', runner)
@@ -145,9 +150,13 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             env = Path(directory) / "runtime.env"
-            env.write_text("".join(f"{key}={value}\n" for key, value in allowed.items()))
+            env.write_text(
+                "".join(f"{key}={value}\n" for key, value in allowed.items())
+            )
             env.chmod(0o600)
-            self.assertEqual(subprocess.run([str(validator), str(env)], check=False).returncode, 0)
+            self.assertEqual(
+                subprocess.run([str(validator), str(env)], check=False).returncode, 0
+            )
             for invalid in (
                 "PYTHONPATH=/state",
                 "LD_PRELOAD=/state/evil.so",
@@ -159,21 +168,27 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
                 "UNKNOWN=value",
             ):
                 env.write_text(
-                    "".join(f"{key}={value}\n" for key, value in allowed.items()) + invalid + "\n"
+                    "".join(f"{key}={value}\n" for key, value in allowed.items())
+                    + invalid
+                    + "\n"
                 )
                 self.assertNotEqual(
                     subprocess.run([str(validator), str(env)], check=False).returncode,
                     0,
                     invalid,
                 )
-            env.write_text("".join(f"{key}={value}\n" for key, value in allowed.items()))
+            env.write_text(
+                "".join(f"{key}={value}\n" for key, value in allowed.items())
+            )
             env.chmod(0o644)
             self.assertNotEqual(
                 subprocess.run([str(validator), str(env)], check=False).returncode, 0
             )
             env.chmod(0o400)
             self.assertEqual(
-                subprocess.run([str(validator), "--credential", str(env)], check=False).returncode,
+                subprocess.run(
+                    [str(validator), "--credential", str(env)], check=False
+                ).returncode,
                 0,
             )
             self.assertNotEqual(
@@ -253,11 +268,15 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         self.assertLess(quarantine, first_kubectl_write)
         self.assertIn("coop-gmail-vikunja/verify disarmed", restore)
 
-    def test_firewall_service_reapplies_least_privilege_rules_before_worker(self) -> None:
+    def test_firewall_service_reapplies_least_privilege_rules_before_worker(
+        self,
+    ) -> None:
         service = read("coop-gmail-vikunja.service")
         firewall_unit = read("coop-gmail-vikunja-firewall.service")
         firewall = read("install-egress-firewall")
-        self.assertIn("Requires=docker.service coop-gmail-vikunja-firewall.service", service)
+        self.assertIn(
+            "Requires=docker.service coop-gmail-vikunja-firewall.service", service
+        )
         self.assertIn("Before=coop-gmail-vikunja.service", firewall_unit)
         self.assertIn("CapabilityBoundingSet=CAP_NET_ADMIN", firewall_unit)
         self.assertIn("ipt -F COOP_GMAIL_VIKUNJA", firewall)
@@ -341,14 +360,14 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             "--shell /usr/sbin/nologin",
             'usermod -aG docker "$runtime_user"',
             "--root",
-            "git -C \"$base\" rev-parse HEAD",
-            "git -C \"$base\" diff --quiet --exit-code",
+            'git -C "$base" rev-parse HEAD',
+            'git -C "$base" diff --quiet --exit-code',
             "validate-network-bindings",
             "sha256sum --check --strict expected-release.sha256",
             "attest",
             "Stage -> verify -> activate",
             "write_state",
-            "mv -f -- \"$tmp\" \"$target\"",
+            'mv -f -- "$tmp" "$target"',
             "restore-quarantine",
             "systemd-analyze verify",
         ):
@@ -365,7 +384,7 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             rollback.index("sha256sum --check --strict"),
             rollback.index('exec "$bundle/install"'),
         )
-        self.assertIn('[[ $# -ge 2 ]]', rollback)
+        self.assertIn("[[ $# -ge 2 ]]", rollback)
 
     def test_uninstall_warns_about_secret_material(self) -> None:
         uninstall = read("uninstall")
@@ -386,25 +405,39 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             actual = hashlib.sha256((DEPLOY / name).read_bytes()).hexdigest()
             self.assertEqual(actual, digest, name)
         updater = read("update-release-manifest")
-        updater_match = re.search(r"files=\((.*?)\)", updater, re.S)
+        updater_match = re.search(r"files=\(\n(.*?)\n\)", updater, re.DOTALL)
         self.assertIsNotNone(updater_match)
         assert updater_match is not None
         listed = set(updater_match.group(1).split())
         self.assertEqual(set(recorded), listed)
+        self.assertNotIn("update-release-manifest", listed)
+        updater_line = (DEPLOY / "expected-release-updater.sha256").read_text().strip()
+        updater_digest, updater_name = updater_line.split(maxsplit=1)
+        self.assertEqual(updater_name.strip(), "update-release-manifest")
+        self.assertEqual(
+            hashlib.sha256(
+                (DEPLOY / "update-release-manifest").read_bytes()
+            ).hexdigest(),
+            updater_digest,
+        )
         installer = read("install")
-        libexec_match = re.search(r"libexec_files=\((.*?)\)", installer, re.S)
+        libexec_match = re.search(r"libexec_files=\((.*?)\)", installer, re.DOTALL)
         self.assertIsNotNone(libexec_match)
         assert libexec_match is not None
         installed = set(libexec_match.group(1).split())
-        unit_match = re.search(r"unit_files=\((.*?)\)", installer, re.S)
+        unit_match = re.search(r"unit_files=\((.*?)\)", installer, re.DOTALL)
         self.assertIsNotNone(unit_match)
         assert unit_match is not None
         installed |= set(unit_match.group(1).split())
         installed |= {"README.md"}
-        self.assertLessEqual(installed, listed)
+        self.assertLessEqual(installed - {"update-release-manifest"}, listed)
+        self.assertIn("install", installed)
+        self.assertIn("verify-units", installed)
+        self.assertIn("update-release-manifest", installed)
         # Every installed file must also be attested by the manifest check.
         self.assertIn('attest "$libexec_dir/$file"', installer)
         self.assertIn('attest "$unit_dir/$file"', installer)
+        self.assertIn("expected-release-updater.sha256", installer)
 
     def test_deployment_path_has_no_gmail_calendar_or_discord_client(self) -> None:
         patterns = (
@@ -424,7 +457,9 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="ignore")
             for pattern in patterns:
                 self.assertNotIn(pattern, text, f"{pattern} in {path.name}")
-        health = (ROOT / "apps" / "api" / "app" / "gmail_vikunja_sync" / "health.py").read_text()
+        health = (
+            ROOT / "apps" / "api" / "app" / "gmail_vikunja_sync" / "health.py"
+        ).read_text()
         for pattern in patterns:
             self.assertNotIn(pattern, health)
 
@@ -453,7 +488,9 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
                 "PATH": f"{binary}:{os.environ['PATH']}",
                 "COOP_GMAIL_VIKUNJA_CONFIG": str(config),
             }
-            result = subprocess.run([str(DEPLOY / "install-egress-firewall")], env=environment, check=False)
+            result = subprocess.run(
+                [str(DEPLOY / "install-egress-firewall")], env=environment, check=False
+            )
             self.assertEqual(result.returncode, 0)
             calls = log.read_text()
             self.assertIn(
@@ -481,12 +518,31 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertEqual(log.read_text(), "")
 
-    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze not available")
+    @unittest.skipUnless(
+        shutil.which("systemd-analyze"), "systemd-analyze not available"
+    )
     def test_units_pass_systemd_analyze_verify(self) -> None:
         result = subprocess.run(
             [str(DEPLOY / "verify-units")], capture_output=True, text=True, check=False
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_firewall_unit_keeps_netfilter_address_families(self) -> None:
+        # systemd-analyze verify accepts a unit that cannot open AF_INET.
+        # Assert the effective directives the runtime actually needs.
+        firewall = read("coop-gmail-vikunja-firewall.service")
+        worker = read("coop-gmail-vikunja.service")
+        self.assertIn(
+            "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            firewall,
+        )
+        self.assertRegex(firewall, r"(?m)^RestrictNamespaces=no$")
+        self.assertNotRegex(firewall, r"(?m)^RestrictNamespaces=yes$")
+        self.assertIn("CapabilityBoundingSet=CAP_NET_ADMIN", firewall)
+        # The relaxation is firewall-unit only.
+        self.assertIn("RestrictAddressFamilies=AF_UNIX AF_NETLINK\n", worker)
+        self.assertRegex(worker, r"(?m)^RestrictNamespaces=yes$")
+        self.assertNotIn("AF_INET", worker)
 
 
 if __name__ == "__main__":

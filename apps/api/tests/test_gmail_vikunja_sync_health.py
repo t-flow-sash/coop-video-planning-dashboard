@@ -142,11 +142,12 @@ def test_healthy_run_returns_zero(
     }
 
 
-def test_uncertain_operations_exit_three(
+def test_uncertain_operations_exit_four(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _patch(monkeypatch, session=_Session(checkpoints=1, uncertain=2, head="head"))
-    assert health.main() == 3
+    # Must not be 3: the oneshot unit treats exit 3 as a successful lock skip.
+    assert health.main() == 4
     captured = capsys.readouterr()
     payload = json.loads(captured.err)
     assert payload["outcome"] == "UNCERTAIN_OPERATIONS"

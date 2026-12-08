@@ -61,7 +61,8 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 # Exit 3 = another run holds the lock (skipped tick, not a failure). Exit 2 is
-# the worker's own failure status and must stay a failed unit.
+# the worker's own failure status. Exit 4 is `run health` reporting
+# ATTEMPTING/UNCERTAIN operations. Neither 2 nor 4 may be treated as success.
 SuccessExitStatus=3
 # Stay below the 15min timer period so a hung run never overlaps the next tick.
 TimeoutStartSec=10min

@@ -27,9 +27,13 @@ sudo infrastructure/gmail-vikunja-systemd/install \
 
 Vorher müssen Image-ID, OCI-Revision und `/app/image-source-revision` denselben Merge-SHA tragen. Die Runtime-URL muss HTTPS mit explizitem Port sein. HTTP wird vom Worker abgewiesen. Der Installer legt den Systemaccount `coop-gmail-vikunja` an, setzt eine vorhandene Gruppe `docker` voraus und startet den Dienst nicht. Solange `restore-quarantine` liegt, ist `live` blockiert; `health`, `baseline` und `shadow` bleiben als manuelle, sende- und mutationsfreie Läufe möglich.
 
+**Release-Attestierung:** `expected-release.sha256` hasht jede ausgelieferte Datei, inklusive `install`, `verify-units` und `update-release-manifest`. Der Manifest-Updater hasht sich selbst nicht im selben Schreibvorgang: er schreibt die Nutzlast-Hashes nach `expected-release.sha256` und seinen eigenen Hash nach `expected-release-updater.sha256`. `install` kopiert das gesamte `libexec_files`-Set (inkl. `install`, `verify-units`, `update-release-manifest`) und prüft die installierten Bytes gegen beide Manifeste. `verify` wiederholt diese Prüfung gegen die installierten Pfade.
+
 **Bundle-Vertrauensanker:** Liegt das Bundle in einem Git-Arbeitsbaum, bricht `install` ab, wenn `--source-revision` nicht exakt `git rev-parse HEAD` entspricht oder `git diff --exit-code` Änderungen meldet. Reine Export-Tarballs ohne `.git` werden nur mit explizitem `COOP_GMAIL_VIKUNJA_EXPORT=1` akzeptiert und dann allein über `expected-release.sha256` geprüft. Nach dem Kopieren prüft `install` die gestagten **und** die installierten Bytes (`sha256sum` gegen das Manifest), bevor Zustandsdateien geschrieben werden: Stage → Verify → Activate; Zustandsdateien selbst werden über `tmp` + `fsync` + `mv` atomar ersetzt. `rollback` attestiert das Zielbundle vor der Ausführung und verlangt Image-Pin und Revision explizit; es führt `install` nie ungeprüft aus. Ein `--root <dir>`-Sandbox-Modus (nur für Staging/CI) erlaubt denselben Ablauf ohne Host-Rechte.
 
-**Exit-Codes:** `0` = Lauf erfolgreich, `2` = Worker-/Vorbedingungsfehler, `3` = ein anderer Lauf hält bereits den Lock (übersprungener Tick, von systemd via `SuccessExitStatus=3` als Erfolg gewertet). `TimeoutStartSec=10min` liegt unter der 15-Minuten-Timerperiode; der Timer feuert zusätzlich einmal `OnBootSec=2min` nach dem Booten.
+**Exit-Codes des Wrappers (`run`):** `0` = Lauf erfolgreich, `2` = Worker-/Vorbedingungsfehler, `3` = ein anderer Lauf hält bereits den Lock (übersprungener Tick, von systemd via `SuccessExitStatus=3` als Erfolg gewertet). Nur Exit 3 steht in `SuccessExitStatus`. `TimeoutStartSec=10min` liegt unter der 15-Minuten-Timerperiode; der Timer feuert zusätzlich einmal `OnBootSec=2min` nach dem Booten.
+
+**Exit-Codes von `run health` (Worker-Prozess, nicht der Lock):** `0` = gesund, `2` = Rollen-Mismatch oder Schema-Drift, `4` = mindestens eine `ATTEMPTING`/`UNCERTAIN`-Operation, `1` = sonstiger Fehler (nur Kategorie). Exit 4 ist bewusst nicht 3 und nicht in `SuccessExitStatus`: ein Live-Tick mit hängender Operation darf nicht als `Result=success` erscheinen.
 
 ## Baseline und zwei Shadows
 
@@ -44,7 +48,9 @@ sudo /usr/local/libexec/coop-gmail-vikunja/run shadow
 
 `baseline` ist **no-catch-up** und darf keine Vikunja-Mutation erzeugen. Danach müssen zwei identische Shadows denselben Candidate-Digest/-Count und `shadow_consecutive_matches >= 2` liefern. Zusätzlich read-only belegen: Source/Checkpoint, Actor-/Bot-Pin, mute-Zähler, Operations-/Outbox-Zähler, keine `ATTEMPTING`/`UNCERTAIN`-Operation und keine externe Mutation.
 
-`run health` ist das Preflight-Gate: es attestiert `SELECT current_user` gegen die gepinnte Rolle `gmail_vikunja_writer`, vergleicht den Alembic-Head der Datenbank mit dem Repository-Head und liefert `0` (gesund), `3` (mindestens eine `ATTEMPTING`/`UNCERTAIN`-Operation) oder `2` (Rollen-Mismatch bzw. Schema-Drift). Fehler werden nur als feste Kategorie (`configuration_invalid`, `vikunja_unreachable`, `database_error`, `runtime_io_error`, `unexpected_error`) geloggt, nie mit Exception-Text.
+`run health` ist das Preflight-Gate: es attestiert `SELECT current_user` gegen die gepinnte Rolle `gmail_vikunja_writer` und vergleicht den Alembic-Head der Datenbank mit dem Repository-Head. Die Exit-Codes stehen oben; Fehler werden nur als feste Kategorie (`configuration_invalid`, `vikunja_unreachable`, `database_error`, `runtime_io_error`, `unexpected_error`) geloggt, nie mit Exception-Text.
+
+**Firewall-Unit:** `coop-gmail-vikunja-firewall.service` braucht `CAP_NET_ADMIN` und darf deshalb — nur diese Unit — `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6` und `RestrictNamespaces=no` setzen. iptables/netfilter scheitert sonst zur Laufzeit an fehlendem AF_INET/AF_INET6 bzw. an `RestrictNamespaces=yes`; `systemd-analyze verify` erkennt das nicht. Die Worker-Unit bleibt bei `AF_UNIX AF_NETLINK` und `RestrictNamespaces=yes`.
 
 ## Arming und Live
 

@@ -86,6 +86,7 @@ manifest="$base/expected-release.sha256"
 # validator; install, verify and run all consume the same checks.
 "$base/validate-network-bindings" "$runtime_env" <(printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port")
 (cd "$base" && sha256sum --check --strict expected-release.sha256)
+(cd "$base" && sha256sum --check --strict expected-release-updater.sha256)
 [[ "$(docker image inspect "$image_id" --format '{{.Id}}')" == "$image_id" ]]
 [[ "$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$source_revision" ]]
 [[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
@@ -113,10 +114,18 @@ install -d -o "$config_owner" -g "$config_group" -m 0755 "$doc_dir"
 install -d -o "$config_owner" -g "$config_group" -m 0755 "$unit_dir"
 
 declare -A manifest_digest=()
-while read -r digest name; do
-  [[ -n "${digest:-}" && -n "${name:-}" ]] || continue
-  manifest_digest["$name"]="$digest"
-done <"$manifest"
+load_manifest() {
+  local source="$1" digest name
+  while read -r digest name; do
+    [[ -n "${digest:-}" && -n "${name:-}" ]] || continue
+    [[ -z "${manifest_digest[$name]:-}" ]] || { echo "duplicate manifest entry for $name" >&2; exit 1; }
+    manifest_digest["$name"]="$digest"
+  done <"$source"
+}
+load_manifest "$manifest"
+updater_manifest="$base/expected-release-updater.sha256"
+[[ -f "$updater_manifest" && ! -L "$updater_manifest" ]] || { echo 'updater manifest missing' >&2; exit 2; }
+load_manifest "$updater_manifest"
 attest() {
   local file="$1" digest="${manifest_digest[$(basename -- "$1")]:-}"
   [[ -n "$digest" ]] || { echo "no manifest entry for $(basename -- "$file")" >&2; exit 1; }
@@ -125,8 +134,10 @@ attest() {
     exit 1
   }
 }
-
-libexec_files=(install-egress-firewall run validate-runtime-env validate-network-bindings validate-activation uninstall verify quarantine rollback)
+# Every shipped executable, including this installer and the unit verifier.
+# update-release-manifest is attested from the updater manifest, not from the
+# payload it rewrites.
+libexec_files=(install-egress-firewall install quarantine rollback run uninstall update-release-manifest validate-activation validate-network-bindings validate-runtime-env verify verify-units)
 unit_files=(coop-gmail-vikunja.service coop-gmail-vikunja.timer coop-gmail-vikunja-firewall.service)
 stage="$(mktemp -d "$libexec_dir/.stage.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
@@ -134,6 +145,8 @@ for file in "${libexec_files[@]}"; do
   install -o "$config_owner" -g "$config_group" -m 0755 "$base/$file" "$stage/$file"
 done
 install -o "$config_owner" -g "$config_group" -m 0644 "$base/README.md" "$stage/README.md"
+install -o "$config_owner" -g "$config_group" -m 0644 "$manifest" "$stage/expected-release.sha256"
+install -o "$config_owner" -g "$config_group" -m 0644 "$updater_manifest" "$stage/expected-release-updater.sha256"
 for file in "${unit_files[@]}"; do
   install -o "$config_owner" -g "$config_group" -m 0644 "$base/$file" "$stage/$file"
 done
@@ -142,10 +155,14 @@ done
 for file in "${libexec_files[@]}" README.md "${unit_files[@]}"; do attest "$stage/$file"; done
 for file in "${libexec_files[@]}"; do mv -f -- "$stage/$file" "$libexec_dir/$file"; done
 mv -f -- "$stage/README.md" "$doc_dir/README.md"
+mv -f -- "$stage/expected-release.sha256" "$doc_dir/expected-release.sha256"
+mv -f -- "$stage/expected-release-updater.sha256" "$doc_dir/expected-release-updater.sha256"
 for file in "${unit_files[@]}"; do mv -f -- "$stage/$file" "$unit_dir/$file"; done
 # Attest the installed bytes themselves, not only the bundle source.
 for file in "${libexec_files[@]}"; do attest "$libexec_dir/$file"; done
 attest "$doc_dir/README.md"
+cmp -s -- "$manifest" "$doc_dir/expected-release.sha256"
+cmp -s -- "$updater_manifest" "$doc_dir/expected-release-updater.sha256"
 for file in "${unit_files[@]}"; do attest "$unit_dir/$file"; done
 rm -rf -- "$stage"
 trap - EXIT

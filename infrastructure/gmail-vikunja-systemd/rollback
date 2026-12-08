@@ -10,8 +10,9 @@ fi
 # release manifest before quarantine runs and a single byte is installed.
 [[ $# -ge 2 ]] || { echo 'rollback requires the reviewed image pin and source revision' >&2; exit 2; }
 [[ -f "$bundle/expected-release.sha256" && ! -L "$bundle/expected-release.sha256" ]] || exit 2
+[[ -f "$bundle/expected-release-updater.sha256" && ! -L "$bundle/expected-release-updater.sha256" ]] || exit 2
 [[ -x "$bundle/install" && ! -L "$bundle/install" ]] || exit 2
-if ! (cd "$bundle" && sha256sum --check --strict expected-release.sha256); then
+if ! (cd "$bundle" && sha256sum --check --strict expected-release.sha256 && sha256sum --check --strict expected-release-updater.sha256); then
   echo 'rollback bundle failed hash attestation' >&2
   exit 2
 fi
