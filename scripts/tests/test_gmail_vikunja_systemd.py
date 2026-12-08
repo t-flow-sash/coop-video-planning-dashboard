@@ -415,12 +415,10 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             # IPv4-only plus non-loopback/non-link-local is enforced centrally,
             # for the network tuple as well as for the runtime URLs.
             for db_ip, vikunja_ip in (
-                ("127.0.0.1", "192.0.2.11"),
                 ("169.254.10.10", "192.0.2.11"),
                 ("0.0.0.0", "192.0.2.11"),
                 ("::1", "192.0.2.11"),
                 ("fd00::10", "192.0.2.11"),
-                ("192.0.2.10", "127.0.0.1"),
                 ("192.0.2.10", "169.254.1.1"),
                 ("192.0.2.10", "::1"),
             ):
@@ -439,6 +437,81 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
                     0,
                     f"{db_ip} -> {vikunja_ip}",
                 )
+            # Only the live host pins are exempt: the Vikunja proxy unit name and
+            # the Coop DB container IP. Every other loopback stays forbidden.
+            network.write_text(
+                "DB_IP=172.18.0.2\nDB_PORT=5432\n"
+                "VIKUNJA_IP=127.0.0.1\nVIKUNJA_PORT=3456\n"
+                "VIKUNJA_PROXY_UNIT=vikunja-loopback-proxy.service\n"
+            )
+            runtime.write_text(
+                "DATABASE_URL=postgresql+psycopg://user:secret@172.18.0.2:5432/coop\n"
+                "VIKUNJA_URL=http://127.0.0.1:3456\n"
+            )
+            self.assertEqual(
+                subprocess.run(
+                    [str(validator), str(runtime), str(network)], check=False
+                ).returncode,
+                0,
+            )
+            runtime.write_text(
+                "DATABASE_URL=postgresql+psycopg://user:secret@172.18.0.2:5432/coop\n"
+                "VIKUNJA_URL=https://127.0.0.1:3456\n"
+            )
+            self.assertNotEqual(
+                subprocess.run(
+                    [str(validator), str(runtime), str(network)], check=False
+                ).returncode,
+                0,
+            )
+            for drifted in (
+                "DB_IP=127.0.0.1\nDB_PORT=5432\nVIKUNJA_IP=127.0.0.1\nVIKUNJA_PORT=3456\n"
+                "VIKUNJA_PROXY_UNIT=vikunja-loopback-proxy.service\n",
+                "DB_IP=172.18.0.3\nDB_PORT=5432\nVIKUNJA_IP=127.0.0.1\nVIKUNJA_PORT=3456\n"
+                "VIKUNJA_PROXY_UNIT=vikunja-loopback-proxy.service\n",
+                "DB_IP=172.18.0.2\nDB_PORT=5432\nVIKUNJA_IP=127.0.0.2\nVIKUNJA_PORT=3456\n"
+                "VIKUNJA_PROXY_UNIT=vikunja-loopback-proxy.service\n",
+                "DB_IP=172.18.0.2\nDB_PORT=5432\nVIKUNJA_IP=127.0.0.1\nVIKUNJA_PORT=3456\n"
+                "VIKUNJA_PROXY_UNIT=other.service\n",
+                "DB_IP=172.18.0.2\nDB_PORT=5432\nVIKUNJA_IP=127.0.0.1\nVIKUNJA_PORT=3456\n",
+            ):
+                network.write_text(drifted)
+                runtime.write_text(
+                    "DATABASE_URL=postgresql+psycopg://user:secret@172.18.0.2:5432/coop\n"
+                    "VIKUNJA_URL=http://127.0.0.1:3456\n"
+                )
+                if drifted.startswith("DB_IP=127.0.0.1"):
+                    runtime.write_text(
+                        "DATABASE_URL=postgresql+psycopg://user:secret@127.0.0.1:5432/coop\n"
+                        "VIKUNJA_URL=http://127.0.0.1:3456\n"
+                    )
+                if "172.18.0.3" in drifted:
+                    runtime.write_text(
+                        "DATABASE_URL=postgresql+psycopg://user:secret@172.18.0.3:5432/coop\n"
+                        "VIKUNJA_URL=http://127.0.0.1:3456\n"
+                    )
+                if "127.0.0.2" in drifted:
+                    runtime.write_text(
+                        "DATABASE_URL=postgresql+psycopg://user:secret@172.18.0.2:5432/coop\n"
+                        "VIKUNJA_URL=http://127.0.0.2:3456\n"
+                    )
+                self.assertNotEqual(
+                    subprocess.run(
+                        [str(validator), str(runtime), str(network)], check=False
+                    ).returncode,
+                    0,
+                    drifted,
+                )
+
+    def test_firewall_accepts_only_the_pinned_host_exception(self) -> None:
+        firewall = read("install-egress-firewall")
+        self.assertIn("-d 127.0.0.1", firewall)
+        self.assertIn("--dport 3456", firewall)
+        self.assertIn("-d 172.18.0.2", firewall)
+        self.assertIn("--dport 5432", firewall)
+        self.assertIn("-j DROP", firewall)
+        self.assertLess(firewall.index("-d 127.0.0.1"), firewall.index("-j DROP"))
+        self.assertLess(firewall.index("-d 172.18.0.2"), firewall.index("-j DROP"))
 
     def test_install_provisions_service_user_and_protected_state(self) -> None:
         installer = read("install")

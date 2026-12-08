@@ -54,7 +54,7 @@ class RuntimeConfig:
         parsed = urllib.parse.urlsplit(self.base_url)
         if (
             self.mode not in {mode.value for mode in SyncMode}
-            or parsed.scheme != "https"
+            or not self._scheme_allowed(parsed)
             or parsed.username is not None
             or parsed.password is not None
             or not parsed.hostname
@@ -90,6 +90,12 @@ class RuntimeConfig:
         ):
             raise ValueError("source_revision_invalid")
         return self
+
+    @staticmethod
+    def _scheme_allowed(parsed: urllib.parse.SplitResult) -> bool:
+        if parsed.scheme == "https":
+            return True
+        return parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
 
 
 def classify_cli_preflight(config: RuntimeConfig) -> str:

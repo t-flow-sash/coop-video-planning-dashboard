@@ -3,10 +3,11 @@ set -Eeuo pipefail
 runtime_user=coop-gmail-vikunja
 root=/
 source_revision="" image_id="" runtime_env=""
-db_ip="" db_port="" vikunja_ip="" vikunja_port=""
+db_ip="" db_port="" vikunja_ip="" vikunja_port="" vikunja_proxy_unit=""
 usage() {
   echo "Usage: $0 [--root DIR] --image-id sha256:<64-hex> --source-revision <40-hex> \
---runtime-env FILE --db-ip IP --db-port PORT --vikunja-ip IP --vikunja-port PORT" >&2
+--runtime-env FILE --db-ip IP --db-port PORT --vikunja-ip IP --vikunja-port PORT \
+[--vikunja-proxy-unit UNIT]" >&2
 }
 while (($#)); do
   case "$1" in
@@ -18,6 +19,7 @@ while (($#)); do
     --db-port) db_port="${2:-}"; shift 2;;
     --vikunja-ip) vikunja_ip="${2:-}"; shift 2;;
     --vikunja-port) vikunja_port="${2:-}"; shift 2;;
+    --vikunja-proxy-unit) vikunja_proxy_unit="${2:-}"; shift 2;;
     *) usage; exit 2;;
   esac
 done
@@ -84,7 +86,11 @@ manifest="$base/expected-release.sha256"
 "$base/validate-runtime-env" "$runtime_env"
 # IPv4-only, loopback-/link-local-free and exact tuple enforcement lives in one
 # validator; install, verify and run all consume the same checks.
-"$base/validate-network-bindings" "$runtime_env" <(printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port")
+network_body="$(printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port")"
+if [[ -n "$vikunja_proxy_unit" ]]; then
+  network_body+="$(printf 'VIKUNJA_PROXY_UNIT=%s\n' "$vikunja_proxy_unit")"
+fi
+"$base/validate-network-bindings" "$runtime_env" <(printf '%s' "$network_body")
 (cd "$base" && sha256sum --check --strict expected-release.sha256)
 (cd "$base" && sha256sum --check --strict expected-release-updater.sha256)
 [[ "$(docker image inspect "$image_id" --format '{{.Id}}')" == "$image_id" ]]
@@ -185,11 +191,7 @@ write_state "$config_dir/activation" "GMAIL_VIKUNJA_ARMED=false
 KILL_SWITCH=true
 APPROVED_SHA=$source_revision
 "
-write_state "$config_dir/network.env" "DB_IP=$db_ip
-DB_PORT=$db_port
-VIKUNJA_IP=$vikunja_ip
-VIKUNJA_PORT=$vikunja_port
-"
+write_state "$config_dir/network.env" "${network_body}"$'\n'
 # Quarantine first, then drop the arm marker: never armed without quarantine.
 write_state "$config_dir/restore-quarantine" "restore-quarantine
 "

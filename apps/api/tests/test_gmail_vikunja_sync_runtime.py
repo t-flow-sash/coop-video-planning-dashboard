@@ -59,6 +59,27 @@ def test_runtime_requires_one_exact_ingestion_source() -> None:
         _config(source_id="latest").validate()
 
 
+def test_runtime_accepts_only_pinned_host_loopback_http() -> None:
+    loopback = "http://127.0.0.1:3456"
+    accepted = _config(
+        base_url=loopback,
+        base_url_sha256=hashlib.sha256(loopback.encode()).hexdigest(),
+    )
+    assert accepted.validate().base_url == loopback
+    for rejected in (
+        "http://127.0.0.2:3456",
+        "http://localhost:3456",
+        "http://[::1]:3456",
+        "http://127.0.0.1",
+        "https://192.0.2.11",
+    ):
+        with pytest.raises(ValueError, match="configuration_invalid"):
+            _config(
+                base_url=rejected,
+                base_url_sha256=hashlib.sha256(rejected.encode()).hexdigest(),
+            ).validate()
+
+
 def test_config_rejects_unpinned_url_human_actor_and_unknown_mode() -> None:
     with pytest.raises(ValueError, match="configuration_invalid"):
         _config(base_url_sha256="0" * 64).validate()

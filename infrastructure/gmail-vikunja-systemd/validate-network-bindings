@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Fail closed unless runtime URLs match an IPv4-only firewall tuple exactly.
+"""Fail closed unless runtime URLs match an IPv4 firewall tuple exactly.
 
 Single enforcement point for DB/Vikunja targets: `install`, `verify` and the
-service wrapper all call this validator, so no path can accept a hostname,
-IPv6 address, loopback or link-local destination, or a port outside 1-65535.
+service wrapper all call this validator. Hostnames, IPv6, unspecified,
+link-local and multicast destinations stay forbidden. The only loopback
+exception is HTTP to 127.0.0.1 with an explicit port, and only when the
+network file pins the live Vikunja proxy unit and the Coop DB container IP.
 """
 
 from __future__ import annotations
@@ -15,6 +17,11 @@ import urllib.parse
 
 DATABASE_SCHEMES = {"postgres", "postgresql", "postgresql+psycopg"}
 HTTPS_SCHEME = "https"
+HTTP_SCHEME = "http"
+PINNED_PROXY_UNIT = "vikunja-loopback-proxy.service"
+PINNED_DB_IP = "172.18.0.2"
+PINNED_LOOPBACK = "127.0.0.1"
+BASE_NETWORK_KEYS = {"DB_IP", "DB_PORT", "VIKUNJA_IP", "VIKUNJA_PORT"}
 
 
 def load(path: str) -> dict[str, str]:
@@ -36,23 +43,30 @@ def port(raw: str) -> int:
     return value
 
 
-def address(raw: str) -> ipaddress.IPv4Address:
+def address(raw: str, *, allow_pinned_loopback: bool = False) -> ipaddress.IPv4Address:
     try:
         value = ipaddress.ip_address(raw)
     except ValueError as error:
         raise SystemExit(2) from error
+    pinned = allow_pinned_loopback and str(value) == PINNED_LOOPBACK
     if (
         value.version != 4
-        or value.is_loopback
         or value.is_link_local
         or value.is_unspecified
         or value.is_multicast
+        or (value.is_loopback and not pinned)
     ):
         raise SystemExit(2)
     return value
 
 
-def target(url: str, schemes: set[str], *, credentials: bool = True) -> tuple[str, int]:
+def target(
+    url: str,
+    schemes: set[str],
+    *,
+    credentials: bool = True,
+    allow_pinned_loopback: bool = False,
+) -> tuple[str, int]:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in schemes or not parsed.hostname:
         raise SystemExit(2)
@@ -64,18 +78,40 @@ def target(url: str, schemes: set[str], *, credentials: bool = True) -> tuple[st
         raise SystemExit(2) from error
     if parsed_port is None:
         raise SystemExit(2)
-    return str(address(parsed.hostname)), port(str(parsed_port))
+    host = str(address(parsed.hostname, allow_pinned_loopback=allow_pinned_loopback))
+    if parsed.scheme == HTTP_SCHEME and host != PINNED_LOOPBACK:
+        raise SystemExit(2)
+    return host, port(str(parsed_port))
 
 
 if len(sys.argv) != 3:
     raise SystemExit(2)
 runtime = load(sys.argv[1])
 network = load(sys.argv[2])
-if set(network) != {"DB_IP", "DB_PORT", "VIKUNJA_IP", "VIKUNJA_PORT"}:
+proxy_unit = network.get("VIKUNJA_PROXY_UNIT", "")
+pinned = (
+    set(network) == BASE_NETWORK_KEYS | {"VIKUNJA_PROXY_UNIT"}
+    and proxy_unit == PINNED_PROXY_UNIT
+    and network["DB_IP"] == PINNED_DB_IP
+    and network["VIKUNJA_IP"] == PINNED_LOOPBACK
+)
+if not pinned and set(network) != BASE_NETWORK_KEYS:
     raise SystemExit(2)
 db = (str(address(network["DB_IP"])), port(network["DB_PORT"]))
-vikunja = (str(address(network["VIKUNJA_IP"])), port(network["VIKUNJA_PORT"]))
+vikunja = (
+    str(address(network["VIKUNJA_IP"], allow_pinned_loopback=pinned)),
+    port(network["VIKUNJA_PORT"]),
+)
 if target(runtime["DATABASE_URL"], DATABASE_SCHEMES) != db:
     raise SystemExit(2)
-if target(runtime["VIKUNJA_URL"], {HTTPS_SCHEME}, credentials=False) != vikunja:
+vikunja_schemes = {HTTP_SCHEME} if pinned else {HTTPS_SCHEME}
+if (
+    target(
+        runtime["VIKUNJA_URL"],
+        vikunja_schemes,
+        credentials=False,
+        allow_pinned_loopback=pinned,
+    )
+    != vikunja
+):
     raise SystemExit(2)
