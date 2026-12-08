@@ -79,8 +79,10 @@ def main() -> int:
                 json.dumps({"healthy": False, "outcome": "DATABASE_ROLE_MISMATCH"}), file=sys.stderr
             )
             return 2
-        with httpx.Client(timeout=30, follow_redirects=False) as transport:
-            VikunjaIntakeClient(config, transport).attest()
+        # Ledger first. A hung ATTEMPTING/UNCERTAIN operation must exit 4 even
+        # when Vikunja is unreachable. attest() raises, and the outer handler
+        # maps every exception to exit 1, so a network call must not precede
+        # this read.
         with Session(engine) as session:
             checkpoints = session.scalar(
                 select(func.count()).select_from(GmailVikunjaSyncCheckpoint)
@@ -96,22 +98,34 @@ def main() -> int:
                 ).scalar()
             except Exception:
                 applied_head = None
+        if uncertain:
+            # Exit 4, not 3: the oneshot unit maps exit 3 to SuccessExitStatus
+            # because that code means "another run holds the lock". A hung
+            # ATTEMPTING/UNCERTAIN operation must stay a failed unit.
+            print(
+                json.dumps(
+                    {
+                        "healthy": False,
+                        "checkpoints": checkpoints,
+                        "uncertain": uncertain,
+                        "outcome": "UNCERTAIN_OPERATIONS",
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 4
+        with httpx.Client(timeout=30, follow_redirects=False) as transport:
+            VikunjaIntakeClient(config, transport).attest()
         head = expected_schema_head()
         drifted = schema_drift(applied_head, head)
         result = {
-            "healthy": not uncertain and not drifted,
+            "healthy": not drifted,
             "checkpoints": checkpoints,
             "uncertain": uncertain,
             "schema_current": applied_head,
             "schema_expected": head,
             "schema_drift": drifted,
         }
-        if uncertain:
-            # Exit 4, not 3: the oneshot unit maps exit 3 to SuccessExitStatus
-            # because that code means "another run holds the lock". A hung
-            # ATTEMPTING/UNCERTAIN operation must stay a failed unit.
-            print(json.dumps({**result, "outcome": "UNCERTAIN_OPERATIONS"}), file=sys.stderr)
-            return 4
         if drifted:
             print(json.dumps({**result, "outcome": "SCHEMA_DRIFT"}), file=sys.stderr)
             return 2

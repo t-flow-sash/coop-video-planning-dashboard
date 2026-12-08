@@ -439,6 +439,26 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         self.assertIn('attest "$unit_dir/$file"', installer)
         self.assertIn("expected-release-updater.sha256", installer)
 
+    def test_readme_does_not_claim_payload_manifest_hashes_the_updater(self) -> None:
+        readme = read("README.md")
+        updater = read("update-release-manifest")
+        listed = re.search(r"files=\(\n(.*?)\n\)", updater, re.DOTALL)
+        self.assertIsNotNone(listed)
+        assert listed is not None
+        payload = set(listed.group(1).split())
+        self.assertNotIn("update-release-manifest", payload)
+        self.assertNotIn(
+            "`expected-release.sha256` hasht jede ausgelieferte Datei, inklusive `install`, `verify-units` und `update-release-manifest`",
+            readme,
+        )
+        self.assertIn("expected-release-updater.sha256", readme)
+        self.assertIn("update-release-manifest", readme)
+        # The README must name the updater digest file next to the exclusion.
+        self.assertRegex(
+            readme,
+            r"update-release-manifest[\s\S]{0,240}expected-release-updater\.sha256",
+        )
+
     def test_deployment_path_has_no_gmail_calendar_or_discord_client(self) -> None:
         patterns = (
             "googleapis",

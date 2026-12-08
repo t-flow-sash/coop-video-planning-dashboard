@@ -155,6 +155,30 @@ def test_uncertain_operations_exit_four(
     assert payload["healthy"] is False
 
 
+def test_uncertain_exits_four_before_a_failing_attest(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A hung operation must win even when Vikunja attest cannot complete.
+
+    Mocking attest() to succeed hides the production order bug: attest runs
+    before the ledger read, and any exception is mapped to exit 1.
+    """
+
+    class _FailingClient:
+        def __init__(self, config: object, transport: object) -> None:
+            pass
+
+        def attest(self) -> None:
+            raise httpx.ConnectError("vikunja down")
+
+    _patch(monkeypatch, session=_Session(checkpoints=1, uncertain=1, head="head"))
+    monkeypatch.setattr(health, "VikunjaIntakeClient", _FailingClient)
+    assert health.main() == 4
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["outcome"] == "UNCERTAIN_OPERATIONS"
+    assert payload["uncertain"] == 1
+
+
 def test_database_role_mismatch_exit_two(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -133,6 +133,8 @@ class VikunjaIntakeClient:
         if len(response.content) > _MAX_RESPONSE:
             raise ValueError("vikunja_response_invalid")
         if response.status_code not in expected:
+            if 300 <= response.status_code < 400:
+                raise ValueError("vikunja_redirect_rejected")
             return response.status_code, None
         try:
             return response.status_code, response.json()

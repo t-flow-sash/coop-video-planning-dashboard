@@ -5,6 +5,7 @@ Single enforcement point for DB/Vikunja targets: `install`, `verify` and the
 service wrapper all call this validator, so no path can accept a hostname,
 IPv6 address, loopback or link-local destination, or a port outside 1-65535.
 """
+
 from __future__ import annotations
 
 import ipaddress

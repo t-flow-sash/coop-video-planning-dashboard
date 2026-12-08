@@ -115,6 +115,25 @@ def test_client_attests_non_admin_bot_and_exact_control_plane() -> None:
     assert all(request.headers["Authorization"] == "Bearer test-only-token" for request in requests)
 
 
+def test_redirect_is_not_swallowed_as_transport_unavailable() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "https://evil.example/api/v2/user"})
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ValueError, match="vikunja_redirect_rejected") as raised:
+        client.attest()
+    assert not isinstance(raised.value.__cause__, httpx.HTTPError)
+
+
+def test_transport_failure_stays_vikunja_unavailable() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ValueError, match="vikunja_unavailable"):
+        client.attest()
+
+
 def test_create_task_reads_back_exact_case_marker() -> None:
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
     created = {
