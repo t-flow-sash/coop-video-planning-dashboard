@@ -421,6 +421,50 @@ class InstallLifecycleTests(LifecycleBase):
         ):
             self.assertEqual((state / name).stat().st_mode & 0o777, 0o600, name)
 
+    def test_install_keeps_proxy_pin_on_its_own_line(self) -> None:
+        bundle, revision = self.make_bundle()
+        root = self.tmp / "pinned-root"
+        root.mkdir()
+        runtime = self.tmp / "pinned-runtime.env"
+        values = dict(RUNTIME_KEYS)
+        values["DATABASE_URL"] = "postgresql+psycopg://user:secret@172.18.0.2:5432/coop"
+        values["VIKUNJA_URL"] = "http://127.0.0.1:3456"
+        runtime.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+        runtime.chmod(0o600)
+        result = subprocess.run(
+            [
+                str(bundle / "install"),
+                "--root",
+                str(root),
+                "--image-id",
+                IMAGE_ID,
+                "--source-revision",
+                revision,
+                "--runtime-env",
+                str(runtime),
+                "--db-ip",
+                "172.18.0.2",
+                "--db-port",
+                "5432",
+                "--vikunja-ip",
+                "127.0.0.1",
+                "--vikunja-port",
+                "3456",
+                "--vikunja-proxy-unit",
+                "vikunja-loopback-proxy.service",
+            ],
+            env=self.environment(STUB_SOURCE_REVISION=revision),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (root / "etc/coop-gmail-vikunja/network.env").read_text(),
+            "DB_IP=172.18.0.2\nDB_PORT=5432\nVIKUNJA_IP=127.0.0.1\n"
+            "VIKUNJA_PORT=3456\nVIKUNJA_PROXY_UNIT=vikunja-loopback-proxy.service\n",
+        )
+
     def test_install_refuses_wrong_revision_and_dirty_tree(self) -> None:
         bundle, revision = self.make_bundle()
         root = self.tmp / "root"
