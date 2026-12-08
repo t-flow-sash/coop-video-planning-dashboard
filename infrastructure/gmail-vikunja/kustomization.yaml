@@ -3,7 +3,7 @@ kind: Kustomization
 namespace: coop-prod
 resources:
   - writer-cronjob.yaml
-  - database-activation-job.yaml
+  - database-activation-cronjob.yaml
   - network-policy.yaml
 images:
   - name: 127.0.0.1:5000/coop-api

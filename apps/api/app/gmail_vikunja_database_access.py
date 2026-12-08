@@ -32,7 +32,26 @@ INSERT_TABLES = (
     "gmail_vikunja_operation",
     "gmail_vikunja_sync_checkpoint",
 )
-UPDATE_TABLES = INSERT_TABLES
+UPDATE_COLUMNS = {
+    "gmail_vikunja_sync_checkpoint": (
+        "mode",
+        "generation",
+        "last_success_revision_id",
+        "shadow_candidate_sha256",
+        "shadow_candidate_count",
+        "shadow_consecutive_matches",
+        "updated_at",
+    ),
+    "gmail_vikunja_case_binding": (
+        "source_revision_id",
+        "field_baselines",
+        "task_snapshot_sha256",
+        "muted",
+        "updated_at",
+    ),
+    "gmail_vikunja_operation": ("status", "attempts", "task_id"),
+}
+UPDATE_TABLES = tuple(UPDATE_COLUMNS)
 ALLOWED = set(READ_TABLES) | set(INSERT_TABLES) | set(UPDATE_TABLES)
 
 
@@ -177,9 +196,13 @@ def reconcile_writer_access(admin_url: str) -> None:
             cursor.execute(
                 sql.SQL("GRANT INSERT ON TABLE {} TO {}").format(sql.Identifier(table), role)
             )
-        for table in UPDATE_TABLES:
+        for table, columns in UPDATE_COLUMNS.items():
             cursor.execute(
-                sql.SQL("GRANT UPDATE ON TABLE {} TO {}").format(sql.Identifier(table), role)
+                sql.SQL("GRANT UPDATE ({}) ON TABLE {} TO {}").format(
+                    sql.SQL(", ").join(sql.Identifier(column) for column in columns),
+                    sql.Identifier(table),
+                    role,
+                )
             )
         cursor.execute(
             "SELECT table_name, privilege_type FROM information_schema.role_table_grants "
@@ -189,18 +212,34 @@ def reconcile_writer_access(admin_url: str) -> None:
         grants = {(str(table), str(privilege)) for table, privilege in cursor.fetchall()}
         expected = {(table, "SELECT") for table in READ_TABLES}
         expected |= {(table, "INSERT") for table in INSERT_TABLES}
-        expected |= {(table, "UPDATE") for table in UPDATE_TABLES}
         if grants != expected:
             raise RuntimeError("Gmail Vikunja writer ACL drift")
         cursor.execute(
-            "SELECT 1 FROM pg_attribute attribute "
+            "SELECT object.relname, attribute.attname, acl.privilege_type "
+            "FROM pg_attribute attribute "
+            "JOIN pg_class object ON object.oid = attribute.attrelid "
+            "JOIN pg_namespace namespace ON namespace.oid = object.relnamespace "
             "CROSS JOIN LATERAL aclexplode(attribute.attacl) acl "
             "JOIN pg_roles grantee ON grantee.oid = acl.grantee "
-            "WHERE grantee.rolname = %s "
-            "UNION ALL SELECT 1 FROM information_schema.role_routine_grants WHERE grantee = %s "
+            "WHERE namespace.nspname = 'public' AND grantee.rolname = %s",
+            (ROLE,),
+        )
+        column_grants = {
+            (str(table), str(column), str(privilege))
+            for table, column, privilege in cursor.fetchall()
+        }
+        expected_column_grants = {
+            (table, column, "UPDATE")
+            for table, columns in UPDATE_COLUMNS.items()
+            for column in columns
+        }
+        if column_grants != expected_column_grants:
+            raise RuntimeError("Gmail Vikunja writer column ACL drift")
+        cursor.execute(
+            "SELECT 1 FROM information_schema.role_routine_grants WHERE grantee = %s "
             "UNION ALL SELECT 1 FROM information_schema.role_usage_grants "
             "WHERE grantee = %s LIMIT 1",
-            (ROLE, ROLE, ROLE),
+            (ROLE, ROLE),
         )
         if cursor.fetchone() is not None:
             raise RuntimeError("Gmail Vikunja writer non-table ACL drift")
@@ -254,7 +293,6 @@ def reconcile_writer_access(admin_url: str) -> None:
             expected_effective = schema == "public" and (
                 (privilege == "SELECT" and table in READ_TABLES)
                 or (privilege == "INSERT" and table in INSERT_TABLES)
-                or (privilege == "UPDATE" and table in UPDATE_TABLES)
             )
             if bool(effective) != expected_effective:
                 raise RuntimeError("Gmail Vikunja writer effective table ACL drift")
@@ -267,6 +305,26 @@ def reconcile_writer_access(admin_url: str) -> None:
         )
         if cursor.fetchone() is not None:
             raise RuntimeError("Gmail Vikunja writer effective routine ACL drift")
+        cursor.execute(
+            "SELECT object.relname, attribute.attname, privilege.name, "
+            "has_column_privilege(%s, object.oid, attribute.attnum, privilege.name) "
+            "FROM pg_class object JOIN pg_namespace namespace "
+            "ON namespace.oid = object.relnamespace "
+            "JOIN pg_attribute attribute ON attribute.attrelid = object.oid "
+            "CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES')) "
+            "privilege(name) "
+            "WHERE namespace.nspname = 'public' AND object.relkind IN ('r', 'p') "
+            "AND attribute.attnum > 0 AND NOT attribute.attisdropped",
+            (ROLE,),
+        )
+        for table, column, privilege, effective in cursor.fetchall():
+            expected_effective = (
+                (privilege == "SELECT" and table in READ_TABLES)
+                or (privilege == "INSERT" and table in INSERT_TABLES)
+                or (privilege == "UPDATE" and column in UPDATE_COLUMNS.get(str(table), ()))
+            )
+            if bool(effective) != expected_effective:
+                raise RuntimeError("Gmail Vikunja writer effective column ACL drift")
 
 
 def main() -> int:

@@ -49,7 +49,12 @@ def _rows(*, outcome: str = "CREATED", labels: list[str] | None = None) -> tuple
         outcome=outcome,
         reason_code="mutual_evidence",
         provenance={
-            "route": {"track_key": route.track_key, "record_key": route.record_key},
+            "route": {
+                "thread_record_id": str(route.thread_record_id),
+                "track_key": route.track_key,
+                "record_key": route.record_key,
+                "expected_coop_id": None,
+            },
             "applied_fields": {"status": "NEW", "deadline": None},
             "conflict_fields": [],
         },
@@ -110,6 +115,21 @@ def test_uncertain_operation_is_never_dispatched_again() -> None:
     assert operation_dispatch_allowed("UNCERTAIN") is False
     assert operation_dispatch_allowed("ATTEMPTING") is False
     assert operation_dispatch_allowed("APPLIED") is False
+
+
+def test_changed_route_or_followup_is_rejected_at_writer_handoff() -> None:
+    state, revision, route, coop = _rows()
+    state.provenance = {
+        **state.provenance,
+        "route": {**state.provenance["route"], "record_key": "changed"},
+    }
+    with pytest.raises(ValueError, match="semantic_route_changed"):
+        semantic_event_from_rows(state, revision, route, coop)
+
+    state, revision, route, coop = _rows()
+    state.provenance = {**state.provenance, "followup": {"reason_code": "changed"}}
+    with pytest.raises(ValueError, match="semantic_followup_pending"):
+        semantic_event_from_rows(state, revision, route, coop)
 
 
 def test_package_deliverables_are_exact_and_empty_package_is_review() -> None:

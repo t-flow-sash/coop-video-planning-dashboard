@@ -35,6 +35,8 @@ def _config(**overrides: object) -> RuntimeConfig:
         "default_bucket_id": 17,
         "review_label_id": 9,
         "instance_key": "production",
+        "source_revision": "1" * 40,
+        "approved_source_revision": "1" * 40,
     }
     values.update(overrides)
     return RuntimeConfig(**values)  # type: ignore[arg-type]
@@ -44,6 +46,11 @@ def test_preflight_rejects_live_unarmed_before_database_or_provider() -> None:
     assert classify_cli_preflight(_config(mode="live", armed=False)) == "NOT_ARMED"
     assert classify_cli_preflight(_config(mode="shadow", armed=False)) == "OK"
     assert classify_cli_preflight(_config(mode="baseline", armed=False)) == "OK"
+
+
+def test_runtime_requires_exact_approved_source_revision() -> None:
+    with pytest.raises(ValueError, match="source_revision_invalid"):
+        _config(approved_source_revision="2" * 40).validate()
 
 
 def test_config_rejects_unpinned_url_human_actor_and_unknown_mode() -> None:
@@ -177,6 +184,34 @@ def test_ambiguous_create_response_reconciles_before_retry() -> None:
         == 55
     )
     assert post_count == 1
+
+
+def test_ambiguous_create_response_rejects_marker_payload_conflict() -> None:
+    conflicting = {
+        "id": 55,
+        "project_id": 3,
+        "title": "Conflicting title",
+        "description": "case_id: coop:gmail:track.safe-1",
+    }
+    list_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal list_count
+        if request.method == "POST":
+            return httpx.Response(503)
+        if request.url.path == "/api/v2/projects/3/tasks":
+            list_count += 1
+            items = [] if list_count == 1 else [conflicting]
+            return httpx.Response(200, json={"items": items, "total": len(items), "total_pages": 1})
+        raise AssertionError(request.url)
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ValueError, match="vikunja_task_write_uncertain"):
+        client.create_task(
+            stable_key="case:track.safe-1:create",
+            title="Reviewed cooperation",
+            description="case_id: coop:gmail:track.safe-1",
+        )
 
 
 def test_case_and_event_markers_match_exact_lines_only() -> None:

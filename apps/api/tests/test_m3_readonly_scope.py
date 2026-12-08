@@ -312,8 +312,8 @@ def readonly_scope_violations(root: Path) -> list[str]:
             "gmail-vikunja-writer",
         ),
         (
-            "infrastructure/gmail-vikunja/database-activation-job.yaml",
-            "Job",
+            "infrastructure/gmail-vikunja/database-activation-cronjob.yaml",
+            "CronJob",
             "gmail-vikunja-database-activate",
         ),
         (

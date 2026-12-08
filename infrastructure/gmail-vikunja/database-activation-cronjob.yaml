@@ -1,0 +1,75 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gmail-vikunja-database-activate
+  namespace: coop
+  labels:
+    app.kubernetes.io/name: gmail-vikunja-writer
+    app.kubernetes.io/component: database-activation
+    coop.example.com/postgres-client: "true"
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gmail-vikunja-writer
+        app.kubernetes.io/component: database-activation
+        coop.example.com/postgres-client: "true"
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: gmail-vikunja-writer
+            app.kubernetes.io/component: database-activation
+            coop.example.com/postgres-client: "true"
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: activate
+              image: 127.0.0.1:5000/coop-api:git-000000000000@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec"]
+              args:
+                - python -m app.gmail_vikunja_database_access provision && python -m app.gmail_vikunja_database_access reconcile
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: coop-runtime
+                      key: DATABASE_URL
+                - name: GMAIL_VIKUNJA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: gmail-vikunja-db
+                      key: DATABASE_URL
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

@@ -72,6 +72,7 @@ class RestoreScriptTests(unittest.TestCase):
                 "cronjob/gmail-import-delta": False,
                 "cronjob/gmail-semantic-worker": False,
                 "cronjob/gmail-vikunja-writer": False,
+                "cronjob/gmail-vikunja-database-activate": False,
             }
             state_file.write_text(
                 json.dumps(
@@ -921,6 +922,7 @@ class RestoreScriptTests(unittest.TestCase):
             "gmail-import-delta",
             "gmail-semantic-worker",
             "gmail-vikunja-writer",
+            "gmail-vikunja-database-activate",
         ):
             self.assertTrue(state["suspended"].pop(f"cronjob/{cronjob}"))
         self.assertFalse(

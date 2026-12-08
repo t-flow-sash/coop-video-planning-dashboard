@@ -36,7 +36,7 @@ Eine Einzel-Kooperation hat genau einen Task. Ein Paket benötigt einen stabilen
 - `gmail_vikunja_event`: ausschließlich IN, Message-ID/Event-Key und Kommentar-Read-back.
 - `gmail_vikunja_operation`: stabile Operationsschlüssel, Payload-Digests und Unknown-Recovery.
 
-Der dedizierte `gmail_vikunja_writer` erhält erst über den separat suspendierten Job `gmail-vikunja-database-activate` LOGIN und ausschließlich explizite SELECT-Rechte auf Evidence sowie INSERT/UPDATE auf die vier neuen Ledger; effektive Rechte über `PUBLIC` werden ebenfalls attestiert. Kein DELETE, TRUNCATE, DDL, Routine-EXECUTE, Gmail-Transport oder Secret-Zugriff. Der semantische Writer erhält keine Rechte auf diese Ledger. Restore suspendiert und quarantänisiert `coop-gmail-vikunja`, `gmail-vikunja-writer` und den Aktivierungsjob; es gibt keine automatische Wiederaktivierung.
+Der dedizierte `gmail_vikunja_writer` erhält erst über den separat suspendierten CronJob `gmail-vikunja-database-activate` LOGIN und ausschließlich explizite SELECT-Rechte auf Evidence sowie INSERT und spaltenbegrenzte UPDATE-Rechte auf die neuen Ledger; `gmail_vikunja_event` ist append-only und besitzt kein UPDATE-Recht. Effektive Rechte über `PUBLIC` werden ebenfalls attestiert. Kein DELETE, TRUNCATE, DDL, Routine-EXECUTE, Gmail-Transport oder Secret-Zugriff. Der semantische Writer erhält keine Rechte auf diese Ledger. Restore suspendiert und quarantänisiert `coop-gmail-vikunja`, `gmail-vikunja-writer` und den Aktivierungs-CronJob; es gibt keine automatische Wiederaktivierung.
 
 ## Aktueller Delivery-Blocker
 

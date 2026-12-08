@@ -37,10 +37,13 @@ spec:
             - name: writer
               image: 127.0.0.1:5000/coop-api:git-000000000000@sha256:0000000000000000000000000000000000000000000000000000000000000000
               imagePullPolicy: IfNotPresent
-              command: ["python", "-m", "app.gmail_vikunja_sync.worker"]
+              command: ["/bin/sh", "-ec"]
+              args:
+                - export GMAIL_VIKUNJA_SOURCE_REVISION="$(cat /app/image-source-revision)"; exec python -m app.gmail_vikunja_sync.worker
               env:
                 - {name: GMAIL_VIKUNJA_MODE, value: "shadow"}
                 - {name: GMAIL_VIKUNJA_ARMED, value: "false"}
+                - {name: GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION, value: "0000000000000000000000000000000000000000"}
                 - {name: VIKUNJA_PROJECT_ID, value: "3"}
                 - {name: VIKUNJA_VIEW_ID, value: "16"}
                 - {name: VIKUNJA_DEFAULT_BUCKET_ID, value: "17"}

@@ -30,12 +30,15 @@ class GmailVikunjaGitOpsTests(unittest.TestCase):
         pod = cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         self.assertFalse(pod["automountServiceAccountToken"])
         container = pod["containers"][0]
-        self.assertEqual(
-            container["command"], ["python", "-m", "app.gmail_vikunja_sync.worker"]
-        )
+        self.assertEqual(container["command"], ["/bin/sh", "-ec"])
+        self.assertIn("/app/image-source-revision", container["args"][0])
+        self.assertIn("app.gmail_vikunja_sync.worker", container["args"][0])
         env = {item["name"]: item for item in container["env"]}
         self.assertEqual(env["GMAIL_VIKUNJA_MODE"]["value"], "shadow")
         self.assertEqual(env["GMAIL_VIKUNJA_ARMED"]["value"], "false")
+        self.assertEqual(
+            env["GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION"]["value"], "0" * 40
+        )
         self.assertEqual(
             env["DATABASE_URL"]["valueFrom"]["secretKeyRef"],
             {"name": "gmail-vikunja-db", "key": "DATABASE_URL"},
@@ -78,9 +81,15 @@ class GmailVikunjaGitOpsTests(unittest.TestCase):
         objects = {
             (item["kind"], item["metadata"]["name"]): item for item in self.rendered()
         }
-        job = objects[("Job", "gmail-vikunja-database-activate")]
+        job = objects[("CronJob", "gmail-vikunja-database-activate")]
         self.assertIs(job["spec"]["suspend"], True)
-        pod = job["spec"]["template"]["spec"]
+        self.assertEqual(
+            job["spec"]["jobTemplate"]["metadata"]["labels"][
+                "coop.example.com/postgres-client"
+            ],
+            "true",
+        )
+        pod = job["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         self.assertFalse(pod["automountServiceAccountToken"])
         container = pod["containers"][0]
         self.assertIn("app.gmail_vikunja_database_access provision", container["args"][0])

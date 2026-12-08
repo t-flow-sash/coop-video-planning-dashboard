@@ -289,7 +289,11 @@ def test_dedicated_writer_role_is_allowlisted_and_has_no_transport_tables() -> N
         "gmail_vikunja_operation",
         "gmail_vikunja_sync_checkpoint",
     }
-    assert WRITER_UPDATE_TABLES == WRITER_INSERT_TABLES
+    assert set(WRITER_UPDATE_TABLES) == {
+        "gmail_vikunja_sync_checkpoint",
+        "gmail_vikunja_case_binding",
+        "gmail_vikunja_operation",
+    }
     assert "source_record_revision" in WRITER_READ_TABLES
     assert all("gmail" not in table or "vikunja" in table for table in WRITER_INSERT_TABLES)
     assert (

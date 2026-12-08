@@ -44,6 +44,8 @@ class RuntimeConfig:
     default_bucket_id: int
     review_label_id: int
     instance_key: str
+    source_revision: str
+    approved_source_revision: str
 
     def validate(self) -> RuntimeConfig:
         parsed = urllib.parse.urlsplit(self.base_url)
@@ -73,6 +75,12 @@ class RuntimeConfig:
             raise ValueError("configuration_invalid")
         if self.bot_user_id != 2:
             raise ValueError("bot_identity_invalid")
+        if (
+            not re.fullmatch(r"[0-9a-f]{40}", self.source_revision)
+            or not re.fullmatch(r"[0-9a-f]{40}", self.approved_source_revision)
+            or not hmac.compare_digest(self.source_revision, self.approved_source_revision)
+        ):
+            raise ValueError("source_revision_invalid")
         return self
 
 
@@ -220,7 +228,13 @@ class VikunjaIntakeClient:
             status, created = 0, None
         if status not in {200, 201}:
             matches = self._find_case(marker)
-            if len(matches) != 1 or not isinstance(matches[0].get("id"), int):
+            if (
+                len(matches) != 1
+                or not isinstance(matches[0].get("id"), int)
+                or matches[0].get("project_id") != self._config.project_id
+                or matches[0].get("title") != title
+                or matches[0].get("description") != description
+            ):
                 raise ValueError("vikunja_task_write_uncertain")
             return int(matches[0]["id"])
         if not isinstance(created, dict) or not isinstance(created.get("id"), int):
