@@ -88,7 +88,7 @@ manifest="$base/expected-release.sha256"
 # validator; install, verify and run all consume the same checks.
 network_body="$(printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port")"
 if [[ -n "$vikunja_proxy_unit" ]]; then
-  network_body+="$(printf 'VIKUNJA_PROXY_UNIT=%s\n' "$vikunja_proxy_unit")"
+  network_body+=$'\n'"$(printf 'VIKUNJA_PROXY_UNIT=%s\n' "$vikunja_proxy_unit")"
 fi
 "$base/validate-network-bindings" "$runtime_env" <(printf '%s' "$network_body")
 (cd "$base" && sha256sum --check --strict expected-release.sha256)
