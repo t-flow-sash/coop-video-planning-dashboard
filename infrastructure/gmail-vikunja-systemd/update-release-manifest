@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Two-stage attestation. The payload manifest lists every shipped file except
+# this updater. Hashing the updater into the same file it rewrites would make
+# the recorded digest stale the moment it is written. Its own digest lives in
+# expected-release-updater.sha256, which is not a member of either set.
+set -Eeuo pipefail
+base="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+files=(
+  README.md
+  install-egress-firewall
+  coop-gmail-vikunja-firewall.service
+  coop-gmail-vikunja.service
+  coop-gmail-vikunja.timer
+  install
+  quarantine
+  rollback
+  run
+  uninstall
+  validate-activation
+  validate-network-bindings
+  validate-runtime-env
+  verify
+  verify-units
+)
+tmp="$(mktemp "$base/expected-release.sha256.tmp.XXXXXX")"
+updater_tmp="$(mktemp "$base/expected-release-updater.sha256.tmp.XXXXXX")"
+cleanup() { rm -f -- "$tmp" "$updater_tmp"; }
+trap cleanup EXIT
+{
+  for file in "${files[@]}"; do sha256sum "$base/$file"; done
+} | sed "s#  $base/#  #" >"$tmp"
+sha256sum "$base/update-release-manifest" | sed "s#  $base/#  #" >"$updater_tmp"
+grep -q '  update-release-manifest$' "$updater_tmp"
+if grep -q '  update-release-manifest$' "$tmp"; then
+  echo 'updater must not be a member of the payload manifest' >&2
+  exit 1
+fi
+mv -f "$tmp" "$base/expected-release.sha256"
+mv -f "$updater_tmp" "$base/expected-release-updater.sha256"
+trap - EXIT

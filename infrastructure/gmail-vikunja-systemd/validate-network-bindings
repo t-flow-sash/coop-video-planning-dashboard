@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Fail closed unless runtime URLs match an IPv4-only firewall tuple exactly.
+
+Single enforcement point for DB/Vikunja targets: `install`, `verify` and the
+service wrapper all call this validator, so no path can accept a hostname,
+IPv6 address, loopback or link-local destination, or a port outside 1-65535.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import pathlib
+import sys
+import urllib.parse
+
+DATABASE_SCHEMES = {"postgres", "postgresql", "postgresql+psycopg"}
+HTTPS_SCHEME = "https"
+
+
+def load(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or not key or key in values:
+            raise SystemExit(2)
+        values[key] = value
+    return values
+
+
+def port(raw: str) -> int:
+    if not raw.isdigit():
+        raise SystemExit(2)
+    value = int(raw)
+    if not 1 <= value <= 65535:
+        raise SystemExit(2)
+    return value
+
+
+def address(raw: str) -> ipaddress.IPv4Address:
+    try:
+        value = ipaddress.ip_address(raw)
+    except ValueError as error:
+        raise SystemExit(2) from error
+    if (
+        value.version != 4
+        or value.is_loopback
+        or value.is_link_local
+        or value.is_unspecified
+        or value.is_multicast
+    ):
+        raise SystemExit(2)
+    return value
+
+
+def target(url: str, schemes: set[str], *, credentials: bool = True) -> tuple[str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in schemes or not parsed.hostname:
+        raise SystemExit(2)
+    if not credentials and (parsed.username is not None or parsed.password is not None):
+        raise SystemExit(2)
+    try:
+        parsed_port = parsed.port
+    except ValueError as error:
+        raise SystemExit(2) from error
+    if parsed_port is None:
+        raise SystemExit(2)
+    return str(address(parsed.hostname)), port(str(parsed_port))
+
+
+if len(sys.argv) != 3:
+    raise SystemExit(2)
+runtime = load(sys.argv[1])
+network = load(sys.argv[2])
+if set(network) != {"DB_IP", "DB_PORT", "VIKUNJA_IP", "VIKUNJA_PORT"}:
+    raise SystemExit(2)
+db = (str(address(network["DB_IP"])), port(network["DB_PORT"]))
+vikunja = (str(address(network["VIKUNJA_IP"])), port(network["VIKUNJA_PORT"]))
+if target(runtime["DATABASE_URL"], DATABASE_SCHEMES) != db:
+    raise SystemExit(2)
+if target(runtime["VIKUNJA_URL"], {HTTPS_SCHEME}, credentials=False) != vikunja:
+    raise SystemExit(2)

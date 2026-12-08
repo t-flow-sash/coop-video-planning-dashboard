@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+runtime_user=coop-gmail-vikunja
+root=/
+source_revision="" image_id="" runtime_env=""
+db_ip="" db_port="" vikunja_ip="" vikunja_port=""
+usage() {
+  echo "Usage: $0 [--root DIR] --image-id sha256:<64-hex> --source-revision <40-hex> \
+--runtime-env FILE --db-ip IP --db-port PORT --vikunja-ip IP --vikunja-port PORT" >&2
+}
+while (($#)); do
+  case "$1" in
+    --root) root="${2:-}"; shift 2;;
+    --image-id) image_id="${2:-}"; shift 2;;
+    --source-revision) source_revision="${2:-}"; shift 2;;
+    --runtime-env) runtime_env="${2:-}"; shift 2;;
+    --db-ip) db_ip="${2:-}"; shift 2;;
+    --db-port) db_port="${2:-}"; shift 2;;
+    --vikunja-ip) vikunja_ip="${2:-}"; shift 2;;
+    --vikunja-port) vikunja_port="${2:-}"; shift 2;;
+    *) usage; exit 2;;
+  esac
+done
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ && "$source_revision" =~ ^[0-9a-f]{40}$ ]] || { usage; exit 2; }
+[[ -n "$runtime_env" && -n "$db_ip" && -n "$db_port" && -n "$vikunja_ip" && -n "$vikunja_port" ]] || { usage; exit 2; }
+[[ "$root" == /* ]] || { usage; exit 2; }
+root="$(realpath -e -- "$root")" || { echo 'installation root is missing' >&2; exit 2; }
+[[ -d "$root" ]]
+if [[ "$root" != / ]] && [[ -n "$(find "$root" -type l -print -quit)" ]]; then
+  echo 'sandbox root must not contain symlinks' >&2
+  exit 1
+fi
+host_install=false
+if [[ "$root" == / ]]; then
+  host_install=true
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || { echo 'root required' >&2; exit 1; }
+fi
+umask 0077
+prefix="${root%/}"
+[[ -n "$prefix" ]] || prefix=/
+path() { printf '%s%s' "${prefix%/}" "$1"; }
+config_dir="$(path /etc/coop-gmail-vikunja)"
+runtime_dir="$(path /run/coop-gmail-vikunja)"
+libexec_dir="$(path /usr/local/libexec/coop-gmail-vikunja)"
+doc_dir="$(path /usr/local/share/doc/coop-gmail-vikunja)"
+unit_dir="$(path /etc/systemd/system)"
+config_owner=0
+config_group=0
+runtime_owner="$runtime_user"
+runtime_group="$runtime_user"
+if [[ "$host_install" == false ]]; then
+  # Unprivileged CI sandbox: preserve the caller while still verifying layout,
+  # modes, attestation and idempotency. Real host installs keep fixed owners.
+  config_owner="${EUID:-$(id -u)}"
+  config_group="$(id -g)"
+  runtime_owner="$config_owner"
+  runtime_group="$config_group"
+fi
+base="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+# The bundle must be the reviewed exact revision: a mismatched or dirty work
+# tree is refused before anything is copied. Exported tarballs are accepted only
+# when the operator states that explicitly; they still pass the sha256 manifest.
+if git -C "$base" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  [[ "$(git -C "$base" rev-parse HEAD)" == "$source_revision" ]] || {
+    echo 'bundle HEAD does not match --source-revision' >&2
+    exit 2
+  }
+  if ! git -C "$base" diff --quiet --exit-code; then
+    echo 'bundle work tree is dirty' >&2
+    exit 2
+  fi
+  if ! git -C "$base" diff --quiet --cached --exit-code; then
+    echo 'bundle index differs from HEAD' >&2
+    exit 2
+  fi
+elif [[ "${COOP_GMAIL_VIKUNJA_EXPORT:-}" != 1 ]]; then
+  echo 'bundle is not a git work tree; set COOP_GMAIL_VIKUNJA_EXPORT=1 for an attested export' >&2
+  exit 2
+fi
+
+manifest="$base/expected-release.sha256"
+[[ -f "$manifest" && ! -L "$manifest" ]] || { echo 'release manifest missing' >&2; exit 2; }
+"$base/validate-runtime-env" "$runtime_env"
+# IPv4-only, loopback-/link-local-free and exact tuple enforcement lives in one
+# validator; install, verify and run all consume the same checks.
+"$base/validate-network-bindings" "$runtime_env" <(printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port")
+(cd "$base" && sha256sum --check --strict expected-release.sha256)
+(cd "$base" && sha256sum --check --strict expected-release-updater.sha256)
+[[ "$(docker image inspect "$image_id" --format '{{.Id}}')" == "$image_id" ]]
+[[ "$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$source_revision" ]]
+[[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
+
+if [[ "$host_install" == true ]]; then
+  if systemctl cat coop-gmail-vikunja.timer >/dev/null 2>&1; then systemctl disable --now coop-gmail-vikunja.timer; fi
+  if systemctl cat coop-gmail-vikunja.service >/dev/null 2>&1; then systemctl stop coop-gmail-vikunja.service; fi
+  # Dedicated non-login service account. Docker socket access needs the "docker"
+  # group (root-equivalent); the payload is therefore dropped to UID 10001.
+  getent group docker >/dev/null || { echo 'docker group is required' >&2; exit 1; }
+  if ! getent group "$runtime_user" >/dev/null; then groupadd --system "$runtime_user"; fi
+  if ! getent passwd "$runtime_user" >/dev/null; then
+    useradd --system --gid "$runtime_user" --home-dir /nonexistent \
+      --no-create-home --shell /usr/sbin/nologin "$runtime_user"
+  fi
+  if ! id -nG "$runtime_user" | tr ' ' '\n' | grep -qx docker; then
+    usermod -aG docker "$runtime_user"
+  fi
+fi
+
+install -d -o "$config_owner" -g "$config_group" -m 0700 "$config_dir"
+install -d -o "$runtime_owner" -g "$runtime_group" -m 0700 "$runtime_dir"
+install -d -o "$config_owner" -g "$config_group" -m 0755 "$libexec_dir"
+install -d -o "$config_owner" -g "$config_group" -m 0755 "$doc_dir"
+install -d -o "$config_owner" -g "$config_group" -m 0755 "$unit_dir"
+
+declare -A manifest_digest=()
+load_manifest() {
+  local source="$1" digest name
+  while read -r digest name; do
+    [[ -n "${digest:-}" && -n "${name:-}" ]] || continue
+    [[ -z "${manifest_digest[$name]:-}" ]] || { echo "duplicate manifest entry for $name" >&2; exit 1; }
+    manifest_digest["$name"]="$digest"
+  done <"$source"
+}
+load_manifest "$manifest"
+updater_manifest="$base/expected-release-updater.sha256"
+[[ -f "$updater_manifest" && ! -L "$updater_manifest" ]] || { echo 'updater manifest missing' >&2; exit 2; }
+load_manifest "$updater_manifest"
+attest() {
+  local file="$1" digest="${manifest_digest[$(basename -- "$1")]:-}"
+  [[ -n "$digest" ]] || { echo "no manifest entry for $(basename -- "$file")" >&2; exit 1; }
+  [[ "$(sha256sum -- "$file" | cut -d' ' -f1)" == "$digest" ]] || {
+    echo "attestation mismatch for $(basename -- "$file")" >&2
+    exit 1
+  }
+}
+# Every shipped executable, including this installer and the unit verifier.
+# update-release-manifest is attested from the updater manifest, not from the
+# payload it rewrites.
+libexec_files=(install-egress-firewall install quarantine rollback run uninstall update-release-manifest validate-activation validate-network-bindings validate-runtime-env verify verify-units)
+unit_files=(coop-gmail-vikunja.service coop-gmail-vikunja.timer coop-gmail-vikunja-firewall.service)
+stage="$(mktemp -d "$libexec_dir/.stage.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+for file in "${libexec_files[@]}"; do
+  install -o "$config_owner" -g "$config_group" -m 0755 "$base/$file" "$stage/$file"
+done
+install -o "$config_owner" -g "$config_group" -m 0644 "$base/README.md" "$stage/README.md"
+install -o "$config_owner" -g "$config_group" -m 0644 "$manifest" "$stage/expected-release.sha256"
+install -o "$config_owner" -g "$config_group" -m 0644 "$updater_manifest" "$stage/expected-release-updater.sha256"
+for file in "${unit_files[@]}"; do
+  install -o "$config_owner" -g "$config_group" -m 0644 "$base/$file" "$stage/$file"
+done
+# Stage -> verify -> activate: nothing reaches its final path before the staged
+# bytes match the signed release manifest.
+for file in "${libexec_files[@]}" README.md "${unit_files[@]}"; do attest "$stage/$file"; done
+for file in "${libexec_files[@]}"; do mv -f -- "$stage/$file" "$libexec_dir/$file"; done
+mv -f -- "$stage/README.md" "$doc_dir/README.md"
+mv -f -- "$stage/expected-release.sha256" "$doc_dir/expected-release.sha256"
+mv -f -- "$stage/expected-release-updater.sha256" "$doc_dir/expected-release-updater.sha256"
+for file in "${unit_files[@]}"; do mv -f -- "$stage/$file" "$unit_dir/$file"; done
+# Attest the installed bytes themselves, not only the bundle source.
+for file in "${libexec_files[@]}"; do attest "$libexec_dir/$file"; done
+attest "$doc_dir/README.md"
+cmp -s -- "$manifest" "$doc_dir/expected-release.sha256"
+cmp -s -- "$updater_manifest" "$doc_dir/expected-release-updater.sha256"
+for file in "${unit_files[@]}"; do attest "$unit_dir/$file"; done
+rm -rf -- "$stage"
+trap - EXIT
+
+install -o "$config_owner" -g "$config_group" -m 0600 "$runtime_env" "$config_dir/runtime.env"
+# State files are written to a temporary name, flushed, and renamed, so an
+# interrupted install never leaves a half-written activation or image pin.
+write_state() {
+  local target="$1" content="$2" tmp="${1}.tmp.$$"
+  printf '%s' "$content" >"$tmp"
+  sync -- "$tmp" 2>/dev/null || true
+  chmod 0600 "$tmp"
+  mv -f -- "$tmp" "$target"
+  sync -- "$(dirname -- "$target")" 2>/dev/null || true
+}
+write_state "$config_dir/image.env" "IMAGE_ID=$image_id
+SOURCE_REVISION=$source_revision
+"
+write_state "$config_dir/activation" "GMAIL_VIKUNJA_ARMED=false
+KILL_SWITCH=true
+APPROVED_SHA=$source_revision
+"
+write_state "$config_dir/network.env" "DB_IP=$db_ip
+DB_PORT=$db_port
+VIKUNJA_IP=$vikunja_ip
+VIKUNJA_PORT=$vikunja_port
+"
+# Quarantine first, then drop the arm marker: never armed without quarantine.
+write_state "$config_dir/restore-quarantine" "restore-quarantine
+"
+rm -f "$config_dir/armed"
+
+if [[ "$host_install" == true ]]; then
+  if ! docker network inspect coop-gmail-vikunja-egress >/dev/null 2>&1; then
+    docker network create --driver bridge --subnet 172.30.66.0/29 --opt com.docker.network.bridge.enable_icc=false coop-gmail-vikunja-egress >/dev/null
+  fi
+  systemd-analyze verify "$unit_dir/coop-gmail-vikunja-firewall.service" "$unit_dir/coop-gmail-vikunja.service" "$unit_dir/coop-gmail-vikunja.timer"
+  systemctl daemon-reload
+  systemctl enable coop-gmail-vikunja-firewall.service
+  systemctl restart coop-gmail-vikunja-firewall.service
+  "$libexec_dir/verify" disarmed
+fi
+printf 'Installed dormant and quarantined; no timer was activated.\n'

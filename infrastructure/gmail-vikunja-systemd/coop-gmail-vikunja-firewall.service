@@ -1,0 +1,41 @@
+[Unit]
+Description=Least-privilege egress firewall for Coop Gmail-to-Vikunja
+Requires=docker.service
+After=docker.service network-online.target
+Before=coop-gmail-vikunja.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/coop-gmail-vikunja/install-egress-firewall
+RemainAfterExit=yes
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# iptables/netfilter needs IPv4/IPv6 sockets. AF_UNIX/AF_NETLINK alone makes
+# this unit fail at runtime even though systemd-analyze verify accepts it.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+# CAP_NET_ADMIN netfilter setup performs namespace operations that
+# RestrictNamespaces=yes rejects. This relaxation is firewall-unit only.
+RestrictNamespaces=no
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+ReadOnlyPaths=/etc/coop-gmail-vikunja /usr/local/libexec/coop-gmail-vikunja
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=multi-user.target

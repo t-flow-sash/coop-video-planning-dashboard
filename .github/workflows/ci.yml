@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# One run per ref: a new push cancels the superseded run instead of letting two
+# jobs fight over the same 127.0.0.1:55435 service port and the root probe lock.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   quality:
     runs-on: [self-hosted, linux, x64, repo-coop-video-planning-dashboard]
@@ -110,7 +116,10 @@ jobs:
       - run: pnpm --filter web typecheck
       - run: pnpm --filter web test
       - run: node --test scripts/tests/*.test.mjs
-      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_due_confirmation_gitops scripts.tests.test_due_confirmation_systemd scripts.tests.test_root_systemd_probe_gate scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release scripts.tests.test_gmail_vikunja_gitops
+      # The install lifecycle test builds a temporary git bundle repository and
+      # requires `git` in the runner image.
+      - run: git --version
+      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_due_confirmation_gitops scripts.tests.test_due_confirmation_systemd scripts.tests.test_root_systemd_probe_gate scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release scripts.tests.test_gmail_vikunja_gitops scripts.tests.test_gmail_vikunja_systemd scripts.tests.test_gmail_vikunja_systemd_lifecycle
       - name: Validate local due-confirmation deployment scripts
         run: |
           infrastructure/due-confirmation-systemd/update-release-manifest --check
@@ -119,6 +128,14 @@ jobs:
           shellcheck infrastructure/due-confirmation-systemd/*.sh infrastructure/due-confirmation-systemd/run-fixture-shadow infrastructure/due-confirmation-systemd/run-live infrastructure/due-confirmation-systemd/prepare-runtime-snapshot infrastructure/due-confirmation-systemd/verify-runtime-snapshot infrastructure/due-confirmation-systemd/cleanup-runtime-snapshot infrastructure/due-confirmation-systemd/test-live-unit-lifecycle infrastructure/due-confirmation-systemd/validate-live-activation infrastructure/due-confirmation-systemd/validate-provider-env infrastructure/due-confirmation-systemd/verify-installation infrastructure/due-confirmation-systemd/verify-live-unit-state
           bash -n infrastructure/due-confirmation-systemd/*.sh infrastructure/due-confirmation-systemd/run-fixture-shadow infrastructure/due-confirmation-systemd/run-live infrastructure/due-confirmation-systemd/prepare-runtime-snapshot infrastructure/due-confirmation-systemd/verify-runtime-snapshot infrastructure/due-confirmation-systemd/cleanup-runtime-snapshot infrastructure/due-confirmation-systemd/test-live-unit-lifecycle infrastructure/due-confirmation-systemd/validate-live-activation infrastructure/due-confirmation-systemd/validate-provider-env infrastructure/due-confirmation-systemd/verify-installation infrastructure/due-confirmation-systemd/verify-live-unit-state infrastructure/due-confirmation-systemd/update-release-manifest
           infrastructure/due-confirmation-systemd/verify-units.sh
+      - name: Validate host-local Gmail-Vikunja deployment scripts
+        run: |
+          (cd infrastructure/gmail-vikunja-systemd && sha256sum --check --strict expected-release.sha256)
+          (cd infrastructure/gmail-vikunja-systemd && sha256sum --check --strict expected-release-updater.sha256)
+          shellcheck infrastructure/gmail-vikunja-systemd/install-egress-firewall infrastructure/gmail-vikunja-systemd/install infrastructure/gmail-vikunja-systemd/quarantine infrastructure/gmail-vikunja-systemd/rollback infrastructure/gmail-vikunja-systemd/run infrastructure/gmail-vikunja-systemd/uninstall infrastructure/gmail-vikunja-systemd/update-release-manifest infrastructure/gmail-vikunja-systemd/validate-activation infrastructure/gmail-vikunja-systemd/validate-runtime-env infrastructure/gmail-vikunja-systemd/verify infrastructure/gmail-vikunja-systemd/verify-units
+          bash -n infrastructure/gmail-vikunja-systemd/install-egress-firewall infrastructure/gmail-vikunja-systemd/install infrastructure/gmail-vikunja-systemd/quarantine infrastructure/gmail-vikunja-systemd/rollback infrastructure/gmail-vikunja-systemd/run infrastructure/gmail-vikunja-systemd/uninstall infrastructure/gmail-vikunja-systemd/update-release-manifest infrastructure/gmail-vikunja-systemd/validate-activation infrastructure/gmail-vikunja-systemd/validate-runtime-env infrastructure/gmail-vikunja-systemd/verify infrastructure/gmail-vikunja-systemd/verify-units
+          python3 -m py_compile infrastructure/gmail-vikunja-systemd/validate-network-bindings
+          infrastructure/gmail-vikunja-systemd/verify-units
       - run: node --check scripts/e2e-gateway.mjs
       - run: pnpm --filter web build
       - name: Build and smoke-test production images
@@ -202,7 +219,7 @@ jobs:
           "${image_run[@]}" python -m app.gmail_vikunja_database_access provision
           "${image_run[@]}" python -m app.gmail_vikunja_database_access reconcile
           # The promoted image must ship both constrained writer paths and CLIs.
-          "${image_run[@]}" python -c 'import app.ingestion.gmail_semantic_queue; import app.ingestion.gmail_semantic_delta; import app.semantic_database_access; import app.gmail_vikunja_sync.worker; import app.gmail_vikunja_database_access'
+          "${image_run[@]}" python -c 'import app.ingestion.gmail_semantic_queue; import app.ingestion.gmail_semantic_delta; import app.semantic_database_access; import app.gmail_vikunja_sync.worker; import app.gmail_vikunja_sync.health; import app.gmail_vikunja_database_access'
           "${image_run[@]}" python -c \
             'import app.database_access; import os; import psycopg; from sqlalchemy.engine import make_url; url=make_url(os.environ["DATABASE_URL"]).set(drivername="postgresql").render_as_string(hide_password=False); connection=psycopg.connect(url); version=connection.execute("SELECT version_num FROM alembic_version").fetchone(); source=connection.execute("SELECT source_key, kind, enabled FROM ingestion_source WHERE source_key = %s", ("gmail-open-coops-v1",)).fetchone(); connection.close(); assert version == ("e25b7c04a931",), version; assert source == ("gmail-open-coops-v1", "GMAIL", True), source'
       - name: Validate API Dockerfile

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+credential=false
+if [[ "${1:-}" == "--credential" ]]; then
+  credential=true
+  shift
+fi
+file="${1:-}"
+# Root-owned secret files are 0600. The systemd credential copy is a 0400 file
+# owned by the unprivileged service user. Anything else fails closed.
+mode=600
+if [[ "$credential" == true ]]; then mode=400; fi
+[[ -f "$file" && ! -L "$file" ]] || exit 2
+[[ "$(stat -c '%u %a' "$file")" == "$(id -u) $mode" ]] || exit 2
+[[ "$(tail -c 1 "$file" | od -An -tuC | tr -d ' ')" == 10 ]] || exit 2
+allowed=' DATABASE_URL VIKUNJA_URL VIKUNJA_URL_SHA256 VIKUNJA_TOKEN VIKUNJA_BOT_USER_ID VIKUNJA_BOT_USERNAME_SHA256 VIKUNJA_PROJECT_ID VIKUNJA_VIEW_ID VIKUNJA_DEFAULT_BUCKET_ID VIKUNJA_REVIEW_LABEL_ID VIKUNJA_INSTANCE_KEY GMAIL_VIKUNJA_SOURCE_ID '
+declare -A seen=()
+while IFS= read -r line; do
+  [[ "$line" != *$'\r'* && "$line" =~ ^([A-Z][A-Z0-9_]*)=(.+)$ ]] || exit 2
+  key="${BASH_REMATCH[1]}"
+  [[ "$allowed" == *" $key "* && -z "${seen[$key]+x}" ]] || exit 2
+  seen[$key]=1
+done <"$file"
+for key in $allowed; do [[ -n "${seen[$key]+x}" ]] || exit 2; done

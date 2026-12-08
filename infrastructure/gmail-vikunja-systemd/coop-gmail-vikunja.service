@@ -1,0 +1,74 @@
+[Unit]
+Description=Coop Gmail-to-Vikunja Slice A worker
+Documentation=file:/usr/local/share/doc/coop-gmail-vikunja/README.md
+Requires=docker.service coop-gmail-vikunja-firewall.service
+After=docker.service network-online.target coop-gmail-vikunja-firewall.service
+Wants=network-online.target
+ConditionPathExists=/etc/coop-gmail-vikunja/armed
+ConditionPathExists=!/etc/coop-gmail-vikunja/restore-quarantine
+
+[Service]
+Type=oneshot
+# Dedicated, non-login service account. It reaches the Docker API only through
+# the root-owned unix socket via the "docker" supplementary group; the worker
+# payload itself runs as UID/GID 10001 with every capability dropped.
+User=coop-gmail-vikunja
+Group=coop-gmail-vikunja
+SupplementaryGroups=docker
+Environment=DOCKER_CONFIG=/run/coop-gmail-vikunja/docker-config
+# Root-owned 0600 state files are injected as 0400 credentials so the
+# unprivileged service user never needs read access to /etc/coop-gmail-vikunja.
+LoadCredential=runtime.env:/etc/coop-gmail-vikunja/runtime.env
+LoadCredential=network.env:/etc/coop-gmail-vikunja/network.env
+LoadCredential=image.env:/etc/coop-gmail-vikunja/image.env
+LoadCredential=activation:/etc/coop-gmail-vikunja/activation
+LoadCredential=armed:/etc/coop-gmail-vikunja/armed
+# The unprivileged service user attests and consumes the credential copies
+# itself (`run` validates CREDENTIALS_DIRECTORY with --credential); no root
+# pre-validation step and no privilege escalation prefix is required.
+ExecStart=/usr/local/libexec/coop-gmail-vikunja/run live
+RuntimeDirectory=coop-gmail-vikunja
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+ReadOnlyPaths=/etc/coop-gmail-vikunja /usr/local/libexec/coop-gmail-vikunja
+ReadWritePaths=/run/coop-gmail-vikunja
+MemoryHigh=768M
+MemoryMax=1G
+TasksMax=64
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Exit 3 = another run holds the lock (skipped tick, not a failure). Exit 2 is
+# the worker's own failure status. Exit 4 is `run health` reporting
+# ATTEMPTING/UNCERTAIN operations. Neither 2 nor 4 may be treated as success.
+SuccessExitStatus=3
+# Stay below the 15min timer period so a hung run never overlaps the next tick.
+TimeoutStartSec=10min
+Restart=no
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=coop-gmail-vikunja

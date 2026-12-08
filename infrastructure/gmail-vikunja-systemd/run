@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode="${1:-}"
+[[ "$mode" =~ ^(baseline|shadow|live|health)$ ]] || exit 2
+
+# An installed bundle always addresses the canonical FHS paths. A bundle that is
+# executed from anywhere else (staging tree, CI fixture) must name its own root
+# explicitly; the override never applies to the installed script, so the service
+# cannot be redirected through the environment.
+self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root_prefix=""
+if [[ "$self_dir" != /usr/local/libexec/coop-gmail-vikunja ]]; then
+  root_prefix="${COOP_GMAIL_VIKUNJA_ROOT:-}"
+  [[ "$root_prefix" == /* ]] || exit 2
+  root_prefix="${root_prefix%/}"
+fi
+libexec="$root_prefix/usr/local/libexec/coop-gmail-vikunja"
+config="$root_prefix/etc/coop-gmail-vikunja"
+runtime="$root_prefix/run/coop-gmail-vikunja"
+umask 0077
+mkdir -p "$runtime/docker-config"
+
+# One lock for every mode: a timer tick, a manual shadow and a manual baseline
+# can never mutate the same ledger simultaneously. Exit 3 means "another run is
+# already active", not an error; the unit treats it as a skipped tick.
+exec 9>"$runtime/run.lock"
+flock -n 9 || exit 3
+
+# systemd runs this unit as the unprivileged service user and injects the
+# root-owned 0600 state files as read-only 0400 credentials. A manual root run
+# reads the protected files directly. Both layouts are attested the same way:
+# regular file, no symlink, owned by the invoking user, 0600/0400.
+credential=false
+state_dir="$config"
+file_mode=600
+if [[ -n "${CREDENTIALS_DIRECTORY:-}" ]]; then
+  credential=true
+  state_dir="$CREDENTIALS_DIRECTORY"
+  file_mode=400
+fi
+env_file="$state_dir/runtime.env"
+image_file="$state_dir/image.env"
+activation_file="$state_dir/activation"
+armed_file="$state_dir/armed"
+quarantine_file="$state_dir/restore-quarantine"
+
+validator_args=()
+if [[ "$credential" == true ]]; then validator_args+=(--credential); fi
+"$libexec/validate-runtime-env" "${validator_args[@]}" "$env_file"
+# The same validator that install and verify call runs on every start, so a
+# hostname, IPv6, loopback or link-local target can never reach the worker.
+network_file="$state_dir/network.env"
+[[ -f "$network_file" && ! -L "$network_file" ]] || exit 2
+[[ "$(stat -c '%u %a' "$network_file")" == "$(id -u) $file_mode" ]] || exit 2
+"$libexec/validate-network-bindings" "$env_file" "$network_file"
+[[ -f "$image_file" && ! -L "$image_file" ]] || exit 2
+[[ "$(stat -c '%u %a' "$image_file")" == "$(id -u) $file_mode" ]] || exit 2
+
+declare IMAGE_ID='' SOURCE_REVISION=''
+while IFS='=' read -r key value; do
+  case "$key" in
+    IMAGE_ID) IMAGE_ID="$value" ;;
+    SOURCE_REVISION) SOURCE_REVISION="$value" ;;
+    *) exit 2 ;;
+  esac
+done <"$image_file"
+[[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+[[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]] || exit 2
+[[ "$(docker image inspect "$IMAGE_ID" --format '{{.Id}}')" == "$IMAGE_ID" ]] || exit 2
+[[ "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$SOURCE_REVISION" ]] || exit 2
+embedded="$(docker run --rm --network none --read-only --user 10001:10001 \
+  --cap-drop ALL --security-opt no-new-privileges --entrypoint cat \
+  "$IMAGE_ID" /app/image-source-revision)"
+[[ "$embedded" == "$SOURCE_REVISION" ]] || exit 2
+docker network inspect coop-gmail-vikunja-egress >/dev/null || exit 2
+
+armed=false
+if [[ "$mode" == live ]]; then
+  [[ -f "$armed_file" && ! -L "$armed_file" ]] || exit 2
+  [[ "$(stat -c '%u %a' "$armed_file")" == "$(id -u) $file_mode" ]] || exit 2
+  "$libexec/validate-activation" "${validator_args[@]}" "$activation_file" \
+    "$armed_file" "$quarantine_file" "$SOURCE_REVISION"
+  armed=true
+fi
+
+worker_mode="$mode"
+module="app.gmail_vikunja_sync.worker"
+if [[ "$mode" == health ]]; then
+  worker_mode=shadow
+  module="app.gmail_vikunja_sync.health"
+fi
+
+cidfile="$runtime/container.cid"
+rm -f "$cidfile"
+# The secret runtime environment reaches the container through a file, never
+# through argv: /proc/<pid>/cmdline is world-readable and must not contain
+# DATABASE_URL or VIKUNJA_TOKEN.
+container_args=(
+  --rm
+  --cidfile "$cidfile"
+  --label coop.example.com/gmail-vikunja-systemd=true
+  --network coop-gmail-vikunja-egress
+  --read-only
+  --user 10001:10001
+  --cap-drop ALL
+  --security-opt no-new-privileges
+  --pids-limit 128
+  --memory 512m
+  --cpus 1
+  --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m"
+  --log-driver journald
+  --log-opt tag=coop-gmail-vikunja
+  --env-file "$env_file"
+  --env "GMAIL_VIKUNJA_MODE=$worker_mode"
+  --env "GMAIL_VIKUNJA_ARMED=$armed"
+  --env "GMAIL_VIKUNJA_SOURCE_REVISION=$SOURCE_REVISION"
+  --env "GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION=$SOURCE_REVISION"
+)
+
+# The worker exit status (0/2/...) is authoritative. `docker run --rm` already
+# removed the container, so a cleanup failure is expected and must never
+# overwrite that status; cleanup problems are only reported.
+# shellcheck disable=SC2329  # invoked by trap
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM
+  if [[ -s "$cidfile" ]]; then
+    cid="$(cat "$cidfile" 2>/dev/null || true)"
+    if [[ -n "$cid" ]] && docker container inspect "$cid" >/dev/null 2>&1; then
+      docker rm -f "$cid" >/dev/null 2>&1 \
+        || printf 'coop-gmail-vikunja: container cleanup failed\n' >&2
+    fi
+  fi
+  rm -f "$cidfile" || true
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+exec_status=0
+docker run "${container_args[@]}" "$IMAGE_ID" python -m "$module" || exec_status=$?
+exit "$exec_status"
