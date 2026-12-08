@@ -2,6 +2,9 @@
 Description=15-minute timer for Coop Gmail-to-Vikunja Slice A
 
 [Timer]
+# One tick shortly after boot, then every 15 minutes after the previous run.
+# The service timeout is 10min, below the period, so runs cannot overlap.
+OnBootSec=2min
 OnUnitActiveSec=15min
 AccuracySec=1s
 RandomizedDelaySec=0

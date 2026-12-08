@@ -22,9 +22,9 @@ LoadCredential=runtime.env:/etc/coop-gmail-vikunja/runtime.env
 LoadCredential=image.env:/etc/coop-gmail-vikunja/image.env
 LoadCredential=activation:/etc/coop-gmail-vikunja/activation
 LoadCredential=armed:/etc/coop-gmail-vikunja/armed
-# "!" keeps the sandbox but runs as root without capability restrictions, which
-# is exactly what the 0600 ownership attestation of the source file needs.
-ExecStartPre=!/usr/local/libexec/coop-gmail-vikunja/validate-runtime-env /etc/coop-gmail-vikunja/runtime.env
+# The unprivileged service user attests and consumes the credential copies
+# itself (`run` validates CREDENTIALS_DIRECTORY with --credential); no root
+# pre-validation step and no privilege escalation prefix is required.
 ExecStart=/usr/local/libexec/coop-gmail-vikunja/run live
 RuntimeDirectory=coop-gmail-vikunja
 RuntimeDirectoryMode=0700
@@ -59,7 +59,11 @@ TasksMax=64
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-TimeoutStartSec=30min
+# Exit 3 = another run holds the lock (skipped tick, not a failure). Exit 2 is
+# the worker's own failure status and must stay a failed unit.
+SuccessExitStatus=3
+# Stay below the 15min timer period so a hung run never overlaps the next tick.
+TimeoutStartSec=10min
 Restart=no
 Nice=10
 IOSchedulingClass=idle

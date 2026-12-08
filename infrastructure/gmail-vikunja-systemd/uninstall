@@ -6,6 +6,9 @@ systemctl stop coop-gmail-vikunja.service 2>/dev/null || true
 systemctl disable --now coop-gmail-vikunja-firewall.service 2>/dev/null || true
 rm -f /etc/systemd/system/coop-gmail-vikunja.service /etc/systemd/system/coop-gmail-vikunja.timer /etc/systemd/system/coop-gmail-vikunja-firewall.service
 rm -rf /usr/local/libexec/coop-gmail-vikunja /usr/local/share/doc/coop-gmail-vikunja
+if [[ -f /etc/coop-gmail-vikunja/runtime.env ]]; then
+  echo 'WARNING: removing /etc/coop-gmail-vikunja/runtime.env (secret material). Reinstall requires re-provisioning it.' >&2
+fi
 rm -rf /etc/coop-gmail-vikunja /run/coop-gmail-vikunja
 while iptables -C DOCKER-USER -s 172.30.66.0/29 -j COOP_GMAIL_VIKUNJA 2>/dev/null; do iptables -D DOCKER-USER -s 172.30.66.0/29 -j COOP_GMAIL_VIKUNJA; done
 iptables -F COOP_GMAIL_VIKUNJA 2>/dev/null || true

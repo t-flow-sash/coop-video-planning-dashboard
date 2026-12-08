@@ -55,23 +55,31 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
             "SystemCallFilter=@system-service",
             "ReadOnlyPaths=/etc/coop-gmail-vikunja",
-            "TimeoutStartSec=30min",
+            "SuccessExitStatus=3",
+            "TimeoutStartSec=10min",
         ):
             self.assertIn(required, service)
         self.assertNotIn("SuccessExitStatus=2", service)
+        self.assertNotIn("TimeoutStartSec=30min", service)
+        # Lock contention (exit 3) must stay below the 15min timer period.
+        timer = read("coop-gmail-vikunja.timer")
+        self.assertIn("OnUnitActiveSec=15min", timer)
+        self.assertIn("OnBootSec=2min", timer)
+        # No root pre-validation step may run outside the unit's sandbox.
+        self.assertNotIn("ExecStartPre", service)
+        self.assertNotIn("ExecStartPre=!", service)
 
     def test_service_receives_protected_state_as_credentials(self) -> None:
         service = read("coop-gmail-vikunja.service")
         runner = read("run")
         for name in ("runtime.env", "image.env", "activation", "armed"):
             self.assertIn(f"LoadCredential={name}:/etc/coop-gmail-vikunja/{name}", service)
-        self.assertIn(
-            "ExecStartPre=!/usr/local/libexec/coop-gmail-vikunja/validate-runtime-env "
-            "/etc/coop-gmail-vikunja/runtime.env",
-            service,
-        )
+        # The service user attests the credential copies itself; there is no
+        # privileged pre-validation that could read the 0600 source files.
+        self.assertIn('CREDENTIALS_DIRECTORY', runner)
+        self.assertIn('validator_args+=(--credential)', runner)
+        self.assertIn('"${validator_args[@]}" "$env_file"', runner)
         self.assertIn('--env-file "$env_file"', runner)
-        self.assertIn('"$libexec/validate-runtime-env" "${validator_args[@]}" "$env_file"', runner)
         # Secrets must never be assembled as argv entries.
         self.assertNotIn('--env "$line"', runner)
         self.assertNotIn("env_args", runner)
@@ -262,11 +270,11 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             runtime = Path(directory) / "runtime.env"
             network = Path(directory) / "network.env"
             network.write_text(
-                "DB_IP=127.0.0.1\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.10\nVIKUNJA_PORT=443\n"
+                "DB_IP=192.0.2.10\nDB_PORT=5432\nVIKUNJA_IP=192.0.2.11\nVIKUNJA_PORT=443\n"
             )
             runtime.write_text(
-                "DATABASE_URL=postgresql+psycopg://user:secret@127.0.0.1:5432/coop\n"
-                "VIKUNJA_URL=https://192.0.2.10:443\n"
+                "DATABASE_URL=postgresql+psycopg://user:secret@192.0.2.10:5432/coop\n"
+                "VIKUNJA_URL=https://192.0.2.11:443\n"
             )
             self.assertEqual(
                 subprocess.run(
@@ -276,16 +284,6 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             )
             runtime.write_text(
                 "DATABASE_URL=postgresql+psycopg://user:secret@db.internal:5432/coop\n"
-                "VIKUNJA_URL=https://192.0.2.10:443\n"
-            )
-            self.assertNotEqual(
-                subprocess.run(
-                    [str(validator), str(runtime), str(network)], check=False
-                ).returncode,
-                0,
-            )
-            runtime.write_text(
-                "DATABASE_URL=postgresql+psycopg://user:secret@127.0.0.1:5432/coop\n"
                 "VIKUNJA_URL=https://192.0.2.11:443\n"
             )
             self.assertNotEqual(
@@ -294,6 +292,43 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
                 ).returncode,
                 0,
             )
+            runtime.write_text(
+                "DATABASE_URL=postgresql+psycopg://user:secret@192.0.2.10:5432/coop\n"
+                "VIKUNJA_URL=https://192.0.2.12:443\n"
+            )
+            self.assertNotEqual(
+                subprocess.run(
+                    [str(validator), str(runtime), str(network)], check=False
+                ).returncode,
+                0,
+            )
+            # IPv4-only plus non-loopback/non-link-local is enforced centrally,
+            # for the network tuple as well as for the runtime URLs.
+            for db_ip, vikunja_ip in (
+                ("127.0.0.1", "192.0.2.11"),
+                ("169.254.10.10", "192.0.2.11"),
+                ("0.0.0.0", "192.0.2.11"),
+                ("::1", "192.0.2.11"),
+                ("fd00::10", "192.0.2.11"),
+                ("192.0.2.10", "127.0.0.1"),
+                ("192.0.2.10", "169.254.1.1"),
+                ("192.0.2.10", "::1"),
+            ):
+                network.write_text(
+                    f"DB_IP={db_ip}\nDB_PORT=5432\n"
+                    f"VIKUNJA_IP={vikunja_ip}\nVIKUNJA_PORT=443\n"
+                )
+                runtime.write_text(
+                    f"DATABASE_URL=postgresql+psycopg://user:secret@{db_ip}:5432/coop\n"
+                    f"VIKUNJA_URL=https://{vikunja_ip}:443\n"
+                )
+                self.assertNotEqual(
+                    subprocess.run(
+                        [str(validator), str(runtime), str(network)], check=False
+                    ).returncode,
+                    0,
+                    f"{db_ip} -> {vikunja_ip}",
+                )
 
     def test_install_provisions_service_user_and_protected_state(self) -> None:
         installer = read("install")
@@ -304,14 +339,40 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             "useradd --system",
             "--shell /usr/sbin/nologin",
             'usermod -aG docker "$runtime_user"',
-            'install -o 0 -g 0 -m 0600 "$runtime_env" /etc/coop-gmail-vikunja/runtime.env',
-            "chmod 0600 /etc/coop-gmail-vikunja/{image.env,activation,restore-quarantine}",
-            "coop-gmail-vikunja-egress",
-            "172.30.66.0/29",
+            "--root",
+            "git -C \"$base\" rev-parse HEAD",
+            "git -C \"$base\" diff --quiet --exit-code",
             "validate-network-bindings",
+            "sha256sum --check --strict expected-release.sha256",
+            "attest",
+            "Stage -> verify -> activate",
+            "write_state",
+            "mv -f -- \"$tmp\" \"$target\"",
+            "restore-quarantine",
             "systemd-analyze verify",
         ):
             self.assertIn(required, installer)
+        # Host-only privileged work must be gated on the canonical root.
+        self.assertIn('if [[ "$host_install" == true ]]', installer)
+        self.assertNotIn("PY\nimport ipaddress", installer)
+
+    def test_rollback_attests_the_bundle_before_executing_it(self) -> None:
+        rollback = read("rollback")
+        self.assertIn("sha256sum --check --strict expected-release.sha256", rollback)
+        self.assertIn("rollback bundle failed hash attestation", rollback)
+        self.assertLess(
+            rollback.index("sha256sum --check --strict"),
+            rollback.index('exec "$bundle/install"'),
+        )
+        self.assertIn('[[ $# -ge 2 ]]', rollback)
+
+    def test_uninstall_warns_about_secret_material(self) -> None:
+        uninstall = read("uninstall")
+        self.assertIn("runtime.env (secret material)", uninstall)
+        self.assertLess(
+            uninstall.index("runtime.env (secret material)"),
+            uninstall.index("rm -rf /etc/coop-gmail-vikunja"),
+        )
 
     def test_release_manifest_matches_files_and_install_closure(self) -> None:
         manifest = DEPLOY / "expected-release.sha256"
@@ -330,11 +391,19 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         listed = set(updater_match.group(1).split())
         self.assertEqual(set(recorded), listed)
         installer = read("install")
-        installer_match = re.search(r"for file in (.*?); do install", installer)
-        self.assertIsNotNone(installer_match)
-        assert installer_match is not None
-        installed = set(installer_match.group(1).split())
+        libexec_match = re.search(r"libexec_files=\((.*?)\)", installer, re.S)
+        self.assertIsNotNone(libexec_match)
+        assert libexec_match is not None
+        installed = set(libexec_match.group(1).split())
+        unit_match = re.search(r"unit_files=\((.*?)\)", installer, re.S)
+        self.assertIsNotNone(unit_match)
+        assert unit_match is not None
+        installed |= set(unit_match.group(1).split())
+        installed |= {"README.md"}
         self.assertLessEqual(installed, listed)
+        # Every installed file must also be attested by the manifest check.
+        self.assertIn('attest "$libexec_dir/$file"', installer)
+        self.assertIn('attest "$unit_dir/$file"', installer)
 
     def test_deployment_path_has_no_gmail_calendar_or_discord_client(self) -> None:
         patterns = (

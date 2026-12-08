@@ -110,7 +110,10 @@ jobs:
       - run: pnpm --filter web typecheck
       - run: pnpm --filter web test
       - run: node --test scripts/tests/*.test.mjs
-      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_due_confirmation_gitops scripts.tests.test_due_confirmation_systemd scripts.tests.test_root_systemd_probe_gate scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release scripts.tests.test_gmail_vikunja_gitops scripts.tests.test_gmail_vikunja_systemd
+      # The install lifecycle test builds a temporary git bundle repository and
+      # requires `git` in the runner image.
+      - run: git --version
+      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_due_confirmation_gitops scripts.tests.test_due_confirmation_systemd scripts.tests.test_root_systemd_probe_gate scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release scripts.tests.test_gmail_vikunja_gitops scripts.tests.test_gmail_vikunja_systemd scripts.tests.test_gmail_vikunja_systemd_lifecycle
       - name: Validate local due-confirmation deployment scripts
         run: |
           infrastructure/due-confirmation-systemd/update-release-manifest --check

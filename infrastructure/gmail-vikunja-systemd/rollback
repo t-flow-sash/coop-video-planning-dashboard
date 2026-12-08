@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 bundle="${1:-}"
-[[ -d "$bundle" && ! -L "$bundle" ]] || { echo 'Usage: rollback <previous-reviewed-bundle>' >&2; exit 2; }
-/usr/local/libexec/coop-gmail-vikunja/quarantine set
+if [[ ! -d "$bundle" || -L "$bundle" ]]; then
+  echo 'Usage: rollback <previous-reviewed-bundle> --image-id <id> --source-revision <sha> [install args]' >&2
+  exit 2
+fi
+# Never execute an unverified bundle as root: require an explicit image pin and
+# revision for the install call, then prove the bundle still matches its own
+# release manifest before quarantine runs and a single byte is installed.
+[[ $# -ge 2 ]] || { echo 'rollback requires the reviewed image pin and source revision' >&2; exit 2; }
+[[ -f "$bundle/expected-release.sha256" && ! -L "$bundle/expected-release.sha256" ]] || exit 2
+[[ -x "$bundle/install" && ! -L "$bundle/install" ]] || exit 2
+if ! (cd "$bundle" && sha256sum --check --strict expected-release.sha256); then
+  echo 'rollback bundle failed hash attestation' >&2
+  exit 2
+fi
+self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+quarantine=/usr/local/libexec/coop-gmail-vikunja/quarantine
+if [[ "$self_dir" != /usr/local/libexec/coop-gmail-vikunja ]]; then
+  quarantine="$self_dir/quarantine"
+fi
+"$quarantine" set
 exec "$bundle/install" "${@:2}"

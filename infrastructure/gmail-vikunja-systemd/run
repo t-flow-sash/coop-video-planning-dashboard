@@ -2,14 +2,27 @@
 set -Eeuo pipefail
 mode="${1:-}"
 [[ "$mode" =~ ^(baseline|shadow|live|health)$ ]] || exit 2
-libexec=/usr/local/libexec/coop-gmail-vikunja
-config=/etc/coop-gmail-vikunja
-runtime=/run/coop-gmail-vikunja
+
+# An installed bundle always addresses the canonical FHS paths. A bundle that is
+# executed from anywhere else (staging tree, CI fixture) must name its own root
+# explicitly; the override never applies to the installed script, so the service
+# cannot be redirected through the environment.
+self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root_prefix=""
+if [[ "$self_dir" != /usr/local/libexec/coop-gmail-vikunja ]]; then
+  root_prefix="${COOP_GMAIL_VIKUNJA_ROOT:-}"
+  [[ "$root_prefix" == /* ]] || exit 2
+  root_prefix="${root_prefix%/}"
+fi
+libexec="$root_prefix/usr/local/libexec/coop-gmail-vikunja"
+config="$root_prefix/etc/coop-gmail-vikunja"
+runtime="$root_prefix/run/coop-gmail-vikunja"
 umask 0077
 mkdir -p "$runtime/docker-config"
 
 # One lock for every mode: a timer tick, a manual shadow and a manual baseline
-# can never mutate the same ledger simultaneously.
+# can never mutate the same ledger simultaneously. Exit 3 means "another run is
+# already active", not an error; the unit treats it as a skipped tick.
 exec 9>"$runtime/run.lock"
 flock -n 9 || exit 3
 
@@ -98,17 +111,26 @@ container_args=(
   --env "GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION=$SOURCE_REVISION"
 )
 
+# The worker exit status (0/2/...) is authoritative. `docker run --rm` already
+# removed the container, so a cleanup failure is expected and must never
+# overwrite that status; cleanup problems are only reported.
 # shellcheck disable=SC2329  # invoked by trap
 cleanup() {
   status=$?
   trap - EXIT INT TERM
   if [[ -s "$cidfile" ]]; then
-    docker rm -f "$(cat "$cidfile")" >/dev/null 2>&1 || status=1
+    cid="$(cat "$cidfile" 2>/dev/null || true)"
+    if [[ -n "$cid" ]] && docker container inspect "$cid" >/dev/null 2>&1; then
+      docker rm -f "$cid" >/dev/null 2>&1 \
+        || printf 'coop-gmail-vikunja: container cleanup failed\n' >&2
+    fi
   fi
-  rm -f "$cidfile"
+  rm -f "$cidfile" || true
   exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 exec_status=0
 docker run "${container_args[@]}" "$IMAGE_ID" python -m "$module" || exec_status=$?
