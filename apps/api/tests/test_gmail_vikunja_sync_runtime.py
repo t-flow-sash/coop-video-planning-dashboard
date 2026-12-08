@@ -115,6 +115,8 @@ def test_create_task_reads_back_exact_case_marker() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else None
         calls.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path == "/api/v2/projects/3/tasks":
+            return httpx.Response(200, json={"items": [], "total": 0, "total_pages": 1})
         if request.method == "POST":
             return httpx.Response(201, json=created)
         if request.method == "GET" and request.url.path == "/api/v2/tasks/55":
@@ -130,6 +132,7 @@ def test_create_task_reads_back_exact_case_marker() -> None:
 
     assert task_id == 55
     assert calls == [
+        ("GET", "/api/v2/projects/3/tasks", None),
         (
             "POST",
             "/api/v2/projects/3/tasks",
@@ -150,13 +153,17 @@ def test_ambiguous_create_response_reconciles_before_retry() -> None:
         "description": "case_id: coop:gmail:track.safe-1",
     }
     post_count = 0
+    list_count = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal post_count
+        nonlocal list_count, post_count
         if request.method == "POST":
             post_count += 1
             return httpx.Response(503)
         if request.url.path == "/api/v2/projects/3/tasks":
+            list_count += 1
+            if list_count == 1:
+                return httpx.Response(200, json={"items": [], "total": 0, "total_pages": 1})
             return httpx.Response(200, json={"items": [task], "total": 1, "total_pages": 1})
         raise AssertionError(request.url)
 
@@ -170,6 +177,97 @@ def test_ambiguous_create_response_reconciles_before_retry() -> None:
         == 55
     )
     assert post_count == 1
+
+
+def test_case_and_event_markers_match_exact_lines_only() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/projects/3/tasks"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": 9, "title": "child", "description": "master_case_id: coop:gmail:t1"}
+                    ],
+                    "page": 1,
+                    "total": 1,
+                    "total_pages": 1,
+                },
+            )
+        if request.url.path.endswith("/tasks/4/comments"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"id": 8, "comment": "Event-Key: gmail:source:message-long"}],
+                    "page": 1,
+                    "total": 1,
+                    "total_pages": 1,
+                },
+            )
+        if request.method == "POST":
+            raise httpx.ConnectError("unknown outcome", request=request)
+        raise AssertionError(str(request.url))
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+
+    with pytest.raises(ValueError, match="vikunja_task_write_uncertain"):
+        client.create_task(stable_key="k", title="x", description="case_id: coop:gmail:t1")
+    with pytest.raises(ValueError, match="vikunja_comment_write_uncertain"):
+        client.append_in_comment(
+            4,
+            "[IN]\nEvent-Key: gmail:source:message",
+            "gmail:source:message",
+        )
+
+
+def test_relation_write_reads_back_both_directions() -> None:
+    calls: list[tuple[str, str]] = []
+    parent_reads = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_reads
+        calls.append((request.method, request.url.path))
+        if request.method == "PUT":
+            return httpx.Response(200, json={"created": True})
+        task_id = int(request.url.path.rsplit("/", 1)[1])
+        if task_id == 10:
+            parent_reads += 1
+            related = {} if parent_reads == 1 else {"subtask": [{"id": 12}]}
+        else:
+            related = {"parenttask": [{"id": 10}]}
+        return httpx.Response(200, json={"id": task_id, "related_tasks": related})
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+
+    client.link_subtask(10, 12)
+
+    assert calls == [
+        ("GET", "/api/v2/tasks/10"),
+        ("PUT", "/api/v2/tasks/10/relations"),
+        ("GET", "/api/v2/tasks/10"),
+        ("GET", "/api/v2/tasks/12"),
+    ]
+
+
+def test_uncertain_create_can_only_reconcile_an_exact_remote_payload() -> None:
+    description = "case_id: coop:gmail:t1\nrecord_key: r1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(
+            200,
+            json={
+                "items": [{"id": 9, "title": "Exact", "description": description}],
+                "page": 1,
+                "total": 1,
+                "total_pages": 1,
+            },
+        )
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+
+    assert client.reconcile_created_task(title="Exact", description=description) == 9
+    with pytest.raises(ValueError, match="vikunja_task_write_uncertain"):
+        client.reconcile_created_task(title="Different", description=description)
 
 
 def test_append_in_comment_deduplicates_all_pages_and_reads_back() -> None:

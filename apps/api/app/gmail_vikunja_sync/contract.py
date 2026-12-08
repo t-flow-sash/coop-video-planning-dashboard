@@ -74,13 +74,19 @@ def _digest(value: object) -> str:
 
 
 def _description(event: SemanticEvent) -> str:
+    field_lines = tuple(
+        f"field.{key}: {json.dumps(state.value, sort_keys=True, default=str)}"
+        for key, state in sorted(event.fields.items())
+    )
     return "\n".join(
         (
             f"case_id: coop:gmail:{event.track_key}",
             f"record_key: {event.record_key}",
             f"gmail_thread_id: {event.thread_id}",
+            f"muted: {str(event.muted).lower()}",
             "Status: automatically captured from reviewed Gmail evidence.",
             "Draft: unsent; this intake worker has no outbound capability.",
+            *field_lines,
         )
     )
 
@@ -94,12 +100,15 @@ def _candidate(event: SemanticEvent, conflicts: list[str]) -> dict[str, object]:
         "coop_id": event.coop_id,
         "message_id": event.message_id,
         "thread_id": event.thread_id,
+        "observed_at": event.observed_at,
         "outcome": event.outcome,
+        "title": event.title,
         "shape": event.shape,
         "fields": {key: state.value for key, state in sorted(event.fields.items())},
         "deliverables": event.deliverables,
         "master_track_key": event.master_track_key,
         "muted": event.muted,
+        "topology_known": event.topology_known,
         "conflicts": conflicts,
     }
 
@@ -171,7 +180,24 @@ def build_plan(
 
     operations: list[Operation] = []
     task_id = int(existing["task_id"]) if existing else None
-    if conflicts:
+    package_update_review = (
+        event.shape is CaseShape.PACKAGE and existing is not None and not same_revision
+    )
+    if conflicts or event.outcome == "REVIEW" or package_update_review:
+        if existing is None:
+            operations.append(
+                Operation(
+                    "CREATE_TASK",
+                    f"case:{event.track_key}:create",
+                    {
+                        "title": event.title,
+                        "description": _description(event),
+                        "fields": {key: state.value for key, state in event.fields.items()},
+                        "muted": event.muted,
+                    },
+                )
+            )
+        review_key = f"gmail:{event.source_id}:review:{event.revision_id}"
         operations.append(
             Operation(
                 "MARK_REVIEW",
@@ -179,11 +205,23 @@ def build_plan(
                 {
                     "conflict_fields": conflicts,
                     "preserved_fields": {key: event.fields[key].local for key in conflicts},
+                    "event_key": review_key,
+                    "comment": "\n".join(
+                        (
+                            f"[REVIEW] {event.observed_at.isoformat()}",
+                            f"Event-Key: {review_key}",
+                            f"Semantic outcome: {event.outcome}",
+                            f"Package update review: {str(package_update_review).lower()}",
+                            "Conflict fields: "
+                            f"{', '.join(conflicts) if conflicts else 'semantic review'}",
+                            "Keine lokalen Felder wurden überschrieben.",
+                        )
+                    ),
                 },
                 task_id,
             )
         )
-        disposition = "REVIEW_FIELD_CONFLICT"
+        disposition = "REVIEW_FIELD_CONFLICT" if conflicts else "REVIEW_SEMANTIC"
     elif event.shape is CaseShape.PACKAGE and existing is None:
         operations.append(
             Operation(
@@ -199,9 +237,24 @@ def build_plan(
                     f"case:{event.track_key}:deliverable:{deliverable}:create",
                     {
                         "title": deliverable,
+                        "description": "\n".join(
+                            (
+                                f"case_id: coop:gmail:{event.track_key}:deliverable:{deliverable}",
+                                f"master_case_id: coop:gmail:{event.track_key}",
+                                f"record_key: {event.record_key}",
+                                "Draft: unsent; this intake worker has no outbound capability.",
+                            )
+                        ),
                         "master_track_key": event.track_key,
                         "ha_parent": None,
                     },
+                )
+            )
+            operations.append(
+                Operation(
+                    "LINK_DELIVERABLE",
+                    f"case:{event.track_key}:deliverable:{deliverable}:link",
+                    {"deliverable_key": deliverable},
                 )
             )
         disposition = "CREATE_PACKAGE"

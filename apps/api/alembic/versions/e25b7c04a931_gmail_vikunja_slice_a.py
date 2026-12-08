@@ -34,11 +34,17 @@ def upgrade() -> None:
         sa.Column("baseline_observed_at", sa.DateTime(timezone=True)),
         sa.Column("generation", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("last_success_revision_id", postgresql.UUID(as_uuid=True)),
+        sa.Column("shadow_candidate_sha256", sa.String(64)),
+        sa.Column("shadow_candidate_count", sa.Integer()),
+        sa.Column("shadow_consecutive_matches", sa.Integer(), nullable=False, server_default="0"),
         sa.Column(
             "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
         ),
         sa.CheckConstraint("mode IN ('baseline','shadow','live')", name="ck_gmail_vikunja_mode"),
         sa.CheckConstraint("generation >= 1", name="ck_gmail_vikunja_generation"),
+        sa.CheckConstraint(
+            "shadow_consecutive_matches >= 0", name="ck_gmail_vikunja_shadow_matches"
+        ),
         sa.ForeignKeyConstraint(["source_id"], ["ingestion_source.id"]),
         sa.PrimaryKeyConstraint("source_id"),
     )
@@ -123,6 +129,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("""
+    DO $guard$ BEGIN
+      IF EXISTS (SELECT 1 FROM gmail_vikunja_sync_checkpoint LIMIT 1)
+         OR EXISTS (SELECT 1 FROM gmail_vikunja_case_binding LIMIT 1)
+         OR EXISTS (SELECT 1 FROM gmail_vikunja_operation LIMIT 1)
+         OR EXISTS (SELECT 1 FROM gmail_vikunja_event LIMIT 1) THEN
+        RAISE EXCEPTION 'refusing to drop non-empty Gmail Vikunja ledgers';
+      END IF;
+    END $guard$;
+    """)
     op.drop_table("gmail_vikunja_event")
     op.drop_table("gmail_vikunja_operation")
     op.drop_table("gmail_vikunja_case_binding")

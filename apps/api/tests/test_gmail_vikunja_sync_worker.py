@@ -5,7 +5,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.gmail_vikunja_sync.worker import semantic_event_from_rows
+from app.gmail_vikunja_sync.contract import SyncMode, build_plan
+from app.gmail_vikunja_sync.worker import operation_dispatch_allowed, semantic_event_from_rows
 from app.models import Coop, SemanticMessageState, SemanticTrackRoute, SourceRecordRevision
 
 pytestmark = pytest.mark.no_db
@@ -89,6 +90,26 @@ def test_conflicts_carry_current_local_value_without_overwrite() -> None:
     assert event.fields["status"].baseline == "NEW"
     assert event.fields["status"].local == "NEGOTIATING"
     assert event.fields["status"].value == "CONFIRMED"
+
+
+def test_explicit_mute_evidence_is_preserved_without_enabling_outbound() -> None:
+    state, revision, route, coop = _rows()
+    state.provenance = {**state.provenance, "muted": True}
+
+    event = semantic_event_from_rows(state, revision, route, coop)
+
+    assert event is not None
+    assert event.muted is True
+    plan = build_plan(event, mode=SyncMode.LIVE, existing=None)
+    assert "muted: true" in plan.operations[0].payload["description"]
+    assert not any("OUT" in operation.kind for operation in plan.operations)
+
+
+def test_uncertain_operation_is_never_dispatched_again() -> None:
+    assert operation_dispatch_allowed("PENDING") is True
+    assert operation_dispatch_allowed("UNCERTAIN") is False
+    assert operation_dispatch_allowed("ATTEMPTING") is False
+    assert operation_dispatch_allowed("APPLIED") is False
 
 
 def test_package_deliverables_are_exact_and_empty_package_is_review() -> None:

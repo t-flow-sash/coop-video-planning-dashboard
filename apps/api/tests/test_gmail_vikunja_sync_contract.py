@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -159,7 +160,9 @@ def test_package_requires_exact_master_and_deliverables() -> None:
     assert [operation.kind for operation in plan.operations] == [
         "CREATE_MASTER",
         "CREATE_DELIVERABLE",
+        "LINK_DELIVERABLE",
         "CREATE_DELIVERABLE",
+        "LINK_DELIVERABLE",
         "APPEND_IN",
     ]
     assert all(
@@ -167,6 +170,58 @@ def test_package_requires_exact_master_and_deliverables() -> None:
         for operation in plan.operations
         if operation.kind in {"CREATE_MASTER", "CREATE_DELIVERABLE"}
     )
+    deliverable_operations = [
+        operation for operation in plan.operations if operation.kind == "CREATE_DELIVERABLE"
+    ]
+    assert all(
+        "master_case_id:" in operation.payload["description"]
+        for operation in deliverable_operations
+    )
+
+
+def test_semantic_review_creates_actionable_task_and_review_comment() -> None:
+    plan = build_plan(_event(outcome="REVIEW"), mode=SyncMode.LIVE, existing=None)
+
+    assert [operation.kind for operation in plan.operations] == [
+        "CREATE_TASK",
+        "MARK_REVIEW",
+        "APPEND_IN",
+    ]
+    assert plan.operations[1].payload["event_key"].startswith("gmail:")
+    assert "[REVIEW]" in plan.operations[1].payload["comment"]
+
+
+def test_candidate_digest_binds_title_and_timestamp() -> None:
+    original = _event()
+    renamed = replace(original, title="A different reviewed title")
+    later = replace(original, observed_at=datetime(2026, 12, 8, 11, 0, tzinfo=UTC))
+
+    original_digest = build_plan(original, mode=SyncMode.SHADOW, existing=None).candidate_digest
+
+    assert (
+        build_plan(renamed, mode=SyncMode.SHADOW, existing=None).candidate_digest != original_digest
+    )
+    assert (
+        build_plan(later, mode=SyncMode.SHADOW, existing=None).candidate_digest != original_digest
+    )
+
+
+def test_package_plan_links_each_deliverable_to_master() -> None:
+    plan = build_plan(
+        _event(shape=CaseShape.PACKAGE, deliverables=("Video", "Short")),
+        mode=SyncMode.LIVE,
+        existing=None,
+    )
+
+    assert [operation.kind for operation in plan.operations].count("LINK_DELIVERABLE") == 2
+    assert [
+        operation.payload["deliverable_key"]
+        for operation in plan.operations
+        if operation.kind == "LINK_DELIVERABLE"
+    ] == [
+        "Video",
+        "Short",
+    ]
 
 
 def test_mute_does_not_block_inbound_but_no_outbound_operation_exists() -> None:
@@ -203,6 +258,7 @@ def test_schema_has_stable_case_event_operation_and_checkpoint_uniqueness() -> N
         if isinstance(constraint, CheckConstraint)
     }
     assert "direction = 'IN'" in event_checks
+    assert hasattr(GmailVikunjaSyncCheckpoint, "shadow_consecutive_matches")
 
 
 def test_runtime_module_has_no_gmail_calendar_discord_or_outbound_capability() -> None:

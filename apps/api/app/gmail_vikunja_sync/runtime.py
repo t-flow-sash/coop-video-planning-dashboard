@@ -187,7 +187,8 @@ class VikunjaIntakeClient:
         return [
             task
             for task in self._items(f"/projects/{self._config.project_id}/tasks")
-            if isinstance(task.get("description"), str) and marker in task["description"]
+            if isinstance(task.get("description"), str)
+            and marker in task["description"].splitlines()
         ]
 
     def create_task(self, *, stable_key: str, title: str, description: str) -> int:
@@ -197,12 +198,26 @@ class VikunjaIntakeClient:
         )
         if not marker or len(title) > 240 or len(description) > 50_000:
             raise ValueError("task_payload_invalid")
-        status, created = self._request(
-            "POST",
-            f"/projects/{self._config.project_id}/tasks",
-            payload={"title": title, "description": description},
-            expected={200, 201},
-        )
+        existing = self._find_case(marker)
+        if len(existing) > 1:
+            raise ValueError("case_marker_duplicate")
+        if existing:
+            if (
+                existing[0].get("title") != title
+                or existing[0].get("description") != description
+                or not isinstance(existing[0].get("id"), int)
+            ):
+                raise ValueError("case_marker_conflict")
+            return int(existing[0]["id"])
+        try:
+            status, created = self._request(
+                "POST",
+                f"/projects/{self._config.project_id}/tasks",
+                payload={"title": title, "description": description},
+                expected={200, 201},
+            )
+        except ValueError:
+            status, created = 0, None
         if status not in {200, 201}:
             matches = self._find_case(marker)
             if len(matches) != 1 or not isinstance(matches[0].get("id"), int):
@@ -217,7 +232,7 @@ class VikunjaIntakeClient:
             or readback.get("id") != task_id
             or readback.get("project_id") != self._config.project_id
             or readback.get("title") != title
-            or marker not in str(readback.get("description", ""))
+            or marker not in str(readback.get("description", "")).splitlines()
         ):
             raise ValueError("vikunja_task_readback_failed")
         return task_id
@@ -238,14 +253,24 @@ class VikunjaIntakeClient:
         ).hexdigest()
         if not hmac.compare_digest(snapshot, expected_snapshot_sha256):
             raise ValueError("vikunja_task_field_conflict")
-        status, _updated = self._request(
-            "PUT",
-            f"/tasks/{task_id}",
-            payload={"title": title, "description": description},
-            expected={200},
-        )
+        try:
+            status, _updated = self._request(
+                "PUT",
+                f"/tasks/{task_id}",
+                payload={"title": title, "description": description},
+                expected={200},
+            )
+        except ValueError:
+            status = 0
         if status != 200:
-            raise ValueError("vikunja_task_write_uncertain")
+            reconciled = self._get(f"/tasks/{task_id}")
+            if (
+                not isinstance(reconciled, dict)
+                or reconciled.get("title") != title
+                or reconciled.get("description") != description
+            ):
+                raise ValueError("vikunja_task_write_uncertain")
+            return hashlib.sha256(f"{title}\x1f{description}".encode()).hexdigest()
         readback = self._get(f"/tasks/{task_id}")
         if (
             not isinstance(readback, dict)
@@ -261,7 +286,7 @@ class VikunjaIntakeClient:
         matches = [
             item
             for item in self._items(f"/tasks/{task_id}/comments")
-            if key in str(item.get("comment", ""))
+            if f"Event-Key: {key}" in str(item.get("comment", "")).splitlines()
         ]
         if len(matches) > 1:
             raise ValueError("event_key_duplicate")
@@ -270,29 +295,111 @@ class VikunjaIntakeClient:
             if not isinstance(identifier, int):
                 raise ValueError("event_readback_failed")
             return identifier
-        status, created = self._request(
-            "POST",
-            f"/tasks/{task_id}/comments",
-            payload={"comment": comment},
-            expected={200, 201},
-        )
+        try:
+            status, created = self._request(
+                "POST",
+                f"/tasks/{task_id}/comments",
+                payload={"comment": comment},
+                expected={200, 201},
+            )
+        except ValueError:
+            status, created = 0, None
         if status not in {200, 201} or not isinstance(created, dict):
             retry_matches = [
                 item
                 for item in self._items(f"/tasks/{task_id}/comments")
-                if key in str(item.get("comment", ""))
+                if f"Event-Key: {key}" in str(item.get("comment", "")).splitlines()
             ]
             if len(retry_matches) != 1 or not isinstance(retry_matches[0].get("id"), int):
                 raise ValueError("vikunja_comment_write_uncertain")
             return int(retry_matches[0]["id"])
         identifier = created.get("id")
-        if not isinstance(identifier, int) or key not in str(created.get("comment", "")):
+        if (
+            not isinstance(identifier, int)
+            or f"Event-Key: {key}" not in str(created.get("comment", "")).splitlines()
+        ):
             raise ValueError("vikunja_comment_write_uncertain")
         readback = [
             item
             for item in self._items(f"/tasks/{task_id}/comments")
-            if item.get("id") == identifier and key in str(item.get("comment", ""))
+            if item.get("id") == identifier
+            and f"Event-Key: {key}" in str(item.get("comment", "")).splitlines()
         ]
         if len(readback) != 1:
             raise ValueError("event_readback_failed")
         return identifier
+
+    def reconcile_created_task(self, *, title: str, description: str) -> int:
+        marker = next(
+            (line for line in description.splitlines() if line.startswith("case_id: ")), ""
+        )
+        matches = self._find_case(marker) if marker else []
+        if (
+            len(matches) != 1
+            or not isinstance(matches[0].get("id"), int)
+            or matches[0].get("title") != title
+            or matches[0].get("description") != description
+        ):
+            raise ValueError("vikunja_task_write_uncertain")
+        return int(matches[0]["id"])
+
+    def reconcile_updated_task(self, task_id: int, *, title: str, description: str) -> str:
+        task = self._get(f"/tasks/{task_id}")
+        if task.get("title") != title or task.get("description") != description:
+            raise ValueError("vikunja_task_write_uncertain")
+        return hashlib.sha256(f"{title}\x1f{description}".encode()).hexdigest()
+
+    def reconcile_comment(self, task_id: int, *, comment: str, key: str) -> int:
+        matches = [
+            item
+            for item in self._items(f"/tasks/{task_id}/comments")
+            if f"Event-Key: {key}" in str(item.get("comment", "")).splitlines()
+        ]
+        if (
+            len(matches) != 1
+            or not isinstance(matches[0].get("id"), int)
+            or matches[0].get("comment") != comment
+        ):
+            raise ValueError("vikunja_comment_write_uncertain")
+        return int(matches[0]["id"])
+
+    def reconcile_relation(self, parent_task_id: int, child_task_id: int) -> None:
+        parent = self._get(f"/tasks/{parent_task_id}")
+        child = self._get(f"/tasks/{child_task_id}")
+        if not self._has_relation(parent, "subtask", child_task_id) or not self._has_relation(
+            child, "parenttask", parent_task_id
+        ):
+            raise ValueError("vikunja_relation_write_uncertain")
+
+    @staticmethod
+    def _has_relation(task: dict[str, Any], kind: str, other_task_id: int) -> bool:
+        related = task.get("related_tasks")
+        if not isinstance(related, dict):
+            return False
+        values = related.get(kind)
+        return isinstance(values, list) and any(
+            isinstance(value, dict) and value.get("id") == other_task_id for value in values
+        )
+
+    def link_subtask(self, parent_task_id: int, child_task_id: int) -> None:
+        parent = self._get(f"/tasks/{parent_task_id}")
+        if not isinstance(parent, dict) or parent.get("id") != parent_task_id:
+            raise ValueError("vikunja_task_read_failed")
+        if not self._has_relation(parent, "subtask", child_task_id):
+            status, _created = self._request(
+                "PUT",
+                f"/tasks/{parent_task_id}/relations",
+                payload={"other_task_id": child_task_id, "relation_kind": "subtask"},
+                expected={200, 201},
+            )
+            if status not in {200, 201}:
+                raise ValueError("vikunja_relation_write_uncertain")
+        parent_readback = self._get(f"/tasks/{parent_task_id}")
+        child_readback = self._get(f"/tasks/{child_task_id}")
+        if (
+            not isinstance(parent_readback, dict)
+            or not isinstance(child_readback, dict)
+            or not self._has_relation(parent_readback, "subtask", child_task_id)
+            or not self._has_relation(child_readback, "parenttask", parent_task_id)
+        ):
+            raise ValueError("vikunja_relation_readback_failed")

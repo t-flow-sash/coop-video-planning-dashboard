@@ -115,7 +115,10 @@ raise SystemExit(0 if obj.get("spec", {}).get("suspend") is True
 
 verify_gmail_vikunja_quarantine() {
   local worker_json
-  worker_json="$(kubectl -n "$NAMESPACE" get cronjob gmail-vikunja-writer -o json)"
+  if ! worker_json="$(kubectl -n "$NAMESPACE" get cronjob gmail-vikunja-writer -o json 2>/dev/null)"; then
+    # A never-reconciled, suspended Flux slice legitimately has no child object.
+    return 0
+  fi
   python3 -c '
 import json, sys
 obj = json.load(sys.stdin)
@@ -123,6 +126,21 @@ raise SystemExit(0 if obj.get("spec", {}).get("suspend") is True
     and (obj.get("metadata", {}).get("annotations") or {}).get(
         "kustomize.toolkit.fluxcd.io/reconcile") == "disabled" else 1)
 ' <<<"$worker_json"
+}
+
+verify_gmail_vikunja_database_activation_quarantine() {
+  local job_json
+  if ! job_json="$(kubectl -n "$NAMESPACE" get job gmail-vikunja-database-activate -o json 2>/dev/null)"; then
+    return 0
+  fi
+  [[ -n "$job_json" ]] || return 0
+  python3 -c '
+import json, sys
+obj = json.load(sys.stdin)
+raise SystemExit(0 if obj.get("spec", {}).get("suspend") is True
+    and (obj.get("metadata", {}).get("annotations") or {}).get(
+        "kustomize.toolkit.fluxcd.io/reconcile") == "disabled" else 1)
+' <<<"$job_json"
 }
 
 lock_identity_matches() {
@@ -237,6 +255,10 @@ fail_closed() {
     fi
   done
   for cronjob in postgres-backup coop-seed gmail-import-full gmail-import-bootstrap gmail-import-delta gmail-semantic-worker gmail-vikunja-writer; do
+    if [[ "$cronjob" == gmail-vikunja-writer ]] \
+      && ! kubectl -n "$NAMESPACE" get cronjob "$cronjob" -o name >/dev/null 2>&1; then
+      continue
+    fi
     if ! kubectl -n "$NAMESPACE" patch cronjob "$cronjob" --type=merge \
       -p '{"spec":{"suspend":true}}' >/dev/null 2>&1; then
       quarantine_proven=false
@@ -259,11 +281,22 @@ fail_closed() {
   if ! verify_semantic_quarantine >/dev/null 2>&1; then
     quarantine_proven=false
   fi
-  if ! kubectl -n "$NAMESPACE" patch cronjob gmail-vikunja-writer --type=merge \
-    -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null 2>&1; then
-    quarantine_proven=false
+  if kubectl -n "$NAMESPACE" get cronjob gmail-vikunja-writer -o name >/dev/null 2>&1; then
+    if ! kubectl -n "$NAMESPACE" patch cronjob gmail-vikunja-writer --type=merge \
+      -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null 2>&1; then
+      quarantine_proven=false
+    fi
   fi
   if ! verify_gmail_vikunja_quarantine >/dev/null 2>&1; then
+    quarantine_proven=false
+  fi
+  if [[ -n "$(kubectl -n "$NAMESPACE" get job gmail-vikunja-database-activate -o name 2>/dev/null || true)" ]]; then
+    if ! kubectl -n "$NAMESPACE" patch job gmail-vikunja-database-activate --type=merge \
+      -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null 2>&1; then
+      quarantine_proven=false
+    fi
+  fi
+  if ! verify_gmail_vikunja_database_activation_quarantine >/dev/null 2>&1; then
     quarantine_proven=false
   fi
   if ! kubectl -n "$NAMESPACE" scale deployment/coop-api --replicas=0 >/dev/null 2>&1; then
@@ -350,7 +383,9 @@ for resource in "${suspend_order[@]}"; do
   kind="${resource%%/*}"
   name="${resource#*/}"
   was_suspended["$resource"]="$(kubectl -n flux-system get "$kind" "$name" -o jsonpath='{.spec.suspend}')"
-  if [[ "${was_suspended[$resource]}" == true && "$resource" != kustomization/coop-semantic ]]; then
+  if [[ "${was_suspended[$resource]}" == true \
+    && "$resource" != kustomization/coop-semantic \
+    && "$resource" != kustomization/coop-gmail-vikunja ]]; then
     echo "Refusing restore because dependency ${resource} was already suspended." >&2
     exit 9
   fi
@@ -389,6 +424,10 @@ done
 # suspended. Close every schedule race explicitly before the first writer
 # query; seed and every Gmail collector are never resumed here.
 for cronjob in postgres-backup coop-seed gmail-import-full gmail-import-bootstrap gmail-import-delta gmail-semantic-worker gmail-vikunja-writer; do
+  if [[ "$cronjob" == gmail-vikunja-writer ]] \
+    && ! kubectl -n "$NAMESPACE" get cronjob "$cronjob" -o name >/dev/null 2>&1; then
+    continue
+  fi
   kubectl -n "$NAMESPACE" patch cronjob "$cronjob" --type=merge \
     -p '{"spec":{"suspend":true}}' >/dev/null
   [[ "$(kubectl -n "$NAMESPACE" get cronjob "$cronjob" -o jsonpath='{.spec.suspend}')" == true ]] || {
@@ -413,10 +452,20 @@ verify_semantic_quarantine || {
   echo "Failed to establish Flux quarantine for cronjob/gmail-semantic-worker." >&2
   exit 5
 }
-kubectl -n "$NAMESPACE" patch cronjob gmail-vikunja-writer --type=merge \
-  -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null
+if kubectl -n "$NAMESPACE" get cronjob gmail-vikunja-writer -o name >/dev/null 2>&1; then
+  kubectl -n "$NAMESPACE" patch cronjob gmail-vikunja-writer --type=merge \
+    -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null
+fi
 verify_gmail_vikunja_quarantine || {
   echo "Failed to establish Flux quarantine for cronjob/gmail-vikunja-writer." >&2
+  exit 5
+}
+if [[ -n "$(kubectl -n "$NAMESPACE" get job gmail-vikunja-database-activate -o name 2>/dev/null || true)" ]]; then
+  kubectl -n "$NAMESPACE" patch job gmail-vikunja-database-activate --type=merge \
+    -p '{"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}},"spec":{"suspend":true}}' >/dev/null
+fi
+verify_gmail_vikunja_database_activation_quarantine || {
+  echo "Failed to quarantine job/gmail-vikunja-database-activate." >&2
   exit 5
 }
 

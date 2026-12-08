@@ -111,6 +111,7 @@ class GmailVikunjaSyncCheckpoint(Base):
     __table_args__ = (
         CheckConstraint("mode IN ('baseline','shadow','live')", name="ck_gmail_vikunja_mode"),
         CheckConstraint("generation >= 1", name="ck_gmail_vikunja_generation"),
+        CheckConstraint("shadow_consecutive_matches >= 0", name="ck_gmail_vikunja_shadow_matches"),
     )
     source_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("ingestion_source.id"), primary_key=True
@@ -120,4 +121,9 @@ class GmailVikunjaSyncCheckpoint(Base):
     baseline_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     last_success_revision_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    shadow_candidate_sha256: Mapped[str | None] = mapped_column(String(64))
+    shadow_candidate_count: Mapped[int | None] = mapped_column(Integer)
+    shadow_consecutive_matches: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -74,6 +74,27 @@ class GmailVikunjaGitOpsTests(unittest.TestCase):
         }
         self.assertEqual(ports, {53, 5432})
 
+    def test_database_activation_is_a_separately_suspended_job(self) -> None:
+        objects = {
+            (item["kind"], item["metadata"]["name"]): item for item in self.rendered()
+        }
+        job = objects[("Job", "gmail-vikunja-database-activate")]
+        self.assertIs(job["spec"]["suspend"], True)
+        pod = job["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        container = pod["containers"][0]
+        self.assertIn("app.gmail_vikunja_database_access provision", container["args"][0])
+        self.assertIn("app.gmail_vikunja_database_access reconcile", container["args"][0])
+        env = {item["name"]: item for item in container["env"]}
+        self.assertEqual(
+            env["GMAIL_VIKUNJA_DATABASE_URL"]["valueFrom"]["secretKeyRef"],
+            {"name": "gmail-vikunja-db", "key": "DATABASE_URL"},
+        )
+        self.assertEqual(
+            env["DATABASE_URL"]["valueFrom"]["secretKeyRef"],
+            {"name": "coop-runtime", "key": "DATABASE_URL"},
+        )
+
     def test_flux_restore_ci_and_promotion_inventory_the_writer(self) -> None:
         flux = (ROOT / "clusters/production/flux-kustomizations.yaml").read_text()
         self.assertIn("name: coop-gmail-vikunja", flux)

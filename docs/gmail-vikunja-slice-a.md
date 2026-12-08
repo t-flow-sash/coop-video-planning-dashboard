@@ -21,10 +21,11 @@ Die erste produktive Ausführung darf nur nach erfolgreichem Exact-SHA-Review, g
 - `UPDATE`: aktualisiert ausschließlich die gebundene Task-ID. Vor dem Write muss der aktuelle Task-Snapshot dem letzten Read-back-Hash entsprechen; lokale Divergenz wird nicht überschrieben.
 - `REVIEW`: Feldkonflikte bewahren lokale Werte. Mehrdeutige Route, unbekannte Topologie, fehlende Evidence oder unsicherer API-Write stoppen fail-closed.
 - Ein Gmail-Event wird projektweit durch `gmail:<source-id>:<message-id>` dedupliziert. Kommentare werden vollständig paginiert gelesen. Nach unklarer Write-Antwort erfolgt zuerst Reconciliation, niemals ein blinder Retry.
+- `ATTEMPTING`/`UNCERTAIN` darf nie erneut mutieren: ein Folgelauf liest ausschließlich den exakten Remote-Marker/Payload zurück. Nur ein eindeutiger identischer Treffer schließt die Operation; Abwesenheit oder Abweichung bleibt fail-closed.
 
 ## Pakete und Deliverables
 
-Eine Einzel-Kooperation hat genau einen Task. Ein Paket benötigt einen stabilen Master und exakt ein Child pro noch relevantem vereinbartem Deliverable. Erfüllte historische Deliverables werden nicht neu erzeugt. Ohne stabile Deliverable-Keys oder bekannte Topologie lautet das Ergebnis `REVIEW`. Ein Paket-Master erhält keine direkte HA-Video-Relation; der Slice erzeugt keine spekulativen HA-Karten.
+Eine Einzel-Kooperation hat genau einen Task. Ein Paket benötigt einen stabilen Master und exakt ein Child pro noch relevantem vereinbartem Deliverable. Erfüllte historische Deliverables werden nicht neu erzeugt. Die Vikunja-Relation wird als `subtask` vom Master zum Deliverable geschrieben und anschließend in beiden Richtungen rückgelesen. Ohne stabile Deliverable-Keys oder bekannte Topologie lautet das Ergebnis `REVIEW`. Ein Paket-Master erhält keine direkte HA-Video-Relation; der Slice erzeugt keine spekulativen HA-Karten.
 
 `mute` blockiert Inbound-Erfassung nicht. Da Slice A keinerlei Draft-/Outbound-Funktion besitzt, kann `mute` hier keinen Versandpfad freigeben. Die dormante gemeinsame Slice-B-Foundation bleibt unverdrahtet.
 
@@ -35,8 +36,8 @@ Eine Einzel-Kooperation hat genau einen Task. Ein Paket benötigt einen stabilen
 - `gmail_vikunja_event`: ausschließlich IN, Message-ID/Event-Key und Kommentar-Read-back.
 - `gmail_vikunja_operation`: stabile Operationsschlüssel, Payload-Digests und Unknown-Recovery.
 
-Der dedizierte `gmail_vikunja_writer` erhält erst bei separater Aktivierung LOGIN und ausschließlich explizite SELECT-Rechte auf Evidence sowie INSERT/UPDATE auf die vier neuen Ledger; kein DELETE, TRUNCATE, DDL, Gmail-Transport oder Secret-Zugriff. Der semantische Writer erhält keine Rechte auf diese Ledger. Restore suspendiert und quarantänisiert `coop-gmail-vikunja` und `gmail-vikunja-writer`; es gibt keine automatische Wiederaktivierung.
+Der dedizierte `gmail_vikunja_writer` erhält erst über den separat suspendierten Job `gmail-vikunja-database-activate` LOGIN und ausschließlich explizite SELECT-Rechte auf Evidence sowie INSERT/UPDATE auf die vier neuen Ledger; effektive Rechte über `PUBLIC` werden ebenfalls attestiert. Kein DELETE, TRUNCATE, DDL, Routine-EXECUTE, Gmail-Transport oder Secret-Zugriff. Der semantische Writer erhält keine Rechte auf diese Ledger. Restore suspendiert und quarantänisiert `coop-gmail-vikunja`, `gmail-vikunja-writer` und den Aktivierungsjob; es gibt keine automatische Wiederaktivierung.
 
 ## Aktueller Delivery-Blocker
 
-Das GitOps-Artefakt ist absichtlich `suspend: true`, `shadow` und unarmed. Es existiert im Repository weder ein verschlüsseltes `vikunja-coop-bot`-Secret noch eine verifizierte Vikunja-Egressroute aus `coop-prod`; die NetworkPolicy erlaubt deshalb nur DNS und PostgreSQL. Ohne diese Platform-Owner-Artefakte sind reale Shadows, produktive Aktivierung und Live-Read-back **BLOCK**. Es darf keine unkontrollierte lokale Produktion als Ersatz gebaut werden.
+Das GitOps-Artefakt und der Datenbank-Aktivierungsjob sind absichtlich `suspend: true`, der Worker ist `shadow` und unarmed. Es existiert im Repository weder ein verschlüsseltes `gmail-vikunja-db`-/`vikunja-coop-bot`-Secret noch eine verifizierte Vikunja-Egressroute aus `coop-prod`; die NetworkPolicy erlaubt deshalb nur DNS und PostgreSQL. Ohne diese Platform-Owner-Artefakte sind Datenbank-Aktivierung, reale Shadows, produktive Aktivierung und Live-Read-back **BLOCK**. Es darf keine unkontrollierte lokale Produktion als Ersatz gebaut werden.

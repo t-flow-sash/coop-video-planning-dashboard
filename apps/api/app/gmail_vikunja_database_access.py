@@ -81,25 +81,93 @@ def _verify_role(cursor: psycopg.Cursor[Any]) -> None:
     if row != (True, False, False, False, False, False, False):
         raise RuntimeError("unsafe Gmail Vikunja writer role")
     cursor.execute(
-        "SELECT 1 FROM pg_auth_members membership JOIN pg_roles child "
-        "ON child.oid = membership.member WHERE child.rolname = %s LIMIT 1",
-        (ROLE,),
+        "SELECT 1 FROM pg_auth_members membership "
+        "JOIN pg_roles parent ON parent.oid = membership.roleid "
+        "JOIN pg_roles child ON child.oid = membership.member "
+        "WHERE parent.rolname = %s OR child.rolname = %s LIMIT 1",
+        (ROLE, ROLE),
     )
     if cursor.fetchone() is not None:
         raise RuntimeError("Gmail Vikunja writer role has memberships")
+    cursor.execute(
+        "SELECT 1 FROM pg_database database JOIN pg_roles owner ON owner.oid = database.datdba "
+        "WHERE owner.rolname = %s UNION ALL "
+        "SELECT 1 FROM pg_namespace object JOIN pg_roles owner ON owner.oid = object.nspowner "
+        "WHERE owner.rolname = %s UNION ALL "
+        "SELECT 1 FROM pg_class object JOIN pg_roles owner ON owner.oid = object.relowner "
+        "WHERE owner.rolname = %s UNION ALL "
+        "SELECT 1 FROM pg_proc object JOIN pg_roles owner ON owner.oid = object.proowner "
+        "WHERE owner.rolname = %s UNION ALL "
+        "SELECT 1 FROM pg_type object JOIN pg_roles owner ON owner.oid = object.typowner "
+        "WHERE owner.rolname = %s LIMIT 1",
+        (ROLE, ROLE, ROLE, ROLE, ROLE),
+    )
+    if cursor.fetchone() is not None:
+        raise RuntimeError("Gmail Vikunja writer owns database objects")
 
 
 def reconcile_writer_access(admin_url: str) -> None:
     with psycopg.connect(_psycopg_url(admin_url)) as connection, connection.cursor() as cursor:
         _verify_role(cursor)
         role = sql.Identifier(ROLE)
-        cursor.execute(sql.SQL("REVOKE ALL PRIVILEGES ON SCHEMA public FROM {}").format(role))
         cursor.execute(
-            sql.SQL("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {}").format(role)
+            sql.SQL("REVOKE ALL PRIVILEGES ON DATABASE {} FROM {}").format(
+                sql.Identifier(make_url(admin_url).database or ""), role
+            )
         )
         cursor.execute(
-            sql.SQL("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {}").format(role)
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(make_url(admin_url).database or ""), role
+            )
         )
+        cursor.execute(
+            "SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' "
+            "AND nspname <> 'information_schema'"
+        )
+        schemas = [str(row[0]) for row in cursor.fetchall()]
+        for schema in schemas:
+            identifier = sql.Identifier(schema)
+            cursor.execute(
+                sql.SQL("REVOKE ALL PRIVILEGES ON SCHEMA {} FROM {}").format(identifier, role)
+            )
+            cursor.execute(
+                sql.SQL("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {} FROM {}").format(
+                    identifier, role
+                )
+            )
+            cursor.execute(
+                sql.SQL("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {} FROM {}").format(
+                    identifier, role
+                )
+            )
+            cursor.execute(
+                sql.SQL("REVOKE ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA {} FROM {}").format(
+                    identifier, role
+                )
+            )
+        cursor.execute(
+            "SELECT table_schema, table_name, column_name, privilege_type "
+            "FROM information_schema.column_privileges WHERE grantee = %s",
+            (ROLE,),
+        )
+        for schema, table, column, privilege in cursor.fetchall():
+            privilege_sql = {
+                "SELECT": sql.SQL("SELECT"),
+                "INSERT": sql.SQL("INSERT"),
+                "UPDATE": sql.SQL("UPDATE"),
+                "REFERENCES": sql.SQL("REFERENCES"),
+            }.get(str(privilege))
+            if privilege_sql is None:
+                raise RuntimeError("unexpected column privilege")
+            cursor.execute(
+                sql.SQL("REVOKE {} ({}) ON TABLE {}.{} FROM {}").format(
+                    privilege_sql,
+                    sql.Identifier(str(column)),
+                    sql.Identifier(str(schema)),
+                    sql.Identifier(str(table)),
+                    role,
+                )
+            )
         cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(role))
         for table in READ_TABLES:
             cursor.execute(
@@ -125,12 +193,80 @@ def reconcile_writer_access(admin_url: str) -> None:
         if grants != expected:
             raise RuntimeError("Gmail Vikunja writer ACL drift")
         cursor.execute(
-            "SELECT 1 FROM pg_class object JOIN pg_roles owner ON owner.oid = object.relowner "
-            "WHERE owner.rolname = %s LIMIT 1",
+            "SELECT 1 FROM pg_attribute attribute "
+            "CROSS JOIN LATERAL aclexplode(attribute.attacl) acl "
+            "JOIN pg_roles grantee ON grantee.oid = acl.grantee "
+            "WHERE grantee.rolname = %s "
+            "UNION ALL SELECT 1 FROM information_schema.role_routine_grants WHERE grantee = %s "
+            "UNION ALL SELECT 1 FROM information_schema.role_usage_grants "
+            "WHERE grantee = %s LIMIT 1",
+            (ROLE, ROLE, ROLE),
+        )
+        if cursor.fetchone() is not None:
+            raise RuntimeError("Gmail Vikunja writer non-table ACL drift")
+        cursor.execute(
+            "SELECT has_database_privilege(%s, current_database(), 'CONNECT')",
+            (ROLE,),
+        )
+        if cursor.fetchone() != (True,):
+            raise RuntimeError("Gmail Vikunja writer database ACL drift")
+        cursor.execute(
+            "SELECT acl.privilege_type FROM pg_database database "
+            "CROSS JOIN LATERAL aclexplode(database.datacl) acl "
+            "JOIN pg_roles grantee ON grantee.oid = acl.grantee "
+            "WHERE database.datname = current_database() AND grantee.rolname = %s",
+            (ROLE,),
+        )
+        if {str(row[0]) for row in cursor.fetchall()} != {"CONNECT"}:
+            raise RuntimeError("Gmail Vikunja writer database ACL drift")
+        for privilege, expected_value in (
+            ("CONNECT", True),
+            ("CREATE", False),
+            ("TEMPORARY", False),
+        ):
+            cursor.execute(
+                "SELECT has_database_privilege(%s, current_database(), %s)",
+                (ROLE, privilege),
+            )
+            if cursor.fetchone() != (expected_value,):
+                raise RuntimeError("Gmail Vikunja writer effective database ACL drift")
+        cursor.execute(
+            "SELECT nspname, has_schema_privilege(%s, oid, 'USAGE'), "
+            "has_schema_privilege(%s, oid, 'CREATE') FROM pg_namespace "
+            "WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'",
+            (ROLE, ROLE),
+        )
+        for schema, usage, create in cursor.fetchall():
+            if (bool(usage), bool(create)) != (schema == "public", False):
+                raise RuntimeError("Gmail Vikunja writer effective schema ACL drift")
+        cursor.execute(
+            "SELECT namespace.nspname, object.relname, privilege.name, "
+            "has_table_privilege(%s, object.oid, privilege.name) "
+            "FROM pg_class object JOIN pg_namespace namespace "
+            "ON namespace.oid = object.relnamespace "
+            "CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), "
+            "('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) privilege(name) "
+            "WHERE object.relkind IN ('r', 'p', 'v', 'm', 'f') "
+            "AND namespace.nspname !~ '^pg_' AND namespace.nspname <> 'information_schema'",
+            (ROLE,),
+        )
+        for schema, table, privilege, effective in cursor.fetchall():
+            expected_effective = schema == "public" and (
+                (privilege == "SELECT" and table in READ_TABLES)
+                or (privilege == "INSERT" and table in INSERT_TABLES)
+                or (privilege == "UPDATE" and table in UPDATE_TABLES)
+            )
+            if bool(effective) != expected_effective:
+                raise RuntimeError("Gmail Vikunja writer effective table ACL drift")
+        cursor.execute(
+            "SELECT 1 FROM pg_proc object JOIN pg_namespace namespace "
+            "ON namespace.oid = object.pronamespace "
+            "WHERE namespace.nspname !~ '^pg_' AND namespace.nspname <> 'information_schema' "
+            "AND has_function_privilege(%s, object.oid, 'EXECUTE') LIMIT 1",
             (ROLE,),
         )
         if cursor.fetchone() is not None:
-            raise RuntimeError("Gmail Vikunja writer owns database objects")
+            raise RuntimeError("Gmail Vikunja writer effective routine ACL drift")
 
 
 def main() -> int:
