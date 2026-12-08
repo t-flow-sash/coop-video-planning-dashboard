@@ -20,6 +20,96 @@ def read(name: str) -> str:
     return (DEPLOY / name).read_text(encoding="utf-8")
 
 
+def assert_two_stage_attestation(
+    testcase: unittest.TestCase,
+    *,
+    updater_source: str,
+    updater_bytes: bytes,
+    updater_digest_line: str,
+    payload_manifest: str,
+    readme: str,
+) -> None:
+    """Fail if the README two-stage claim no longer matches the updater source."""
+    payload = _bash_array(updater_source, "files")
+    testcase.assertGreaterEqual(len(payload), 1)
+    testcase.assertNotIn("update-release-manifest", payload)
+    testcase.assertNotIn("expected-release.sha256", payload)
+    testcase.assertNotIn("expected-release-updater.sha256", payload)
+    updater_digest, updater_name = updater_digest_line.strip().split(maxsplit=1)
+    testcase.assertEqual(updater_name.strip(), "update-release-manifest")
+    testcase.assertEqual(
+        hashlib.sha256(updater_bytes).hexdigest(),
+        updater_digest,
+    )
+    payload_names = {
+        line.split(maxsplit=1)[1].strip()
+        for line in payload_manifest.splitlines()
+        if line.strip()
+    }
+    testcase.assertEqual(payload_names, payload)
+    # Line-number citations drift; the claim must describe the files= exclusion.
+    testcase.assertNotRegex(readme, r"Zeilen\s+\d+")
+    testcase.assertNotRegex(readme, r"(?i)\blines?\s+\d+")
+    testcase.assertIn(
+        "Die `files`-Liste im Skript `update-release-manifest` schließt "
+        "`update-release-manifest` selbst aus",
+        readme,
+    )
+    testcase.assertIn(
+        "dessen Digest steht ausschließlich in `expected-release-updater.sha256`",
+        readme,
+    )
+    testcase.assertNotIn(
+        "`expected-release.sha256` hasht jede ausgelieferte Datei, inklusive "
+        "`install`, `verify-units` und `update-release-manifest`",
+        readme,
+    )
+    testcase.assertRegex(
+        readme,
+        r"update-release-manifest[\s\S]{0,240}expected-release-updater\.sha256",
+    )
+
+
+def _bash_array(source: str, name: str) -> set[str]:
+    """Extract a bash array assignment, ignoring comments and string quotes.
+
+    A naive split() would treat a comment inside the parentheses as a member.
+    Drift checks must see the tokens the script actually expands.
+    """
+    match = re.search(
+        rf"(?m)^{re.escape(name)}=\((.*?)\)\s*$",
+        source,
+        re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError(f"{name}=() array not found")
+    body = match.group(1)
+    tokens: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char in " \t\r\n":
+            index += 1
+            continue
+        if char == "#":
+            newline = body.find("\n", index)
+            index = len(body) if newline < 0 else newline + 1
+            continue
+        if char in "\"'":
+            end = body.find(char, index + 1)
+            if end < 0:
+                raise AssertionError(f"unterminated quote in {name}=()")
+            tokens.append(body[index + 1 : end])
+            index = end + 1
+            continue
+        end = index
+        while end < len(body) and body[end] not in " \t\r\n#)\"'":
+            end += 1
+        tokens.append(body[index:end])
+        index = end
+    return set(tokens)
+
+
 class GmailVikunjaSystemdContractTests(unittest.TestCase):
     def test_service_runs_as_dedicated_non_root_user_with_resource_limits(self) -> None:
         service = read("coop-gmail-vikunja.service")
@@ -405,10 +495,7 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             actual = hashlib.sha256((DEPLOY / name).read_bytes()).hexdigest()
             self.assertEqual(actual, digest, name)
         updater = read("update-release-manifest")
-        updater_match = re.search(r"files=\(\n(.*?)\n\)", updater, re.DOTALL)
-        self.assertIsNotNone(updater_match)
-        assert updater_match is not None
-        listed = set(updater_match.group(1).split())
+        listed = _bash_array(updater, "files")
         self.assertEqual(set(recorded), listed)
         self.assertNotIn("update-release-manifest", listed)
         updater_line = (DEPLOY / "expected-release-updater.sha256").read_text().strip()
@@ -421,14 +508,8 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
             updater_digest,
         )
         installer = read("install")
-        libexec_match = re.search(r"libexec_files=\((.*?)\)", installer, re.DOTALL)
-        self.assertIsNotNone(libexec_match)
-        assert libexec_match is not None
-        installed = set(libexec_match.group(1).split())
-        unit_match = re.search(r"unit_files=\((.*?)\)", installer, re.DOTALL)
-        self.assertIsNotNone(unit_match)
-        assert unit_match is not None
-        installed |= set(unit_match.group(1).split())
+        installed = _bash_array(installer, "libexec_files")
+        installed |= _bash_array(installer, "unit_files")
         installed |= {"README.md"}
         self.assertLessEqual(installed - {"update-release-manifest"}, listed)
         self.assertIn("install", installed)
@@ -439,25 +520,40 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
         self.assertIn('attest "$unit_dir/$file"', installer)
         self.assertIn("expected-release-updater.sha256", installer)
 
-    def test_readme_does_not_claim_payload_manifest_hashes_the_updater(self) -> None:
-        readme = read("README.md")
+    def test_readme_attestation_claim_matches_updater_source(self) -> None:
+        """README two-stage claim must match the real files= array, not line numbers."""
         updater = read("update-release-manifest")
-        listed = re.search(r"files=\(\n(.*?)\n\)", updater, re.DOTALL)
-        self.assertIsNotNone(listed)
-        assert listed is not None
-        payload = set(listed.group(1).split())
-        self.assertNotIn("update-release-manifest", payload)
-        self.assertNotIn(
-            "`expected-release.sha256` hasht jede ausgelieferte Datei, inklusive `install`, `verify-units` und `update-release-manifest`",
-            readme,
+        updater_bytes = (DEPLOY / "update-release-manifest").read_bytes()
+        assert_two_stage_attestation(
+            self,
+            updater_source=updater,
+            updater_bytes=updater_bytes,
+            updater_digest_line=(
+                DEPLOY / "expected-release-updater.sha256"
+            ).read_text(),
+            payload_manifest=(DEPLOY / "expected-release.sha256").read_text(),
+            readme=read("README.md"),
         )
-        self.assertIn("expected-release-updater.sha256", readme)
-        self.assertIn("update-release-manifest", readme)
-        # The README must name the updater digest file next to the exclusion.
-        self.assertRegex(
-            readme,
-            r"update-release-manifest[\s\S]{0,240}expected-release-updater\.sha256",
+        # A planted self-inclusion must fail this same check, not a nearby-string test.
+        planted = updater.replace(
+            "files=(\n  README.md\n",
+            "files=(\n  update-release-manifest\n  README.md\n",
+            1,
         )
+        self.assertNotEqual(planted, updater)
+        self.assertIn("update-release-manifest", _bash_array(planted, "files"))
+        with self.assertRaises(AssertionError) as planted_failure:
+            assert_two_stage_attestation(
+                self,
+                updater_source=planted,
+                updater_bytes=planted.encode(),
+                updater_digest_line=(
+                    DEPLOY / "expected-release-updater.sha256"
+                ).read_text(),
+                payload_manifest=(DEPLOY / "expected-release.sha256").read_text(),
+                readme=read("README.md"),
+            )
+        self.assertIn("update-release-manifest", str(planted_failure.exception))
 
     def test_deployment_path_has_no_gmail_calendar_or_discord_client(self) -> None:
         patterns = (
