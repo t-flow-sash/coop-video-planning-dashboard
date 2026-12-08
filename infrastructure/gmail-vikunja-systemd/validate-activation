@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+activation="${1:-}" armed="${2:-}" quarantine="${3:-}" source_revision="${4:-}"
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ && -f "$activation" && ! -L "$activation" && "$(stat -c '%u:%g %a' "$activation")" == '0:0 600' ]] || exit 2
+[[ -f "$armed" && ! -L "$armed" && "$(stat -c '%u:%g %a' "$armed")" == '0:0 600' && ! -e "$quarantine" ]] || exit 2
+expected="$(mktemp)"
+trap 'rm -f -- "$expected"' EXIT
+printf 'GMAIL_VIKUNJA_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA=%s\n' "$source_revision" >"$expected"
+cmp -s "$expected" "$activation" || exit 2
+[[ "$(cat "$armed")" == armed ]] || exit 2

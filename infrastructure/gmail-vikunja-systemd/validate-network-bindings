@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Fail closed unless runtime URLs match the firewall tuple exactly."""
+from __future__ import annotations
+
+import ipaddress
+import pathlib
+import sys
+import urllib.parse
+
+
+def load(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or not key or key in values:
+            raise SystemExit(2)
+        values[key] = value
+    return values
+
+
+def target(url: str, schemes: set[str]) -> tuple[str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in schemes or not parsed.hostname or parsed.port is None:
+        raise SystemExit(2)
+    try:
+        address = str(ipaddress.ip_address(parsed.hostname))
+    except ValueError as error:
+        raise SystemExit(2) from error
+    return address, parsed.port
+
+
+if len(sys.argv) != 3:
+    raise SystemExit(2)
+runtime = load(sys.argv[1])
+network = load(sys.argv[2])
+if set(network) != {"DB_IP", "DB_PORT", "VIKUNJA_IP", "VIKUNJA_PORT"}:
+    raise SystemExit(2)
+if target(runtime["DATABASE_URL"], {"postgres", "postgresql", "postgresql+psycopg"}) != (
+    str(ipaddress.ip_address(network["DB_IP"])),
+    int(network["DB_PORT"]),
+):
+    raise SystemExit(2)
+if target(runtime["VIKUNJA_URL"], {"https"}) != (
+    str(ipaddress.ip_address(network["VIKUNJA_IP"])),
+    int(network["VIKUNJA_PORT"]),
+):
+    raise SystemExit(2)

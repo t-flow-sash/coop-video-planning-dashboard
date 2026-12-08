@@ -16,6 +16,18 @@ command -v kubectl >/dev/null || { echo "kubectl is required" >&2; exit 127; }
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 127; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 127; }
 
+# A host-local Slice A installation is an independent writer boundary. Quarantine
+# it before any Kubernetes/restore mutation and never clear it automatically.
+if [[ -e /etc/coop-gmail-vikunja ]]; then
+  [[ -x /usr/local/libexec/coop-gmail-vikunja/quarantine \
+    && -x /usr/local/libexec/coop-gmail-vikunja/verify ]] || {
+    echo "Host Gmail-Vikunja installation exists without quarantine helpers." >&2
+    exit 6
+  }
+  /usr/local/libexec/coop-gmail-vikunja/quarantine set
+  /usr/local/libexec/coop-gmail-vikunja/verify disarmed
+fi
+
 readonly suspend_order=(
   kustomization/coop-root
   gitrepository/coop-video-planning

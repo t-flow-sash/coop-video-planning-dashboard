@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+bundle="${1:-}"
+[[ -d "$bundle" && ! -L "$bundle" ]] || { echo 'Usage: rollback <previous-reviewed-bundle>' >&2; exit 2; }
+/usr/local/libexec/coop-gmail-vikunja/quarantine set
+exec "$bundle/install" "${@:2}"

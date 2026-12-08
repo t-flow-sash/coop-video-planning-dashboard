@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ ${EUID:-$(id -u)} -eq 0 ]] || { echo 'root required' >&2; exit 1; }
+systemctl disable --now coop-gmail-vikunja.timer 2>/dev/null || true
+systemctl stop coop-gmail-vikunja.service 2>/dev/null || true
+systemctl disable --now coop-gmail-vikunja-firewall.service 2>/dev/null || true
+rm -f /etc/systemd/system/coop-gmail-vikunja.service /etc/systemd/system/coop-gmail-vikunja.timer /etc/systemd/system/coop-gmail-vikunja-firewall.service
+rm -rf /usr/local/libexec/coop-gmail-vikunja /usr/local/share/doc/coop-gmail-vikunja
+rm -rf /etc/coop-gmail-vikunja /run/coop-gmail-vikunja
+while iptables -C DOCKER-USER -s 172.30.66.0/29 -j COOP_GMAIL_VIKUNJA 2>/dev/null; do iptables -D DOCKER-USER -s 172.30.66.0/29 -j COOP_GMAIL_VIKUNJA; done
+iptables -F COOP_GMAIL_VIKUNJA 2>/dev/null || true
+iptables -X COOP_GMAIL_VIKUNJA 2>/dev/null || true
+docker network rm coop-gmail-vikunja-egress >/dev/null 2>&1 || true
+systemctl daemon-reload
+systemctl reset-failed coop-gmail-vikunja.service 2>/dev/null || true
+# PostgreSQL ledgers, checkpoints and remote Vikunja objects are intentionally preserved.

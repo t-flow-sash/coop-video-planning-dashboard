@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode="${1:-}"
+[[ "$mode" =~ ^(baseline|shadow|live|health)$ ]] || exit 2
+config=/etc/coop-gmail-vikunja
+runtime=/run/coop-gmail-vikunja
+env_file="$config/runtime.env"
+image_file="$config/image.env"
+mkdir -p "$runtime"
+exec 9>"$runtime/run.lock"
+flock -n 9 || exit 3
+/usr/local/libexec/coop-gmail-vikunja/validate-runtime-env "$env_file"
+[[ -f "$image_file" && ! -L "$image_file" && "$(stat -c '%u:%g %a' "$image_file")" == '0:0 600' ]] || exit 2
+declare IMAGE_ID='' SOURCE_REVISION=''
+while IFS='=' read -r key value; do
+  case "$key" in IMAGE_ID) IMAGE_ID="$value";; SOURCE_REVISION) SOURCE_REVISION="$value";; *) exit 2;; esac
+done <"$image_file"
+[[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ && "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+[[ "$(docker image inspect "$IMAGE_ID" --format '{{.Id}}')" == "$IMAGE_ID" ]]
+[[ "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$SOURCE_REVISION" ]]
+embedded="$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$IMAGE_ID" /app/image-source-revision)"
+[[ "$embedded" == "$SOURCE_REVISION" ]]
+docker network inspect coop-gmail-vikunja-egress >/dev/null
+armed=false
+if [[ "$mode" == live ]]; then
+  /usr/local/libexec/coop-gmail-vikunja/validate-activation "$config/activation" "$config/armed" "$config/restore-quarantine" "$SOURCE_REVISION"
+  armed=true
+fi
+env_args=()
+while IFS= read -r line; do env_args+=(--env "$line"); done <"$env_file"
+env_args+=(--env "GMAIL_VIKUNJA_MODE=$([[ "$mode" == health ]] && echo shadow || echo "$mode")")
+env_args+=(--env "GMAIL_VIKUNJA_ARMED=$armed")
+env_args+=(--env "GMAIL_VIKUNJA_SOURCE_REVISION=$SOURCE_REVISION")
+env_args+=(--env "GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION=$SOURCE_REVISION")
+cidfile="$runtime/container.cid"
+rm -f "$cidfile"
+# shellcheck disable=SC2329  # invoked by trap
+cleanup() {
+  status=$?
+  if [[ -s "$cidfile" ]]; then docker rm -f "$(cat "$cidfile")" >/dev/null 2>&1 || status=1; fi
+  rm -f "$cidfile"
+  exit "$status"
+}
+trap cleanup EXIT INT TERM
+module=app.gmail_vikunja_sync.worker
+[[ "$mode" == health ]] && module=app.gmail_vikunja_sync.health
+exec_status=0
+docker run --rm --cidfile "$cidfile" --label coop.example.com/gmail-vikunja-systemd=true \
+  --network coop-gmail-vikunja-egress --read-only --user 10001:10001 \
+  --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
+  --memory 512m --cpus 1 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  "${env_args[@]}" "$IMAGE_ID" python -m "$module" || exec_status=$?
+exit "$exec_status"

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source_revision=""
+image_id=""
+runtime_env=""
+db_ip="" db_port="" vikunja_ip="" vikunja_port=""
+while (($#)); do
+  case "$1" in
+    --image-id) image_id="${2:-}"; shift 2;;
+    --source-revision) source_revision="${2:-}"; shift 2;;
+    --runtime-env) runtime_env="${2:-}"; shift 2;;
+    --db-ip) db_ip="${2:-}"; shift 2;;
+    --db-port) db_port="${2:-}"; shift 2;;
+    --vikunja-ip) vikunja_ip="${2:-}"; shift 2;;
+    --vikunja-port) vikunja_port="${2:-}"; shift 2;;
+    *) echo "unknown argument" >&2; exit 2;;
+  esac
+done
+[[ ${EUID:-$(id -u)} -eq 0 ]] || { echo 'root required' >&2; exit 1; }
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ && "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+[[ "$db_port" =~ ^[0-9]{1,5}$ && "$vikunja_port" =~ ^[0-9]{1,5}$ ]]
+python3 - "$db_ip" "$vikunja_ip" <<'PY'
+import ipaddress, sys
+for raw in sys.argv[1:]:
+    value=ipaddress.ip_address(raw)
+    if value.is_unspecified or value.is_multicast:
+        raise SystemExit(2)
+PY
+base="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+"$base/validate-runtime-env" "$runtime_env"
+"$base/validate-network-bindings" "$runtime_env" <(printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port")
+[[ -f "$base/expected-release.sha256" && ! -L "$base/expected-release.sha256" ]]
+(cd "$base" && sha256sum --check --strict expected-release.sha256)
+[[ "$(docker image inspect "$image_id" --format '{{.Id}}')" == "$image_id" ]]
+[[ "$(docker image inspect "$image_id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$source_revision" ]]
+[[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
+if systemctl cat coop-gmail-vikunja.timer >/dev/null 2>&1; then systemctl disable --now coop-gmail-vikunja.timer; fi
+if systemctl cat coop-gmail-vikunja.service >/dev/null 2>&1; then systemctl stop coop-gmail-vikunja.service; fi
+install -d -o 0 -g 0 -m 0700 /etc/coop-gmail-vikunja /run/coop-gmail-vikunja
+install -d -o 0 -g 0 -m 0755 /usr/local/libexec/coop-gmail-vikunja /usr/local/share/doc/coop-gmail-vikunja
+for file in apply-firewall run validate-runtime-env validate-network-bindings validate-activation uninstall verify quarantine rollback; do install -o 0 -g 0 -m 0755 "$base/$file" "/usr/local/libexec/coop-gmail-vikunja/$file"; done
+install -o 0 -g 0 -m 0644 "$base/README.md" /usr/local/share/doc/coop-gmail-vikunja/README.md
+install -o 0 -g 0 -m 0644 "$base/coop-gmail-vikunja.service" /etc/systemd/system/coop-gmail-vikunja.service
+install -o 0 -g 0 -m 0644 "$base/coop-gmail-vikunja.timer" /etc/systemd/system/coop-gmail-vikunja.timer
+install -o 0 -g 0 -m 0644 "$base/coop-gmail-vikunja-firewall.service" /etc/systemd/system/coop-gmail-vikunja-firewall.service
+install -o 0 -g 0 -m 0600 "$runtime_env" /etc/coop-gmail-vikunja/runtime.env
+printf 'IMAGE_ID=%s\nSOURCE_REVISION=%s\n' "$image_id" "$source_revision" > /etc/coop-gmail-vikunja/image.env
+printf 'GMAIL_VIKUNJA_ARMED=false\nKILL_SWITCH=true\nAPPROVED_SHA=%s\n' "$source_revision" > /etc/coop-gmail-vikunja/activation
+printf 'restore-quarantine\n' > /etc/coop-gmail-vikunja/restore-quarantine
+rm -f /etc/coop-gmail-vikunja/armed
+chmod 0600 /etc/coop-gmail-vikunja/{image.env,activation,restore-quarantine}
+printf 'DB_IP=%s\nDB_PORT=%s\nVIKUNJA_IP=%s\nVIKUNJA_PORT=%s\n' \
+  "$db_ip" "$db_port" "$vikunja_ip" "$vikunja_port" > /etc/coop-gmail-vikunja/network.env
+chmod 0600 /etc/coop-gmail-vikunja/network.env
+if ! docker network inspect coop-gmail-vikunja-egress >/dev/null 2>&1; then
+  docker network create --driver bridge --subnet 172.30.66.0/29 --opt com.docker.network.bridge.enable_icc=false coop-gmail-vikunja-egress >/dev/null
+fi
+systemd-analyze verify /etc/systemd/system/coop-gmail-vikunja-firewall.service /etc/systemd/system/coop-gmail-vikunja.service /etc/systemd/system/coop-gmail-vikunja.timer
+systemctl daemon-reload
+systemctl enable coop-gmail-vikunja-firewall.service
+systemctl restart coop-gmail-vikunja-firewall.service
+/usr/local/libexec/coop-gmail-vikunja/verify disarmed
+printf 'Installed dormant and quarantined; no timer was activated.\n'

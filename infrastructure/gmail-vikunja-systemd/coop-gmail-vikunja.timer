@@ -1,0 +1,12 @@
+[Unit]
+Description=15-minute timer for Coop Gmail-to-Vikunja Slice A
+
+[Timer]
+OnUnitActiveSec=15min
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=coop-gmail-vikunja.service
+
+[Install]
+WantedBy=timers.target

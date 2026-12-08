@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+action="${1:-set}"
+config=/etc/coop-gmail-vikunja
+case "$action" in
+  set)
+    systemctl disable --now coop-gmail-vikunja.timer 2>/dev/null || true
+    systemctl stop coop-gmail-vikunja.service 2>/dev/null || true
+    rm -f "$config/armed"
+    source_revision="$(sed -n 's/^SOURCE_REVISION=//p' "$config/image.env")"
+    printf 'GMAIL_VIKUNJA_ARMED=false\nKILL_SWITCH=true\nAPPROVED_SHA=%s\n' "$source_revision" >"$config/activation.tmp"
+    chmod 0600 "$config/activation.tmp" && mv -f "$config/activation.tmp" "$config/activation"
+    printf 'restore-quarantine\n' >"$config/restore-quarantine.tmp"
+    chmod 0600 "$config/restore-quarantine.tmp" && mv -f "$config/restore-quarantine.tmp" "$config/restore-quarantine"
+    ;;
+  status) [[ -f "$config/restore-quarantine" && ! -e "$config/armed" ]];;
+  *) echo 'Only set or status is allowed; clearing requires the reviewed arm procedure.' >&2; exit 2;;
+esac

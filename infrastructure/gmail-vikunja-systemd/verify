@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+expected="${1:-disarmed}"
+config=/etc/coop-gmail-vikunja
+[[ "$expected" =~ ^(disarmed|armed|enabled)$ ]]
+for f in runtime.env image.env network.env activation restore-quarantine; do [[ -f "$config/$f" && ! -L "$config/$f" ]]; done
+[[ "$(stat -c '%u:%g %a' "$config")" == '0:0 700' ]]
+[[ "$(stat -c '%u:%g %a' "$config/runtime.env")" == '0:0 600' ]]
+/usr/local/libexec/coop-gmail-vikunja/validate-runtime-env "$config/runtime.env"
+/usr/local/libexec/coop-gmail-vikunja/validate-network-bindings "$config/runtime.env" "$config/network.env"
+docker network inspect coop-gmail-vikunja-egress >/dev/null
+iptables -C DOCKER-USER -s 172.30.66.0/29 -j COOP_GMAIL_VIKUNJA
+[[ "$(systemctl is-enabled coop-gmail-vikunja-firewall.service)" == enabled ]]
+[[ "$(systemctl is-active coop-gmail-vikunja-firewall.service)" == active ]]
+if [[ "$expected" == disarmed ]]; then
+  [[ ! -e "$config/armed" && -e "$config/restore-quarantine" ]]
+  [[ "$(systemctl is-enabled coop-gmail-vikunja.timer 2>/dev/null || true)" != enabled ]]
+else
+  source_revision="$(sed -n 's/^SOURCE_REVISION=//p' "$config/image.env")"
+  /usr/local/libexec/coop-gmail-vikunja/validate-activation "$config/activation" "$config/armed" "$config/restore-quarantine" "$source_revision"
+  if [[ "$expected" == enabled ]]; then
+    [[ "$(systemctl is-enabled coop-gmail-vikunja.timer)" == enabled ]]
+    [[ "$(systemctl is-active coop-gmail-vikunja.timer)" == active ]]
+  fi
+fi
