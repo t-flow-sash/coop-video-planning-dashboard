@@ -28,4 +28,4 @@ Nur ein terminaler `completed`-Finaltext darf ausgeliefert werden. Interimtexte,
 5. `external-outbound`: eigene spätere Freigabe mit vollständigen Gmail-Evidence-/Approval-/TOCTOU-Gates.
 6. `discord-cutover`: nochmals separate Freigabe und erst nach belegtem Kanalbetrieb; niemals allein wegen eines Due-Timers.
 
-Aktuell ist nur die Software bis `internal-actions` vorbereitet. Deployment bleibt suspendiert/dormant; dieses Dokument autorisiert weder Secrets noch Hermes-/Gateway-Konfiguration noch Live-Aktivierung.
+Aktuell sind Contract, Schema und der dormant gehärtete Dialog-Worker im Repository vorhanden. `reply-only` und `internal-actions` sind Softwarepfade, keine Live-Aktivierung. Deployment bleibt suspendiert; dieses Dokument autorisiert weder Secrets noch Hermes-/Gateway-Konfiguration noch Host-Installation.

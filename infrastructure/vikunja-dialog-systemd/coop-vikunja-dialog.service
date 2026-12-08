@@ -1,0 +1,29 @@
+[Unit]
+Description=Coop Vikunja to Hermes dialog worker
+Documentation=file:/usr/local/share/doc/coop-vikunja-dialog/README.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/coop-vikunja-dialog/armed
+ConditionPathExists=!/etc/coop-vikunja-dialog/restore-quarantine
+
+[Service]
+Type=oneshot
+User=coop-vikunja-dialog
+Group=coop-vikunja-dialog
+LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
+ExecStart=/usr/local/libexec/coop-vikunja-dialog/run
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryMax=512M
+TasksMax=32
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=coop-vikunja-dialog
+
+[Install]
+# Intentionally no WantedBy. Installation must not arm this unit.
