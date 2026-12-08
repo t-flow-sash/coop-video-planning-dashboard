@@ -7,9 +7,12 @@ import pytest
 
 from app.gmail_vikunja_sync.contract import SyncMode, build_plan
 from app.gmail_vikunja_sync.worker import (
+    ensure_candidate_window_complete,
     initial_checkpoint_mode,
     operation_dispatch_allowed,
+    operation_dispatch_identity_gate,
     semantic_event_from_rows,
+    validate_mode_transition,
 )
 from app.models import Coop, SemanticMessageState, SemanticTrackRoute, SourceRecordRevision
 
@@ -124,6 +127,32 @@ def test_uncertain_operation_is_never_dispatched_again() -> None:
 def test_first_run_is_always_no_catch_up_baseline() -> None:
     assert initial_checkpoint_mode(SyncMode.LIVE) is SyncMode.BASELINE
     assert initial_checkpoint_mode(SyncMode.SHADOW) is SyncMode.BASELINE
+
+
+def test_existing_checkpoint_cannot_rebaseline_or_skip_shadows() -> None:
+    with pytest.raises(ValueError, match="baseline_reentry_forbidden"):
+        validate_mode_transition(SyncMode.SHADOW, SyncMode.BASELINE)
+    with pytest.raises(ValueError, match="shadow_gate_not_satisfied"):
+        validate_mode_transition(SyncMode.BASELINE, SyncMode.LIVE)
+    validate_mode_transition(SyncMode.BASELINE, SyncMode.SHADOW)
+
+
+def test_shadow_candidate_window_must_be_complete() -> None:
+    ensure_candidate_window_complete(25)
+    with pytest.raises(ValueError, match="candidate_window_incomplete"):
+        ensure_candidate_window_complete(26)
+
+
+def test_dispatch_re_attests_identity_and_control_plane() -> None:
+    class Client:
+        calls = 0
+
+        def attest(self) -> None:
+            self.calls += 1
+
+    client = Client()
+    operation_dispatch_identity_gate(client)  # type: ignore[arg-type]
+    assert client.calls == 1
 
 
 def test_changed_route_or_followup_is_rejected_at_writer_handoff() -> None:

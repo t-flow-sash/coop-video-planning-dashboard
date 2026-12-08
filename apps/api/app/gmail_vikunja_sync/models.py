@@ -99,6 +99,7 @@ class GmailVikunjaOperation(Base):
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     candidate_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="PENDING")
     task_id: Mapped[int | None] = mapped_column(BigInteger)
     remote_id: Mapped[int | None] = mapped_column(BigInteger)

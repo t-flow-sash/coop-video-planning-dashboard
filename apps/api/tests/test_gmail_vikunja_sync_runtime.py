@@ -158,6 +158,35 @@ def test_create_task_reads_back_exact_case_marker() -> None:
     ]
 
 
+def test_create_task_rejects_partial_description_readback() -> None:
+    created = {
+        "id": 55,
+        "project_id": 3,
+        "title": "Reviewed cooperation",
+        "description": "case_id: coop:gmail:track.safe-1\nrecord_key: coop.safe-1",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v2/projects/3/tasks":
+            return httpx.Response(200, json={"items": [], "total": 0, "total_pages": 1})
+        if request.method == "POST":
+            return httpx.Response(201, json=created)
+        if request.url.path == "/api/v2/tasks/55":
+            return httpx.Response(
+                200,
+                json={**created, "description": "case_id: coop:gmail:track.safe-1"},
+            )
+        raise AssertionError(request.url)
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ValueError, match="vikunja_task_readback_failed"):
+        client.create_task(
+            stable_key="case:track.safe-1:create",
+            title="Reviewed cooperation",
+            description=str(created["description"]),
+        )
+
+
 def test_ambiguous_create_response_reconciles_before_retry() -> None:
     task = {
         "id": 55,

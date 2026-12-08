@@ -253,7 +253,7 @@ class VikunjaIntakeClient:
             or readback.get("id") != task_id
             or readback.get("project_id") != self._config.project_id
             or readback.get("title") != title
-            or marker not in str(readback.get("description", "")).splitlines()
+            or readback.get("description") != description
         ):
             raise ValueError("vikunja_task_readback_failed")
         return task_id

@@ -49,7 +49,7 @@ UPDATE_COLUMNS = {
         "muted",
         "updated_at",
     ),
-    "gmail_vikunja_operation": ("status", "attempts", "task_id"),
+    "gmail_vikunja_operation": ("status", "attempts", "task_id", "remote_id"),
 }
 UPDATE_TABLES = tuple(UPDATE_COLUMNS)
 ALLOWED = set(READ_TABLES) | set(INSERT_TABLES) | set(UPDATE_TABLES)

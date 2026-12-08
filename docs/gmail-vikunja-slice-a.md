@@ -13,7 +13,9 @@ Vikunja ist Ziel und Read-back-Oberfläche, Gmail bleibt Kommunikations-SoT. Die
 3. Zwei aufeinanderfolgende identische Shadows müssen dieselben Kandidaten-Digests und Zähler ergeben.
 4. `live`: ist nur mit `GMAIL_VIKUNJA_ARMED=true`, exakter Bot-/URL-Pin-Prüfung, sieben kanonischen Buckets und einer expliziten produktiven Aktivierung zulässig.
 
-Die erste produktive Ausführung darf nur nach erfolgreichem Exact-SHA-Review, grünem PR-/Main-CI, digest-gepinnter Image-Promotion, vorhandenem `vikunja-coop-bot`-Secret und einer engen NetworkPolicy-Route zu Vikunja aktiviert werden.
+Nach Anlage des Checkpoints ist eine erneute `baseline`-Ausführung verboten; `baseline → live` und jede Regression aus `live` werden abgewiesen. Das vollständige Kandidatenfenster ist auf 25 Revisionen begrenzt. Ein größerer Rückstand oder mehrere gleichzeitig offene Revisionen desselben Tracks stoppt den Lauf, statt nur einen ungeshadowten Teilbestand später live zu schreiben.
+
+Die erste produktive Ausführung darf nur nach erfolgreichem Exact-SHA-Review, grünem PR-/Main-CI, digest-gepinnter Image-Promotion, vorhandenem `vikunja-coop-bot`-Secret und einer engen NetworkPolicy-Route zu Vikunja aktiviert werden. Unmittelbar vor jedem Dispatch attestiert der Worker Bot-Identität, Projekt, View und die vollständige kanonische Bucket-Struktur erneut; erst danach darf die lokale Operation atomar auf `ATTEMPTING` wechseln.
 
 ## CREATE / UPDATE / REVIEW
 
@@ -21,7 +23,7 @@ Die erste produktive Ausführung darf nur nach erfolgreichem Exact-SHA-Review, g
 - `UPDATE`: aktualisiert ausschließlich die gebundene Task-ID. Vor dem Write muss der aktuelle Task-Snapshot dem letzten Read-back-Hash entsprechen; lokale Divergenz wird nicht überschrieben.
 - `REVIEW`: Feldkonflikte bewahren lokale Werte. Mehrdeutige Route, unbekannte Topologie, fehlende Evidence oder unsicherer API-Write stoppen fail-closed.
 - Ein Gmail-Event wird projektweit durch `gmail:<source-id>:<message-id>` dedupliziert. Kommentare werden vollständig paginiert gelesen. Nach unklarer Write-Antwort erfolgt zuerst Reconciliation, niemals ein blinder Retry.
-- `ATTEMPTING`/`UNCERTAIN` darf nie erneut mutieren: ein Folgelauf liest ausschließlich den exakten Remote-Marker/Payload zurück. Nur ein eindeutiger identischer Treffer schließt die Operation; Abwesenheit oder Abweichung bleibt fail-closed.
+- `ATTEMPTING`/`UNCERTAIN` darf nie erneut mutieren: der vollständige kanonische Write-Payload, sein Digest und die Remote-ID sind dauerhaft im Operationsledger gebunden. Ein Folgelauf liest ausschließlich den exakten Remote-Marker/Payload zurück. Nur ein eindeutiger identischer Treffer mit vollständig identischer Beschreibung schließt die Operation; Abwesenheit oder Abweichung bleibt fail-closed.
 
 ## Pakete und Deliverables
 

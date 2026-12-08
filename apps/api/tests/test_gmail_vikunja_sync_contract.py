@@ -276,6 +276,7 @@ def test_schema_has_stable_case_event_operation_and_checkpoint_uniqueness() -> N
         if isinstance(constraint, CheckConstraint)
     }
     assert "direction = 'IN'" in event_checks
+    assert hasattr(GmailVikunjaOperation, "payload")
     assert hasattr(GmailVikunjaSyncCheckpoint, "shadow_consecutive_matches")
 
 

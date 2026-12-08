@@ -82,6 +82,7 @@ def upgrade() -> None:
         sa.Column("kind", sa.String(32), nullable=False),
         sa.Column("candidate_digest", sa.String(64), nullable=False),
         sa.Column("payload_digest", sa.String(64), nullable=False),
+        sa.Column("payload", postgresql.JSONB(), nullable=False),
         sa.Column("status", sa.String(16), nullable=False),
         sa.Column("task_id", sa.BigInteger()),
         sa.Column("remote_id", sa.BigInteger()),

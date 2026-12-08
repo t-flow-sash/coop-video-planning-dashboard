@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -199,7 +200,7 @@ def _rows(
             SemanticMessageState.outcome.in_(("CREATED", "UPDATED", "UNCHANGED", "REVIEW")),
         )
         .order_by(SourceRecordRevision.observed_at, SourceRecordRevision.id)
-        .limit(_MAX_BATCH)
+        .limit(_MAX_BATCH + 1)
     )
     cursor_id = checkpoint.last_success_revision_id or checkpoint.baseline_revision_id
     cursor_observed_at = checkpoint.baseline_observed_at
@@ -254,16 +255,24 @@ def _stage(session: Session, plan_digest: str, operation: Any) -> GmailVikunjaOp
             GmailVikunjaOperation.stable_key == operation.stable_key
         )
     )
-    payload_digest = _payload_digest(operation.payload)
+    payload = json.loads(json.dumps(operation.payload, sort_keys=True, default=str))
+    payload_digest = _payload_digest(payload)
     if row is not None:
-        if row.payload_digest != payload_digest or row.candidate_digest != plan_digest:
+        if row.kind != operation.kind:
             raise ValueError("operation_key_collision")
+        if row.status not in {"ATTEMPTING", "UNCERTAIN"} and (
+            row.payload_digest != payload_digest or row.candidate_digest != plan_digest
+        ):
+            raise ValueError("operation_key_collision")
+        if row.payload_digest != _payload_digest(row.payload):
+            raise ValueError("operation_commitment_invalid")
         return row
     row = GmailVikunjaOperation(
         stable_key=operation.stable_key,
         kind=operation.kind,
         candidate_digest=plan_digest,
         payload_digest=payload_digest,
+        payload=payload,
         status="PENDING",
         task_id=operation.task_id,
     )
@@ -273,7 +282,12 @@ def _stage(session: Session, plan_digest: str, operation: Any) -> GmailVikunjaOp
 
 
 def _mark_operation_local(
-    session: Session, stable_key: str, *, task_id: int | None, review: bool = False
+    session: Session,
+    stable_key: str,
+    *,
+    task_id: int | None,
+    remote_id: int | None = None,
+    review: bool = False,
 ) -> None:
     row = session.scalar(
         select(GmailVikunjaOperation).where(GmailVikunjaOperation.stable_key == stable_key)
@@ -282,11 +296,30 @@ def _mark_operation_local(
         raise ValueError("operation_missing")
     row.status = "REVIEW" if review else "APPLIED"
     row.task_id = task_id
+    row.remote_id = remote_id
 
 
 def initial_checkpoint_mode(requested: SyncMode) -> SyncMode:
     del requested
     return SyncMode.BASELINE
+
+
+def validate_mode_transition(stored: SyncMode, requested: SyncMode) -> None:
+    if requested is SyncMode.BASELINE:
+        raise ValueError("baseline_reentry_forbidden")
+    if stored is SyncMode.BASELINE and requested is not SyncMode.SHADOW:
+        raise ValueError("shadow_gate_not_satisfied")
+    if stored is SyncMode.LIVE and requested is not SyncMode.LIVE:
+        raise ValueError("mode_regression_forbidden")
+
+
+def ensure_candidate_window_complete(row_count: int) -> None:
+    if row_count > _MAX_BATCH:
+        raise ValueError("candidate_window_incomplete")
+
+
+def operation_dispatch_identity_gate(client: VikunjaIntakeClient) -> None:
+    client.attest()
 
 
 def run_once(engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient) -> dict[str, Any]:
@@ -331,11 +364,10 @@ def _run_once_locked(
             )
             session.add(checkpoint)
             return {"processed": 0, "created": 0, "updated": 0, "review": 0}
-        if checkpoint.mode == SyncMode.BASELINE.value:
-            checkpoint.mode = mode.value
-        if checkpoint.mode == SyncMode.LIVE.value and mode is not SyncMode.LIVE:
-            raise ValueError("mode_regression_forbidden")
+        stored_mode = SyncMode(checkpoint.mode)
+        validate_mode_transition(stored_mode, mode)
         candidates = _rows(session, source_id, checkpoint)
+        ensure_candidate_window_complete(len(candidates))
         plans: list[tuple[SemanticEvent, Any, GmailVikunjaCaseBinding | None]] = []
         planned_tracks: set[str] = set()
         for state, revision in candidates:
@@ -344,7 +376,7 @@ def _run_once_locked(
                 raise ValueError("route_review_required")
             route, coop = resolved
             if route.track_key in planned_tracks:
-                break
+                raise ValueError("multiple_pending_revisions_for_track")
             planned_tracks.add(route.track_key)
             event = semantic_event_from_rows(state, revision, route, coop)
             if event is None:
@@ -396,8 +428,8 @@ def _run_once_locked(
                 checkpoint.shadow_candidate_count = len(plans)
                 checkpoint.shadow_consecutive_matches = 1
         if mode is SyncMode.LIVE:
-            if checkpoint.mode != SyncMode.LIVE.value and (
-                checkpoint.mode != SyncMode.SHADOW.value
+            if stored_mode is not SyncMode.LIVE and (
+                stored_mode is not SyncMode.SHADOW
                 or checkpoint.shadow_consecutive_matches < 2
                 or checkpoint.shadow_candidate_sha256 != candidate_digest
                 or checkpoint.shadow_candidate_count != len(plans)
@@ -427,6 +459,7 @@ def _run_once_locked(
         master_binding_id = binding.id if binding else None
         deliverable_task_ids: dict[str, int] = {}
         for operation in plan.operations:
+            operation_dispatch_identity_gate(client)
             with Session(engine) as session, session.begin():
                 staged = session.scalar(
                     select(GmailVikunjaOperation).where(
@@ -435,6 +468,13 @@ def _run_once_locked(
                 )
                 if staged is None:
                     raise ValueError("operation_missing")
+                if staged.payload_digest != _payload_digest(staged.payload):
+                    raise ValueError("operation_commitment_invalid")
+                operation = replace(
+                    operation,
+                    payload=staged.payload,
+                    task_id=staged.task_id if staged.task_id is not None else operation.task_id,
+                )
                 if staged.status in {"APPLIED", "REVIEW"}:
                     if operation.kind in {"CREATE_TASK", "CREATE_MASTER"}:
                         task_id = staged.task_id
@@ -448,6 +488,7 @@ def _run_once_locked(
                     staged.status = "ATTEMPTING"
                     staged.attempts += 1
             operation_result_task_id = task_id
+            operation_result_remote_id = staged.remote_id
             try:
                 if operation.kind in {"CREATE_TASK", "CREATE_MASTER"}:
                     if reconcile_only:
@@ -463,6 +504,7 @@ def _run_once_locked(
                         )
                     task_id = created_task_id
                     operation_result_task_id = created_task_id
+                    operation_result_remote_id = created_task_id
                     snapshot = hashlib.sha256(
                         f"{operation.payload['title']}\x1f{operation.payload['description']}".encode()
                     ).hexdigest()
@@ -495,7 +537,10 @@ def _run_once_locked(
                             raise ValueError("binding_task_conflict")
                         master_binding_id = current.id
                         _mark_operation_local(
-                            session, operation.stable_key, task_id=created_task_id
+                            session,
+                            operation.stable_key,
+                            task_id=created_task_id,
+                            remote_id=created_task_id,
                         )
                     counts["created"] += 1
                 elif operation.kind == "CREATE_DELIVERABLE" and task_id is not None:
@@ -541,10 +586,14 @@ def _run_once_locked(
                         elif current.task_id != deliverable_task_id:
                             raise ValueError("deliverable_binding_conflict")
                         _mark_operation_local(
-                            session, operation.stable_key, task_id=deliverable_task_id
+                            session,
+                            operation.stable_key,
+                            task_id=deliverable_task_id,
+                            remote_id=deliverable_task_id,
                         )
                     deliverable_task_ids[str(operation.payload["title"])] = deliverable_task_id
                     operation_result_task_id = deliverable_task_id
+                    operation_result_remote_id = deliverable_task_id
                     counts["created"] += 1
                 elif operation.kind == "LINK_DELIVERABLE" and task_id is not None:
                     linked_task_id = deliverable_task_ids.get(
@@ -556,6 +605,7 @@ def _run_once_locked(
                         client.reconcile_relation(task_id, linked_task_id)
                     else:
                         client.link_subtask(task_id, linked_task_id)
+                    operation_result_remote_id = linked_task_id
                 elif (
                     operation.kind == "UPDATE_TASK" and task_id is not None and binding is not None
                 ):
@@ -583,8 +633,14 @@ def _run_once_locked(
                         current.field_baselines = {
                             key: state.value for key, state in event.fields.items()
                         }
-                        _mark_operation_local(session, operation.stable_key, task_id=task_id)
+                        _mark_operation_local(
+                            session,
+                            operation.stable_key,
+                            task_id=task_id,
+                            remote_id=task_id,
+                        )
                     counts["updated"] += 1
+                    operation_result_remote_id = task_id
                 elif operation.kind == "APPEND_IN" and task_id is not None:
                     if reconcile_only:
                         comment_id = client.reconcile_comment(
@@ -627,20 +683,27 @@ def _run_once_locked(
                                     observed_at=event.observed_at,
                                 )
                             )
-                        _mark_operation_local(session, operation.stable_key, task_id=task_id)
+                        _mark_operation_local(
+                            session,
+                            operation.stable_key,
+                            task_id=task_id,
+                            remote_id=comment_id,
+                        )
+                    operation_result_remote_id = comment_id
                 elif operation.kind == "MARK_REVIEW" and task_id is not None:
                     if reconcile_only:
-                        client.reconcile_comment(
+                        comment_id = client.reconcile_comment(
                             task_id,
                             comment=str(operation.payload["comment"]),
                             key=str(operation.payload["event_key"]),
                         )
                     else:
-                        client.append_in_comment(
+                        comment_id = client.append_in_comment(
                             task_id,
                             str(operation.payload["comment"]),
                             str(operation.payload["event_key"]),
                         )
+                    operation_result_remote_id = comment_id
                     counts["review"] += 1
                 else:
                     raise ValueError("operation_not_executable")
@@ -664,6 +727,7 @@ def _run_once_locked(
                     raise ValueError("operation_missing")
                 applied.status = "REVIEW" if operation.kind == "MARK_REVIEW" else "APPLIED"
                 applied.task_id = operation_result_task_id
+                applied.remote_id = operation_result_remote_id
         with Session(engine) as session, session.begin():
             checkpoint = session.get(GmailVikunjaSyncCheckpoint, UUID(event.source_id))
             if checkpoint is None:
