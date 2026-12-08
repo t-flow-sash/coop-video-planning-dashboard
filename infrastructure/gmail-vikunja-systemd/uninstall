@@ -13,4 +13,12 @@ iptables -X COOP_GMAIL_VIKUNJA 2>/dev/null || true
 docker network rm coop-gmail-vikunja-egress >/dev/null 2>&1 || true
 systemctl daemon-reload
 systemctl reset-failed coop-gmail-vikunja.service 2>/dev/null || true
+if getent passwd coop-gmail-vikunja >/dev/null; then
+  if ! pgrep -u coop-gmail-vikunja >/dev/null 2>&1; then
+    userdel coop-gmail-vikunja 2>/dev/null || true
+  fi
+  if getent group coop-gmail-vikunja >/dev/null; then
+    groupdel coop-gmail-vikunja 2>/dev/null || true
+  fi
+fi
 # PostgreSQL ledgers, checkpoints and remote Vikunja objects are intentionally preserved.

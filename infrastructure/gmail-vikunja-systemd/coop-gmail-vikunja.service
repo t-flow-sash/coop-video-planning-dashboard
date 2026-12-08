@@ -9,9 +9,23 @@ ConditionPathExists=!/etc/coop-gmail-vikunja/restore-quarantine
 
 [Service]
 Type=oneshot
+# Dedicated, non-login service account. It reaches the Docker API only through
+# the root-owned unix socket via the "docker" supplementary group; the worker
+# payload itself runs as UID/GID 10001 with every capability dropped.
+User=coop-gmail-vikunja
+Group=coop-gmail-vikunja
+SupplementaryGroups=docker
+Environment=DOCKER_CONFIG=/run/coop-gmail-vikunja/docker-config
+# Root-owned 0600 state files are injected as 0400 credentials so the
+# unprivileged service user never needs read access to /etc/coop-gmail-vikunja.
+LoadCredential=runtime.env:/etc/coop-gmail-vikunja/runtime.env
+LoadCredential=image.env:/etc/coop-gmail-vikunja/image.env
+LoadCredential=activation:/etc/coop-gmail-vikunja/activation
+LoadCredential=armed:/etc/coop-gmail-vikunja/armed
+# "!" keeps the sandbox but runs as root without capability restrictions, which
+# is exactly what the 0600 ownership attestation of the source file needs.
+ExecStartPre=!/usr/local/libexec/coop-gmail-vikunja/validate-runtime-env /etc/coop-gmail-vikunja/runtime.env
 ExecStart=/usr/local/libexec/coop-gmail-vikunja/run live
-User=root
-Group=root
 RuntimeDirectory=coop-gmail-vikunja
 RuntimeDirectoryMode=0700
 UMask=0077
@@ -39,6 +53,9 @@ AmbientCapabilities=
 DevicePolicy=closed
 ReadOnlyPaths=/etc/coop-gmail-vikunja /usr/local/libexec/coop-gmail-vikunja
 ReadWritePaths=/run/coop-gmail-vikunja
+MemoryHigh=768M
+MemoryMax=1G
+TasksMax=64
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM

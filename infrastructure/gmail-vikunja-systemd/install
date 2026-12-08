@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+runtime_user=coop-gmail-vikunja
 source_revision=""
 image_id=""
 runtime_env=""
@@ -17,6 +18,18 @@ while (($#)); do
   esac
 done
 [[ ${EUID:-$(id -u)} -eq 0 ]] || { echo 'root required' >&2; exit 1; }
+umask 0077
+# Dedicated non-login service account. Docker socket access needs the "docker"
+# group (root-equivalent); the payload is therefore dropped to UID 10001.
+getent group docker >/dev/null || { echo 'docker group is required' >&2; exit 1; }
+if ! getent group "$runtime_user" >/dev/null; then groupadd --system "$runtime_user"; fi
+if ! getent passwd "$runtime_user" >/dev/null; then
+  useradd --system --gid "$runtime_user" --home-dir /nonexistent \
+    --no-create-home --shell /usr/sbin/nologin "$runtime_user"
+fi
+if ! id -nG "$runtime_user" | tr ' ' '\n' | grep -qx docker; then
+  usermod -aG docker "$runtime_user"
+fi
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ && "$source_revision" =~ ^[0-9a-f]{40}$ ]]
 [[ "$db_port" =~ ^[0-9]{1,5}$ && "$vikunja_port" =~ ^[0-9]{1,5}$ ]]
 python3 - "$db_ip" "$vikunja_ip" <<'PY'
@@ -36,9 +49,11 @@ base="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 [[ "$(docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --entrypoint cat "$image_id" /app/image-source-revision)" == "$source_revision" ]]
 if systemctl cat coop-gmail-vikunja.timer >/dev/null 2>&1; then systemctl disable --now coop-gmail-vikunja.timer; fi
 if systemctl cat coop-gmail-vikunja.service >/dev/null 2>&1; then systemctl stop coop-gmail-vikunja.service; fi
-install -d -o 0 -g 0 -m 0700 /etc/coop-gmail-vikunja /run/coop-gmail-vikunja
-install -d -o 0 -g 0 -m 0755 /usr/local/libexec/coop-gmail-vikunja /usr/local/share/doc/coop-gmail-vikunja
-for file in apply-firewall run validate-runtime-env validate-network-bindings validate-activation uninstall verify quarantine rollback; do install -o 0 -g 0 -m 0755 "$base/$file" "/usr/local/libexec/coop-gmail-vikunja/$file"; done
+install -d -o 0 -g 0 -m 0700 /etc/coop-gmail-vikunja
+install -d -o "$runtime_user" -g "$runtime_user" -m 0700 /run/coop-gmail-vikunja
+install -d -o 0 -g 0 -m 0755 /usr/local/libexec/coop-gmail-vikunja
+install -d -o 0 -g 0 -m 0755 /usr/local/share/doc/coop-gmail-vikunja
+for file in install-egress-firewall run validate-runtime-env validate-network-bindings validate-activation uninstall verify quarantine rollback; do install -o 0 -g 0 -m 0755 "$base/$file" "/usr/local/libexec/coop-gmail-vikunja/$file"; done
 install -o 0 -g 0 -m 0644 "$base/README.md" /usr/local/share/doc/coop-gmail-vikunja/README.md
 install -o 0 -g 0 -m 0644 "$base/coop-gmail-vikunja.service" /etc/systemd/system/coop-gmail-vikunja.service
 install -o 0 -g 0 -m 0644 "$base/coop-gmail-vikunja.timer" /etc/systemd/system/coop-gmail-vikunja.timer

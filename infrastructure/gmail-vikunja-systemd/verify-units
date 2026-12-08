@@ -3,7 +3,7 @@ set -Eeuo pipefail
 base="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
-sed 's#^ExecStart=.*#ExecStart=/bin/true#' "$base/coop-gmail-vikunja.service" >"$tmp/coop-gmail-vikunja.service"
-sed 's#^ExecStart=.*#ExecStart=/bin/true#' "$base/coop-gmail-vikunja-firewall.service" >"$tmp/coop-gmail-vikunja-firewall.service"
+sed 's#^ExecStart=.*#ExecStart=/bin/true#; s#^ExecStartPre=.*#ExecStartPre=/bin/true#' "$base/coop-gmail-vikunja.service" >"$tmp/coop-gmail-vikunja.service"
+sed 's#^ExecStart=.*#ExecStart=/bin/true#; s#^ExecStartPre=.*#ExecStartPre=/bin/true#' "$base/coop-gmail-vikunja-firewall.service" >"$tmp/coop-gmail-vikunja-firewall.service"
 cp "$base/coop-gmail-vikunja.timer" "$tmp/coop-gmail-vikunja.timer"
 systemd-analyze verify "$tmp/coop-gmail-vikunja-firewall.service" "$tmp/coop-gmail-vikunja.service" "$tmp/coop-gmail-vikunja.timer"

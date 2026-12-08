@@ -2,15 +2,26 @@
 set -Eeuo pipefail
 action="${1:-set}"
 config=/etc/coop-gmail-vikunja
+umask 0077
 case "$action" in
   set)
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || { echo 'root required' >&2; exit 1; }
     systemctl disable --now coop-gmail-vikunja.timer 2>/dev/null || true
     systemctl stop coop-gmail-vikunja.service 2>/dev/null || true
     rm -f "$config/armed"
-    source_revision="$(sed -n 's/^SOURCE_REVISION=//p' "$config/image.env")"
+    source_revision=""
+    if [[ -f "$config/image.env" && ! -L "$config/image.env" ]]; then
+      source_revision="$(sed -n 's/^SOURCE_REVISION=//p' "$config/image.env")"
+    fi
+    [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]] || {
+      echo 'image.env is missing or invalid; quarantine cannot be proven' >&2
+      exit 2
+    }
     printf 'GMAIL_VIKUNJA_ARMED=false\nKILL_SWITCH=true\nAPPROVED_SHA=%s\n' "$source_revision" >"$config/activation.tmp"
+    chown 0:0 "$config/activation.tmp"
     chmod 0600 "$config/activation.tmp" && mv -f "$config/activation.tmp" "$config/activation"
     printf 'restore-quarantine\n' >"$config/restore-quarantine.tmp"
+    chown 0:0 "$config/restore-quarantine.tmp"
     chmod 0600 "$config/restore-quarantine.tmp" && mv -f "$config/restore-quarantine.tmp" "$config/restore-quarantine"
     ;;
   status) [[ -f "$config/restore-quarantine" && ! -e "$config/armed" ]];;

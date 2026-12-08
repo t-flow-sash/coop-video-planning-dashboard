@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 base="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-files=(README.md apply-firewall coop-gmail-vikunja-firewall.service coop-gmail-vikunja.service coop-gmail-vikunja.timer install quarantine rollback run uninstall update-release-manifest validate-activation validate-network-bindings validate-runtime-env verify verify-units)
+files=(README.md install-egress-firewall coop-gmail-vikunja-firewall.service coop-gmail-vikunja.service coop-gmail-vikunja.timer install quarantine rollback run uninstall update-release-manifest validate-activation validate-network-bindings validate-runtime-env verify verify-units)
 for file in "${files[@]}"; do sha256sum "$base/$file"; done | sed "s#  $base/#  #" >"$base/expected-release.sha256.tmp"
 mv -f "$base/expected-release.sha256.tmp" "$base/expected-release.sha256"

@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+credential=false
+if [[ "${1:-}" == "--credential" ]]; then
+  credential=true
+  shift
+fi
 activation="${1:-}" armed="${2:-}" quarantine="${3:-}" source_revision="${4:-}"
-[[ "$source_revision" =~ ^[0-9a-f]{40}$ && -f "$activation" && ! -L "$activation" && "$(stat -c '%u:%g %a' "$activation")" == '0:0 600' ]] || exit 2
-[[ -f "$armed" && ! -L "$armed" && "$(stat -c '%u:%g %a' "$armed")" == '0:0 600' && ! -e "$quarantine" ]] || exit 2
+mode=600
+if [[ "$credential" == true ]]; then mode=400; fi
+[[ "$source_revision" =~ ^[0-9a-f]{40}$ && -f "$activation" && ! -L "$activation" ]] || exit 2
+[[ "$(stat -c '%u %a' "$activation")" == "$(id -u) $mode" ]] || exit 2
+[[ -f "$armed" && ! -L "$armed" ]] || exit 2
+[[ "$(stat -c '%u %a' "$armed")" == "$(id -u) $mode" && ! -e "$quarantine" ]] || exit 2
 expected="$(mktemp)"
 trap 'rm -f -- "$expected"' EXIT
 printf 'GMAIL_VIKUNJA_ARMED=true\nKILL_SWITCH=false\nAPPROVED_SHA=%s\n' "$source_revision" >"$expected"

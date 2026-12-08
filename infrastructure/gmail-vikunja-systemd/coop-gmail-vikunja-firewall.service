@@ -6,7 +6,7 @@ Before=coop-gmail-vikunja.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/libexec/coop-gmail-vikunja/apply-firewall
+ExecStart=/usr/local/libexec/coop-gmail-vikunja/install-egress-firewall
 RemainAfterExit=yes
 User=root
 Group=root

@@ -4,9 +4,11 @@ Dieser Pfad installiert den bereits reviewten Slice-A-Worker als gehärteten Doc
 
 ## Sicherheitszustand nach Installation
 
-Installation und Reinstallation stoppen und deaktivieren den Timer, entfernen `armed`, setzen eine **Restore-Quarantäne** und schreiben eine bytegenaue Kill-Switch-Aktivierung. Sie aktivieren nichts. Secrets liegen ausschließlich in `/etc/coop-gmail-vikunja/runtime.env`, `root:root 0600`, außerhalb des Repositories. Der Installer übernimmt nur eine bereits vorhandene geschützte Datei und gibt deren Inhalt nie aus.
+Installation und Reinstallation stoppen und deaktivieren den Timer, entfernen `armed`, setzen eine **Restore-Quarantäne** und schreiben eine bytegenaue Kill-Switch-Aktivierung. Sie aktivieren nichts. Secrets liegen ausschließlich in `/etc/coop-gmail-vikunja/runtime.env`, `root:root 0600`, außerhalb des Repositories. Der Installer übernimmt nur eine bereits vorhandene geschützte Datei und gibt deren Inhalt nie aus. Der Dienst läuft als dedizierter Non-Login-Account `coop-gmail-vikunja`; systemd reicht die geschützten Dateien als `0400`-Credential-Kopien weiter (`LoadCredential=`), sodass der Dienst weder `/etc/coop-gmail-vikunja` lesen noch schreiben kann. Die Übergabe an den Container erfolgt über `--env-file` aus dem Credential-Verzeichnis, nie über `--env`-Argumente: `/proc/<pid>/cmdline` ist weltlesbar und enthält daher weder `DATABASE_URL` noch `VIKUNJA_TOKEN`.
 
-Der Container läuft als UID/GID 10001, read-only, ohne Capabilities, mit `no-new-privileges`, begrenzten PIDs/CPU/RAM und ohne veröffentlichte Ports. Das dedizierte Bridge-Netz darf in `DOCKER-USER` ausschließlich die beim Installieren angegebenen PostgreSQL- und Vikunja-IP/Ports erreichen; danach folgt DROP. Eine boot-persistente, gehärtete Firewall-Unit stellt diese Regeln vor jedem Worker-Start wieder her. `DATABASE_URL` und `VIKUNJA_URL` müssen explizite IP-Literale und Ports enthalten, die exakt diesem Firewall-Tupel entsprechen. DNS, Proxy, Gmail, Calendar und Discord sind nicht freigegeben. Hostname-Ziele und breite Netze werden abgewiesen.
+Der Worker-Container läuft als UID/GID 10001, read-only, ohne Capabilities, mit `no-new-privileges`, begrenzten PIDs/CPU/RAM und ohne veröffentlichte Ports. Der Host-Wrapper bleibt zusätzlich über `MemoryHigh=768M`, `MemoryMax=1G` und `TasksMax=64` begrenzt. Das dedizierte Bridge-Netz darf in `DOCKER-USER` ausschließlich die beim Installieren angegebenen PostgreSQL- und Vikunja-IP/Ports erreichen; danach folgt DROP. Eine boot-persistente, gehärtete Firewall-Unit stellt diese Regeln vor jedem Worker-Start wieder her. `DATABASE_URL` und `VIKUNJA_URL` müssen explizite IPv4-Literale und Ports enthalten, die exakt diesem Firewall-Tupel entsprechen. DNS, Proxy, Gmail, Calendar und Discord sind nicht freigegeben. Hostname-Ziele, Loopback, Link-Local und IPv6 werden abgewiesen.
+
+**Restrisiko:** Der Docker-Socket ist root-äquivalent; die Mitgliedschaft in der Gruppe `docker` ist damit keine echte Privilegienreduktion gegenüber einem Root-Wrapper. Sie verhindert dennoch direkte Schreibzugriffe auf root-eigene Dateien und Unit-Dateien durch den Wrapper-Prozess. Vollständige Abhilfe wäre rootless Docker oder ein Socket-Proxy und ist bewusst nicht Teil dieses Slices.
 
 ## Installieren
 
@@ -21,7 +23,7 @@ sudo infrastructure/gmail-vikunja-systemd/install \
   --vikunja-ip <exact-ip> --vikunja-port <https-port>
 ```
 
-Vorher müssen Image-ID, OCI-Revision und `/app/image-source-revision` denselben Merge-SHA tragen. Die Runtime-URL muss HTTPS mit explizitem Port sein. HTTP wird vom Worker abgewiesen.
+Vorher müssen Image-ID, OCI-Revision und `/app/image-source-revision` denselben Merge-SHA tragen. Die Runtime-URL muss HTTPS mit explizitem Port sein. HTTP wird vom Worker abgewiesen. Der Installer legt den Systemaccount `coop-gmail-vikunja` an, setzt eine vorhandene Gruppe `docker` voraus und startet den Dienst nicht. Solange `restore-quarantine` liegt, ist `live` blockiert; `health`, `baseline` und `shadow` bleiben als manuelle, sende- und mutationsfreie Läufe möglich.
 
 ## Baseline und zwei Shadows
 
