@@ -380,6 +380,7 @@ def process_revision(
             _save(session, revision, "REVIEW", "no_mutual_terms", {})
             return "REVIEW"
         link = session.get(ReviewedDomainTrack, route.track_key)
+        prior_field_baselines = dict(link.field_baselines) if link is not None else {}
         target = session.scalar(
             select(Coop).where(Coop.record_key == route.record_key).with_for_update()
         )
@@ -489,6 +490,8 @@ def process_revision(
                 },
                 "conflict_fields": conflicts,
                 "applied_fields": applied_fields,
+                "proposed_fields": {key: _encoded_value(value) for key, value in fields.items()},
+                "field_baselines": prior_field_baselines,
             },
         )
         return outcome

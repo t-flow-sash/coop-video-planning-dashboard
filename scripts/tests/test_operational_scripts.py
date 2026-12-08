@@ -25,6 +25,7 @@ class RestoreScriptTests(unittest.TestCase):
         "kustomization/coop-migration",
         "kustomization/coop-import",
         "kustomization/coop-semantic",
+        "kustomization/coop-gmail-vikunja",
         "kustomization/coop-apps",
         "kustomization/coop-ingress",
         "kustomization/coop-backup",
@@ -70,6 +71,8 @@ class RestoreScriptTests(unittest.TestCase):
                 "cronjob/gmail-import-bootstrap": False,
                 "cronjob/gmail-import-delta": False,
                 "cronjob/gmail-semantic-worker": False,
+                "cronjob/gmail-vikunja-writer": False,
+                "cronjob/gmail-vikunja-database-activate": False,
             }
             state_file.write_text(
                 json.dumps(
@@ -918,16 +921,21 @@ class RestoreScriptTests(unittest.TestCase):
             "gmail-import-bootstrap",
             "gmail-import-delta",
             "gmail-semantic-worker",
+            "gmail-vikunja-writer",
+            "gmail-vikunja-database-activate",
         ):
             self.assertTrue(state["suspended"].pop(f"cronjob/{cronjob}"))
         self.assertFalse(
             any(
                 suspended
                 for resource, suspended in state["suspended"].items()
-                if not resource.startswith("cronjob/") and resource != "kustomization/coop-semantic"
+                if not resource.startswith("cronjob/")
+                and resource
+                not in {"kustomization/coop-semantic", "kustomization/coop-gmail-vikunja"}
             )
         )
         self.assertTrue(state["suspended"]["kustomization/coop-semantic"])
+        self.assertTrue(state["suspended"]["kustomization/coop-gmail-vikunja"])
         self.assertEqual(state["replicas"], 2)
 
     def test_matching_generation_and_ready_with_stale_marker_does_not_resume_api(self) -> None:

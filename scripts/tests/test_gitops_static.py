@@ -250,6 +250,7 @@ class ImmutableImageTests(unittest.TestCase):
             "infrastructure/migration",
             "infrastructure/import",
             "infrastructure/semantic",
+            "infrastructure/gmail-vikunja",
             "infrastructure/apps",
             "infrastructure/ingress",
             "infrastructure/backup",
@@ -1244,7 +1245,8 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
         self.assertIn("coop_image_migration_test", workflow)
         self.assertIn('-e COLLECTOR_DATABASE_URL="$image_collector_url"', workflow)
         self.assertIn(
-            '-e SEMANTIC_DATABASE_URL="$image_semantic_url" coop-api:ci)', workflow
+            '-e GMAIL_VIKUNJA_DATABASE_URL="$image_gmail_vikunja_url" coop-api:ci)',
+            workflow,
         )
         self.assertIn(
             '"${image_run[@]}" python -m app.database_access provision', workflow
@@ -1266,8 +1268,17 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
             '"${image_run[@]}" python -m app.semantic_database_access provision',
             workflow,
         )
-        # The promoted image must actually ship the semantic runner and writer ACL.
+        self.assertIn(
+            '"${image_run[@]}" python -m app.gmail_vikunja_database_access provision',
+            workflow,
+        )
+        self.assertIn(
+            '"${image_run[@]}" python -m app.gmail_vikunja_database_access reconcile',
+            workflow,
+        )
+        # The promoted image must actually ship both constrained writers and ACLs.
         self.assertIn("import app.ingestion.gmail_semantic_queue", workflow)
+        self.assertIn("import app.gmail_vikunja_sync.worker", workflow)
         self.assertRegex(workflow, r"import app\.database_access(;|\b)")
         self.assertIn("SELECT version_num FROM alembic_version", workflow)
         self.assertIn('source == ("gmail-open-coops-v1", "GMAIL", True)', workflow)

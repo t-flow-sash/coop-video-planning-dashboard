@@ -86,6 +86,27 @@ spec:
     provider: sops
     secretRef: {name: sops-age}
 ---
+# Dormant Slice A. The absent exact Vikunja route/credential intentionally
+# blocks activation until a separate reviewed promotion.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: coop-gmail-vikunja
+  namespace: flux-system
+spec:
+  suspend: true
+  dependsOn: [{name: coop-semantic}]
+  interval: 10m
+  retryInterval: 1m
+  timeout: 10m
+  path: ./infrastructure/gmail-vikunja
+  prune: true
+  wait: true
+  sourceRef: {kind: GitRepository, name: coop-video-planning}
+  decryption:
+    provider: sops
+    secretRef: {name: sops-age}
+---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:

@@ -29,6 +29,8 @@ promotion_targets=(
   infrastructure/import/gmail-full-pilot-admission.yaml
   infrastructure/migration/migration-job.yaml
   infrastructure/semantic/semantic-cronjob.yaml
+  infrastructure/gmail-vikunja/kustomization.yaml
+  infrastructure/gmail-vikunja/writer-cronjob.yaml
 )
 transaction_dir="$(git rev-parse --git-path coop-image-promotion-transaction)"
 [[ "$transaction_dir" == /* ]] || transaction_dir="${ROOT}/${transaction_dir}"
@@ -191,9 +193,41 @@ if semantic_count != 1:
         f"infrastructure/semantic/semantic-cronjob.yaml, got {semantic_count}"
     )
 semantic.write_text(updated)
+
+writer_kustomization = staged("infrastructure/gmail-vikunja/kustomization.yaml")
+text = writer_kustomization.read_text()
+updated, writer_image_count = re.subn(
+    r"(?m)(    newTag: )[^\n]+(\n    digest: )[^\n]+",
+    rf"\g<1>{tag}\g<2>{api_digest}",
+    text,
+)
+if writer_image_count != 1:
+    raise SystemExit(f"expected one Gmail-Vikunja image entry, got {writer_image_count}")
+writer_kustomization.write_text(updated)
+
+writer = staged("infrastructure/gmail-vikunja/writer-cronjob.yaml")
+text = writer.read_text()
+updated, writer_count = re.subn(
+    r'(?m)^(\s+image: "?)127\.0\.0\.1:5000/coop-api:git-[0-9a-f]{12}@sha256:[0-9a-f]{64}("?)$',
+    lambda match: f"{match.group(1)}{promoted_api}{match.group(2)}",
+    text,
+)
+if writer_count != 1:
+    raise SystemExit(f"expected one Gmail-Vikunja worker image, got {writer_count}")
+updated, approved_revision_count = re.subn(
+    r'(?m)^(\s+- \{name: GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION, value: ")[0-9a-f]{40}("\}$)',
+    rf"\g<1>{git_sha}\g<2>",
+    updated,
+)
+if approved_revision_count != 1:
+    raise SystemExit(
+        "expected one Gmail-Vikunja approved source revision, "
+        f"got {approved_revision_count}"
+    )
+writer.write_text(updated)
 PY
 
-for dir in infrastructure/apps infrastructure/migration infrastructure/import infrastructure/semantic; do
+for dir in infrastructure/apps infrastructure/migration infrastructure/import infrastructure/semantic infrastructure/gmail-vikunja; do
   staged_dir="${transaction_dir}/staged/${dir}"
   if command -v kustomize >/dev/null; then
     kustomize build "$staged_dir" >/dev/null
