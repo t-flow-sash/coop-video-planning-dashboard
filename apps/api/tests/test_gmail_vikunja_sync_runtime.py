@@ -356,6 +356,16 @@ def test_uncertain_create_can_only_reconcile_an_exact_remote_payload() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
+        if request.url.path == "/api/v2/tasks/9":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 9,
+                    "project_id": 3,
+                    "title": "Exact",
+                    "description": description,
+                },
+            )
         return httpx.Response(
             200,
             json={
@@ -368,7 +378,16 @@ def test_uncertain_create_can_only_reconcile_an_exact_remote_payload() -> None:
 
     client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
 
-    assert client.reconcile_created_task(title="Exact", description=description) == 9
+    persisted: list[int] = []
+    assert (
+        client.reconcile_created_task(
+            title="Exact",
+            description=description,
+            persist_remote_id=persisted.append,
+        )
+        == 9
+    )
+    assert persisted == [9]
     with pytest.raises(ValueError, match="vikunja_task_write_uncertain"):
         client.reconcile_created_task(title="Different", description=description)
 

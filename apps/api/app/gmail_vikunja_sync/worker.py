@@ -328,7 +328,7 @@ def _persist_operation_remote_id(engine: Engine, stable_key: str, remote_id: int
         row = session.scalar(
             select(GmailVikunjaOperation).where(GmailVikunjaOperation.stable_key == stable_key)
         )
-        if row is None or row.status != "ATTEMPTING":
+        if row is None or row.status not in {"ATTEMPTING", "UNCERTAIN"}:
             raise ValueError("operation_claim_invalid")
         if row.remote_id is not None and row.remote_id != remote_id:
             raise ValueError("operation_remote_id_conflict")
@@ -362,7 +362,7 @@ def _revalidate_planned_event(
 
 
 def _reconcile_committed_operation(
-    operation: GmailVikunjaOperation, client: VikunjaIntakeClient
+    operation: GmailVikunjaOperation, client: VikunjaIntakeClient, engine: Engine
 ) -> None:
     if operation.payload_digest != _payload_digest(operation.payload):
         raise ValueError("operation_commitment_invalid")
@@ -372,6 +372,7 @@ def _reconcile_committed_operation(
             title=str(payload["title"]),
             description=str(payload["description"]),
             remote_id=operation.remote_id,
+            persist_remote_id=partial(_persist_operation_remote_id, engine, operation.stable_key),
         )
         return
     if operation.task_id is None:
@@ -404,7 +405,7 @@ def _reconcile_open_operations(engine: Engine, client: VikunjaIntakeClient) -> N
             )
         )
         for operation in operations:
-            _reconcile_committed_operation(operation, client)
+            _reconcile_committed_operation(operation, client, engine)
 
 
 def run_once(engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient) -> dict[str, Any]:
@@ -603,6 +604,9 @@ def _run_once_locked(
                             title=str(operation.payload["title"]),
                             description=str(operation.payload["description"]),
                             remote_id=staged.remote_id,
+                            persist_remote_id=partial(
+                                _persist_operation_remote_id, engine, operation.stable_key
+                            ),
                         )
                     else:
                         created_task_id = client.create_task(
@@ -660,6 +664,9 @@ def _run_once_locked(
                             title=str(operation.payload["title"]),
                             description=str(operation.payload["description"]),
                             remote_id=staged.remote_id,
+                            persist_remote_id=partial(
+                                _persist_operation_remote_id, engine, operation.stable_key
+                            ),
                         )
                     else:
                         deliverable_task_id = client.create_task(

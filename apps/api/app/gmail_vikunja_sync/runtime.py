@@ -370,7 +370,12 @@ class VikunjaIntakeClient:
         return identifier
 
     def reconcile_created_task(
-        self, *, title: str, description: str, remote_id: int | None = None
+        self,
+        *,
+        title: str,
+        description: str,
+        remote_id: int | None = None,
+        persist_remote_id: Callable[[int], None] | None = None,
     ) -> int:
         if remote_id is not None:
             task = self._get(f"/tasks/{remote_id}")
@@ -394,7 +399,10 @@ class VikunjaIntakeClient:
             or matches[0].get("description") != description
         ):
             raise ValueError("vikunja_task_write_uncertain")
-        return int(matches[0]["id"])
+        task_id = int(matches[0]["id"])
+        if persist_remote_id is not None:
+            persist_remote_id(task_id)
+        return self._attest_created_task_id(task_id, title, description)
 
     def reconcile_updated_task(self, task_id: int, *, title: str, description: str) -> str:
         task = self._get(f"/tasks/{task_id}")
