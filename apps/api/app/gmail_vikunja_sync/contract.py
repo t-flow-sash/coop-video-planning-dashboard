@@ -80,7 +80,7 @@ def _description(event: SemanticEvent) -> str:
     )
     return "\n".join(
         (
-            f"case_id: coop:gmail:{event.track_key}",
+            f"case_id: coop:gmail:{event.source_id}:{event.track_key}",
             f"record_key: {event.record_key}",
             f"gmail_thread_id: {event.thread_id}",
             f"muted: {str(event.muted).lower()}",
@@ -188,7 +188,7 @@ def build_plan(
             operations.append(
                 Operation(
                     "CREATE_TASK",
-                    f"case:{event.track_key}:create",
+                    f"case:{event.source_id}:{event.track_key}:create",
                     {
                         "title": event.title,
                         "description": _description(event),
@@ -201,7 +201,7 @@ def build_plan(
         operations.append(
             Operation(
                 "MARK_REVIEW",
-                f"case:{event.track_key}:review:{event.revision_id}",
+                f"case:{event.source_id}:{event.track_key}:review:{event.revision_id}",
                 {
                     "conflict_fields": conflicts,
                     "preserved_fields": {key: event.fields[key].local for key in conflicts},
@@ -226,7 +226,7 @@ def build_plan(
         operations.append(
             Operation(
                 "CREATE_MASTER",
-                f"case:{event.track_key}:master:create",
+                f"case:{event.source_id}:{event.track_key}:master:create",
                 {"title": event.title, "description": _description(event), "ha_parent": None},
             )
         )
@@ -234,13 +234,15 @@ def build_plan(
             operations.append(
                 Operation(
                     "CREATE_DELIVERABLE",
-                    f"case:{event.track_key}:deliverable:{deliverable}:create",
+                    f"case:{event.source_id}:{event.track_key}:deliverable:{deliverable}:create",
                     {
                         "title": deliverable,
                         "description": "\n".join(
                             (
-                                f"case_id: coop:gmail:{event.track_key}:deliverable:{deliverable}",
-                                f"master_case_id: coop:gmail:{event.track_key}",
+                                "case_id: "
+                                f"coop:gmail:{event.source_id}:{event.track_key}:"
+                                f"deliverable:{deliverable}",
+                                f"master_case_id: coop:gmail:{event.source_id}:{event.track_key}",
                                 f"record_key: {event.record_key}",
                                 "Draft: unsent; this intake worker has no outbound capability.",
                             )
@@ -253,7 +255,7 @@ def build_plan(
             operations.append(
                 Operation(
                     "LINK_DELIVERABLE",
-                    f"case:{event.track_key}:deliverable:{deliverable}:link",
+                    f"case:{event.source_id}:{event.track_key}:deliverable:{deliverable}:link",
                     {"deliverable_key": deliverable},
                 )
             )
@@ -262,7 +264,7 @@ def build_plan(
         operations.append(
             Operation(
                 "CREATE_TASK",
-                f"case:{event.track_key}:create",
+                f"case:{event.source_id}:{event.track_key}:create",
                 {
                     "title": event.title,
                     "description": _description(event),
@@ -276,7 +278,7 @@ def build_plan(
         operations.append(
             Operation(
                 "UPDATE_TASK",
-                f"case:{event.track_key}:update:{event.revision_id}",
+                f"case:{event.source_id}:{event.track_key}:update:{event.revision_id}",
                 {
                     "title": event.title,
                     "description": _description(event),

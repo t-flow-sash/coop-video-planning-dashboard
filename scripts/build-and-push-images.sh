@@ -214,6 +214,16 @@ updated, writer_count = re.subn(
 )
 if writer_count != 1:
     raise SystemExit(f"expected one Gmail-Vikunja worker image, got {writer_count}")
+updated, approved_revision_count = re.subn(
+    r'(?m)^(\s+- \{name: GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION, value: ")[0-9a-f]{40}("\}$)',
+    rf"\g<1>{git_sha}\g<2>",
+    updated,
+)
+if approved_revision_count != 1:
+    raise SystemExit(
+        "expected one Gmail-Vikunja approved source revision, "
+        f"got {approved_revision_count}"
+    )
 writer.write_text(updated)
 PY
 

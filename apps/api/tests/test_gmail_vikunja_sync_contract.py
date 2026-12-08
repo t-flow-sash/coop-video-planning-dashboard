@@ -80,11 +80,29 @@ def test_shadow_produces_the_same_candidate_without_writes() -> None:
     assert shadow.disposition == "SHADOW_CREATE"
 
 
+def test_stable_case_identity_binds_the_ingestion_source() -> None:
+    first = build_plan(_event(), mode=SyncMode.LIVE, existing=None)
+    second = build_plan(
+        _event(source_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+        mode=SyncMode.LIVE,
+        existing=None,
+    )
+
+    assert first.operations[0].stable_key != second.operations[0].stable_key
+    assert _event().source_id in first.operations[0].stable_key
+    assert f"case_id: coop:gmail:{_event().source_id}:track.safe-1" in str(
+        first.operations[0].payload["description"]
+    )
+
+
 def test_new_single_case_creates_one_task_and_one_inbound_event() -> None:
     plan = build_plan(_event(), mode=SyncMode.LIVE, existing=None)
 
     assert [operation.kind for operation in plan.operations] == ["CREATE_TASK", "APPEND_IN"]
-    assert plan.operations[0].stable_key == "case:track.safe-1:create"
+    assert (
+        plan.operations[0].stable_key
+        == "case:11111111-1111-1111-1111-111111111111:track.safe-1:create"
+    )
     assert plan.operations[1].stable_key == event_key(
         "11111111-1111-1111-1111-111111111111", "gmail-message-1"
     )

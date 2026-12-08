@@ -44,6 +44,7 @@ spec:
                 - {name: GMAIL_VIKUNJA_MODE, value: "shadow"}
                 - {name: GMAIL_VIKUNJA_ARMED, value: "false"}
                 - {name: GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION, value: "0000000000000000000000000000000000000000"}
+                - {name: GMAIL_VIKUNJA_SOURCE_ID, value: "00000000-0000-0000-0000-000000000000"}
                 - {name: VIKUNJA_PROJECT_ID, value: "3"}
                 - {name: VIKUNJA_VIEW_ID, value: "16"}
                 - {name: VIKUNJA_DEFAULT_BUCKET_ID, value: "17"}

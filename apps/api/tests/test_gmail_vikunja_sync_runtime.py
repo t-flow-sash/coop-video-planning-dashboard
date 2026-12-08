@@ -35,6 +35,7 @@ def _config(**overrides: object) -> RuntimeConfig:
         "default_bucket_id": 17,
         "review_label_id": 9,
         "instance_key": "production",
+        "source_id": "11111111-1111-1111-1111-111111111111",
         "source_revision": "1" * 40,
         "approved_source_revision": "1" * 40,
     }
@@ -51,6 +52,11 @@ def test_preflight_rejects_live_unarmed_before_database_or_provider() -> None:
 def test_runtime_requires_exact_approved_source_revision() -> None:
     with pytest.raises(ValueError, match="source_revision_invalid"):
         _config(approved_source_revision="2" * 40).validate()
+
+
+def test_runtime_requires_one_exact_ingestion_source() -> None:
+    with pytest.raises(ValueError, match="source_id_invalid"):
+        _config(source_id="latest").validate()
 
 
 def test_config_rejects_unpinned_url_human_actor_and_unknown_mode() -> None:

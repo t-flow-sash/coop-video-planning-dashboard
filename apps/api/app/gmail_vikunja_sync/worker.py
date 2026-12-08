@@ -163,6 +163,7 @@ def _config_from_env() -> RuntimeConfig:
         default_bucket_id=int(os.environ.get("VIKUNJA_DEFAULT_BUCKET_ID", "0")),
         review_label_id=int(os.environ.get("VIKUNJA_REVIEW_LABEL_ID", "0")),
         instance_key=os.environ.get("VIKUNJA_INSTANCE_KEY", ""),
+        source_id=os.environ.get("GMAIL_VIKUNJA_SOURCE_ID", ""),
         source_revision=os.environ.get("GMAIL_VIKUNJA_SOURCE_REVISION", ""),
         approved_source_revision=os.environ.get("GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION", ""),
     )
@@ -283,6 +284,11 @@ def _mark_operation_local(
     row.task_id = task_id
 
 
+def initial_checkpoint_mode(requested: SyncMode) -> SyncMode:
+    del requested
+    return SyncMode.BASELINE
+
+
 def run_once(engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient) -> dict[str, Any]:
     with engine.connect() as lock_connection:
         lock_connection.execute(
@@ -301,12 +307,13 @@ def _run_once_locked(
 ) -> dict[str, Any]:
     mode = SyncMode(config.mode)
     with Session(engine) as session, session.begin():
-        source_id = session.scalar(
+        source_id = UUID(config.source_id)
+        source_exists = session.scalar(
             select(SemanticMessageState.source_id)
-            .order_by(SemanticMessageState.updated_at.desc())
+            .where(SemanticMessageState.source_id == source_id)
             .limit(1)
         )
-        if source_id is None:
+        if source_exists is None:
             return {"processed": 0, "created": 0, "updated": 0, "review": 0}
         checkpoint = session.get(GmailVikunjaSyncCheckpoint, source_id)
         if checkpoint is None:
@@ -318,7 +325,7 @@ def _run_once_locked(
             ).first()
             checkpoint = GmailVikunjaSyncCheckpoint(
                 source_id=source_id,
-                mode=mode.value,
+                mode=initial_checkpoint_mode(mode).value,
                 baseline_revision_id=latest[0] if latest else None,
                 baseline_observed_at=latest[1] if latest else None,
             )
@@ -365,7 +372,7 @@ def _run_once_locked(
                 )
             )
             replay_full_create = any(
-                row.stable_key.startswith(f"case:{route.track_key}:")
+                row.stable_key.startswith(f"case:{source_id}:{route.track_key}:")
                 and row.kind
                 in {"CREATE_TASK", "CREATE_MASTER", "CREATE_DELIVERABLE", "LINK_DELIVERABLE"}
                 for row in open_operations

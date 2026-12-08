@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 import pytest
 
 from app.gmail_vikunja_sync.contract import SyncMode, build_plan
-from app.gmail_vikunja_sync.worker import operation_dispatch_allowed, semantic_event_from_rows
+from app.gmail_vikunja_sync.worker import (
+    initial_checkpoint_mode,
+    operation_dispatch_allowed,
+    semantic_event_from_rows,
+)
 from app.models import Coop, SemanticMessageState, SemanticTrackRoute, SourceRecordRevision
 
 pytestmark = pytest.mark.no_db
@@ -115,6 +119,11 @@ def test_uncertain_operation_is_never_dispatched_again() -> None:
     assert operation_dispatch_allowed("UNCERTAIN") is False
     assert operation_dispatch_allowed("ATTEMPTING") is False
     assert operation_dispatch_allowed("APPLIED") is False
+
+
+def test_first_run_is_always_no_catch_up_baseline() -> None:
+    assert initial_checkpoint_mode(SyncMode.LIVE) is SyncMode.BASELINE
+    assert initial_checkpoint_mode(SyncMode.SHADOW) is SyncMode.BASELINE
 
 
 def test_changed_route_or_followup_is_rejected_at_writer_handoff() -> None:

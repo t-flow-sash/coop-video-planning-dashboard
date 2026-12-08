@@ -120,6 +120,9 @@ class GmailVikunjaGitOpsTests(unittest.TestCase):
         self.assertIn("infrastructure/gmail-vikunja", render_loop.group(1))
         promotion = (ROOT / "scripts/build-and-push-images.sh").read_text()
         self.assertIn("infrastructure/gmail-vikunja/writer-cronjob.yaml", promotion)
+        self.assertIn("GMAIL_VIKUNJA_APPROVED_SOURCE_REVISION", promotion)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("assert len(jobs) == 2", workflow)
 
 
 if __name__ == "__main__":

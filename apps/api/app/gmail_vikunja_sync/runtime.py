@@ -12,6 +12,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, cast
+from uuid import UUID
 
 import httpx
 
@@ -44,6 +45,7 @@ class RuntimeConfig:
     default_bucket_id: int
     review_label_id: int
     instance_key: str
+    source_id: str
     source_revision: str
     approved_source_revision: str
 
@@ -75,6 +77,11 @@ class RuntimeConfig:
             raise ValueError("configuration_invalid")
         if self.bot_user_id != 2:
             raise ValueError("bot_identity_invalid")
+        try:
+            if str(UUID(self.source_id)) != self.source_id:
+                raise ValueError
+        except ValueError as error:
+            raise ValueError("source_id_invalid") from error
         if (
             not re.fullmatch(r"[0-9a-f]{40}", self.source_revision)
             or not re.fullmatch(r"[0-9a-f]{40}", self.approved_source_revision)

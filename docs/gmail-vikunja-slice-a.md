@@ -4,11 +4,11 @@
 
 Slice A übernimmt ausschließlich bereits persistierte Gmail-Evidence und die deterministischen semantischen Entscheidungen `CREATED`, `UPDATED`, `UNCHANGED` und `REVIEW` in Vikunja. Der Worker besitzt keinen Gmail-, Calendar-, Discord-, Hermes-, Draft- oder Send-Client. `SENT`- und `DRAFT`-Nachrichten werden verworfen; nur echte `IN`-Events dürfen in `gmail_vikunja_event` persistiert werden.
 
-Vikunja ist Ziel und Read-back-Oberfläche, Gmail bleibt Kommunikations-SoT. Die technische Quelle ist der bestehende Gmail-Collector plus semantischer Worker. Eine Route wird nur aus `semantic_track_route` übernommen; Name, Betreff, Senderdomain oder Ähnlichkeit erzeugen keine Identität.
+Vikunja ist Ziel und Read-back-Oberfläche, Gmail bleibt Kommunikations-SoT. Die technische Quelle ist der bestehende Gmail-Collector plus semantischer Worker. Genau eine vorab attestierte `GMAIL_VIKUNJA_SOURCE_ID` wird verarbeitet; eine dynamische Auswahl der zuletzt aktiven Quelle ist verboten. Eine Route wird nur aus `semantic_track_route` übernommen; Name, Betreff, Senderdomain oder Ähnlichkeit erzeugen keine Identität.
 
 ## Staging
 
-1. `baseline`: legt bei der ersten Ausführung den höchsten vorhandenen Revision-Watermark ab. Bestehende Gmail-Ereignisse erzeugen weder Tasks noch Kommentare.
+1. `baseline`: legt bei der ersten Ausführung für die gepinnte Source-ID den höchsten vorhandenen Revision-Watermark ab. Auch wenn die erste angeforderte Betriebsart irrtümlich `shadow` oder `live` lautet, wird ausschließlich diese Baseline angelegt. Bestehende Gmail-Ereignisse erzeugen weder Tasks noch Kommentare.
 2. `shadow`: verarbeitet nur Revisionen nach der Baseline, erzeugt deterministische Kandidaten-Digests, aber keine externen Writes.
 3. Zwei aufeinanderfolgende identische Shadows müssen dieselben Kandidaten-Digests und Zähler ergeben.
 4. `live`: ist nur mit `GMAIL_VIKUNJA_ARMED=true`, exakter Bot-/URL-Pin-Prüfung, sieben kanonischen Buckets und einer expliziten produktiven Aktivierung zulässig.
@@ -17,7 +17,7 @@ Die erste produktive Ausführung darf nur nach erfolgreichem Exact-SHA-Review, g
 
 ## CREATE / UPDATE / REVIEW
 
-- `CREATE`: ein stabiler `track_key` erzeugt genau eine `gmail_vikunja_case_binding` und genau einen Vikunja-Task. `case_id`, `record_key` und Gmail-Thread-ID stehen als technische Marker in der Beschreibung.
+- `CREATE`: die Kombination aus gepinnter Source-ID und stabilem `track_key` erzeugt genau eine `gmail_vikunja_case_binding` und genau einen Vikunja-Task. Source-ID, `case_id`, `record_key` und Gmail-Thread-ID stehen in stabiler technischer Provenienz; Operationsschlüssel sind ebenfalls source-gebunden.
 - `UPDATE`: aktualisiert ausschließlich die gebundene Task-ID. Vor dem Write muss der aktuelle Task-Snapshot dem letzten Read-back-Hash entsprechen; lokale Divergenz wird nicht überschrieben.
 - `REVIEW`: Feldkonflikte bewahren lokale Werte. Mehrdeutige Route, unbekannte Topologie, fehlende Evidence oder unsicherer API-Write stoppen fail-closed.
 - Ein Gmail-Event wird projektweit durch `gmail:<source-id>:<message-id>` dedupliziert. Kommentare werden vollständig paginiert gelesen. Nach unklarer Write-Antwort erfolgt zuerst Reconciliation, niemals ein blinder Retry.

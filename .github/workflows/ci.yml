@@ -261,10 +261,14 @@ jobs:
           import sys, yaml
           docs = [doc for doc in yaml.safe_load_all(open(sys.argv[1])) if doc]
           jobs = [doc for doc in docs if doc.get("kind") == "CronJob"]
-          assert len(jobs) == 1 and jobs[0]["spec"].get("suspend") is True
-          env = {item["name"]: item for item in jobs[0]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert len(jobs) == 2
+          by_name = {job["metadata"]["name"]: job for job in jobs}
+          assert set(by_name) == {"gmail-vikunja-writer", "gmail-vikunja-database-activate"}
+          assert all(job["spec"].get("suspend") is True for job in jobs)
+          env = {item["name"]: item for item in by_name["gmail-vikunja-writer"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]}
           assert env["GMAIL_VIKUNJA_MODE"]["value"] == "shadow"
           assert env["GMAIL_VIKUNJA_ARMED"]["value"] == "false"
+          assert env["GMAIL_VIKUNJA_SOURCE_ID"]["value"] == "00000000-0000-0000-0000-000000000000"
           ' "$output"
             fi
             if [[ "$dir" == infrastructure/semantic ]]; then
