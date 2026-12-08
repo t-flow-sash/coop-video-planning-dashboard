@@ -187,6 +187,37 @@ def test_create_task_rejects_partial_description_readback() -> None:
         )
 
 
+def test_create_persists_remote_id_before_failed_readback() -> None:
+    persisted: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v2/projects/3/tasks":
+            return httpx.Response(200, json={"items": [], "total": 0, "total_pages": 1})
+        if request.method == "POST":
+            return httpx.Response(
+                201,
+                json={
+                    "id": 55,
+                    "project_id": 3,
+                    "title": "Reviewed cooperation",
+                    "description": "case_id: coop:gmail:track.safe-1",
+                },
+            )
+        if request.url.path == "/api/v2/tasks/55":
+            return httpx.Response(503)
+        raise AssertionError(request.url)
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ValueError):
+        client.create_task(
+            stable_key="case:track.safe-1:create",
+            title="Reviewed cooperation",
+            description="case_id: coop:gmail:track.safe-1",
+            persist_remote_id=persisted.append,
+        )
+    assert persisted == [55]
+
+
 def test_ambiguous_create_response_reconciles_before_retry() -> None:
     task = {
         "id": 55,
@@ -355,7 +386,7 @@ def test_append_in_comment_deduplicates_all_pages_and_reads_back() -> None:
             return httpx.Response(
                 200,
                 json={
-                    "items": [{"id": 2, "comment": "Event-Key: gmail:source:message"}],
+                    "items": [{"id": 2, "comment": "[IN]\nEvent-Key: gmail:source:message"}],
                     "total": 2,
                     "total_pages": 2,
                 },
@@ -373,6 +404,31 @@ def test_append_in_comment_deduplicates_all_pages_and_reads_back() -> None:
 
     assert comment_id == 2
     assert posts == 0
+
+
+def test_append_in_comment_rejects_same_key_with_different_payload() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": 2,
+                        "comment": "manipulated\nEvent-Key: gmail:source:message",
+                    }
+                ],
+                "total": 1,
+                "total_pages": 1,
+            },
+        )
+
+    client = VikunjaIntakeClient(_config(), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ValueError, match="event_readback_failed"):
+        client.append_in_comment(
+            55,
+            "[IN]\nEvent-Key: gmail:source:message",
+            "gmail:source:message",
+        )
 
 
 def test_client_exposes_no_outbound_gmail_calendar_or_discord_method() -> None:

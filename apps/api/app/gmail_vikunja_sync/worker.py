@@ -11,6 +11,7 @@ import json
 import os
 import sys
 from dataclasses import replace
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -322,6 +323,33 @@ def operation_dispatch_identity_gate(client: VikunjaIntakeClient) -> None:
     client.attest()
 
 
+def _persist_operation_remote_id(engine: Engine, stable_key: str, remote_id: int) -> None:
+    with Session(engine) as session, session.begin():
+        row = session.scalar(
+            select(GmailVikunjaOperation).where(GmailVikunjaOperation.stable_key == stable_key)
+        )
+        if row is None or row.status != "ATTEMPTING":
+            raise ValueError("operation_claim_invalid")
+        if row.remote_id is not None and row.remote_id != remote_id:
+            raise ValueError("operation_remote_id_conflict")
+        row.remote_id = remote_id
+
+
+def _revalidate_planned_event(session: Session, event: SemanticEvent) -> None:
+    revision_id = UUID(event.revision_id)
+    state = session.get(SemanticMessageState, revision_id)
+    revision = session.get(SourceRecordRevision, revision_id)
+    if state is None or revision is None:
+        raise ValueError("writer_handoff_changed")
+    resolved = _resolve(session, state, revision)
+    if resolved is None:
+        raise ValueError("writer_handoff_changed")
+    route, coop = resolved
+    current = semantic_event_from_rows(state, revision, route, coop)
+    if current != event:
+        raise ValueError("writer_handoff_changed")
+
+
 def run_once(engine: Engine, config: RuntimeConfig, client: VikunjaIntakeClient) -> dict[str, Any]:
     with engine.connect() as lock_connection:
         lock_connection.execute(
@@ -459,7 +487,6 @@ def _run_once_locked(
         master_binding_id = binding.id if binding else None
         deliverable_task_ids: dict[str, int] = {}
         for operation in plan.operations:
-            operation_dispatch_identity_gate(client)
             with Session(engine) as session, session.begin():
                 staged = session.scalar(
                     select(GmailVikunjaOperation).where(
@@ -485,6 +512,8 @@ def _run_once_locked(
                 if not operation_dispatch_allowed(staged.status) and not reconcile_only:
                     raise ValueError("operation_requires_reconciliation")
                 if not reconcile_only:
+                    operation_dispatch_identity_gate(client)
+                    _revalidate_planned_event(session, event)
                     staged.status = "ATTEMPTING"
                     staged.attempts += 1
             operation_result_task_id = task_id
@@ -495,12 +524,16 @@ def _run_once_locked(
                         created_task_id = client.reconcile_created_task(
                             title=str(operation.payload["title"]),
                             description=str(operation.payload["description"]),
+                            remote_id=staged.remote_id,
                         )
                     else:
                         created_task_id = client.create_task(
                             stable_key=operation.stable_key,
                             title=str(operation.payload["title"]),
                             description=str(operation.payload["description"]),
+                            persist_remote_id=partial(
+                                _persist_operation_remote_id, engine, operation.stable_key
+                            ),
                         )
                     task_id = created_task_id
                     operation_result_task_id = created_task_id
@@ -548,12 +581,16 @@ def _run_once_locked(
                         deliverable_task_id = client.reconcile_created_task(
                             title=str(operation.payload["title"]),
                             description=str(operation.payload["description"]),
+                            remote_id=staged.remote_id,
                         )
                     else:
                         deliverable_task_id = client.create_task(
                             stable_key=operation.stable_key,
                             title=str(operation.payload["title"]),
                             description=str(operation.payload["description"]),
+                            persist_remote_id=partial(
+                                _persist_operation_remote_id, engine, operation.stable_key
+                            ),
                         )
                     snapshot = hashlib.sha256(
                         f"{operation.payload['title']}\x1f{operation.payload['description']}".encode()

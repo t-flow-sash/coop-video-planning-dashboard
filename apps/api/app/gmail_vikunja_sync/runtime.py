@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import re
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
@@ -206,7 +207,14 @@ class VikunjaIntakeClient:
             and marker in task["description"].splitlines()
         ]
 
-    def create_task(self, *, stable_key: str, title: str, description: str) -> int:
+    def create_task(
+        self,
+        *,
+        stable_key: str,
+        title: str,
+        description: str,
+        persist_remote_id: Callable[[int], None] | None = None,
+    ) -> int:
         del stable_key  # persisted by the local operation ledger, never trusted remotely
         marker = next(
             (line for line in description.splitlines() if line.startswith("case_id: ")), ""
@@ -247,6 +255,8 @@ class VikunjaIntakeClient:
         if not isinstance(created, dict) or not isinstance(created.get("id"), int):
             raise ValueError("vikunja_task_write_uncertain")
         task_id = int(created["id"])
+        if persist_remote_id is not None:
+            persist_remote_id(task_id)
         readback = self._get(f"/tasks/{task_id}")
         if (
             not isinstance(readback, dict)
@@ -313,7 +323,7 @@ class VikunjaIntakeClient:
             raise ValueError("event_key_duplicate")
         if matches:
             identifier = matches[0].get("id")
-            if not isinstance(identifier, int):
+            if not isinstance(identifier, int) or matches[0].get("comment") != comment:
                 raise ValueError("event_readback_failed")
             return identifier
         try:
@@ -331,26 +341,39 @@ class VikunjaIntakeClient:
                 for item in self._items(f"/tasks/{task_id}/comments")
                 if f"Event-Key: {key}" in str(item.get("comment", "")).splitlines()
             ]
-            if len(retry_matches) != 1 or not isinstance(retry_matches[0].get("id"), int):
+            if (
+                len(retry_matches) != 1
+                or not isinstance(retry_matches[0].get("id"), int)
+                or retry_matches[0].get("comment") != comment
+            ):
                 raise ValueError("vikunja_comment_write_uncertain")
             return int(retry_matches[0]["id"])
         identifier = created.get("id")
-        if (
-            not isinstance(identifier, int)
-            or f"Event-Key: {key}" not in str(created.get("comment", "")).splitlines()
-        ):
+        if not isinstance(identifier, int) or created.get("comment") != comment:
             raise ValueError("vikunja_comment_write_uncertain")
         readback = [
             item
             for item in self._items(f"/tasks/{task_id}/comments")
-            if item.get("id") == identifier
-            and f"Event-Key: {key}" in str(item.get("comment", "")).splitlines()
+            if item.get("id") == identifier and item.get("comment") == comment
         ]
         if len(readback) != 1:
             raise ValueError("event_readback_failed")
         return identifier
 
-    def reconcile_created_task(self, *, title: str, description: str) -> int:
+    def reconcile_created_task(
+        self, *, title: str, description: str, remote_id: int | None = None
+    ) -> int:
+        if remote_id is not None:
+            task = self._get(f"/tasks/{remote_id}")
+            if (
+                not isinstance(task, dict)
+                or task.get("id") != remote_id
+                or task.get("project_id") != self._config.project_id
+                or task.get("title") != title
+                or task.get("description") != description
+            ):
+                raise ValueError("vikunja_task_write_uncertain")
+            return remote_id
         marker = next(
             (line for line in description.splitlines() if line.startswith("case_id: ")), ""
         )
