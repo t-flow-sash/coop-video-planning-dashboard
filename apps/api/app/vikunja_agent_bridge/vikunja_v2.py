@@ -175,3 +175,44 @@ class VikunjaV2Client:
             if self.task_bucket(task_id) == bucket_id:
                 return
             raise VikunjaError("vikunja_bucket_uncertain")
+
+    def list_project_tasks(self, project_id: int) -> list[dict[str, object]]:
+        status, payload = self._http.request(
+            "GET",
+            f"{self.base_url}/api/v2/projects/{project_id}/tasks?per_page=100",
+            headers=self._headers(),
+        )
+        items = payload.get("items")
+        if status != 200 or not isinstance(items, list):
+            raise VikunjaError("vikunja_read_failed")
+        return [item for item in items if isinstance(item, dict)]
+
+    def find_video(self, title: str, *, project_id: int = 2) -> dict[str, object] | str | None:
+        needle = title.casefold()
+        matches = [
+            task
+            for task in self.list_project_tasks(project_id)
+            if needle and needle in str(task.get("title", "")).casefold()
+        ]
+        if len(matches) > 1:
+            return "ambiguous"
+        return matches[0] if matches else None
+
+    def create_video(self, title: str, due: str, *, project_id: int = 2) -> dict[str, object]:
+        status, payload = self._http.request(
+            "POST",
+            f"{self.base_url}/api/v2/projects/{project_id}/tasks",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            body=json.dumps({"title": title, "due_date": due, "hex_color": "009e73"}).encode(),
+        )
+        if status not in {200, 201} or not isinstance(payload.get("id"), int):
+            raise VikunjaError("video_create_failed")
+        return payload
+
+    def current_user(self) -> dict[str, object]:
+        status, payload = self._http.request(
+            "GET", f"{self.base_url}/api/v2/user", headers=self._headers()
+        )
+        if status != 200 or not isinstance(payload.get("id"), int):
+            raise VikunjaError("vikunja_identity_failed")
+        return payload

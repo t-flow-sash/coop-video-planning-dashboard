@@ -126,10 +126,18 @@ class LiveVikunja:
             return None
 
     def find_video(self, title: str) -> dict[str, object] | None:
-        return None
+        assert self.client is not None
+        found = self.client.find_video(title)  # type: ignore[attr-defined]
+        if found == "ambiguous":
+            raise ValueError("video_match_ambiguous")
+        return found if isinstance(found, dict) else None
 
     def create_video(self, title: str, due: str) -> dict[str, object]:
-        raise ValueError("video_create_requires_gateway")
+        assert self.client is not None
+        created = self.client.create_video(title, due)  # type: ignore[attr-defined]
+        if not isinstance(created, dict):
+            raise ValueError("video_create_failed")
+        return created
 
     def relate(self, parent_id: int, child_id: int) -> None:
         return None

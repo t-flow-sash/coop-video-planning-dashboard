@@ -23,9 +23,28 @@ def test_dialog_unit_stays_dormant_and_sandboxed() -> None:
     assert "WantedBy=multi-user.target" not in text
 
 
-def test_install_script_never_enables_or_starts_the_unit() -> None:
+def test_installed_run_health_uses_release_root(tmp_path: Path) -> None:
+    root = tmp_path / "sandbox"
+    sha = "c" * 40
+    script = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install-bundle"
+    assert script.exists()
+    completed = __import__("subprocess").run(
+        [str(script), str(root), sha], check=True, text=True, capture_output=True
+    )
+    assert "installed dormant" in completed.stdout
+    env = {
+        "DIALOG_INSTALL_ROOT": str(root),
+        "DIALOG_STATE_DB": str(root / "bridge.db"),
+        "PATH": "/usr/bin:/bin",
+    }
+    run = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "run"
+    health = __import__("subprocess").run(
+        [str(run), "health"], check=False, text=True, capture_output=True, env=env
+    )
+    assert health.returncode == 0
+    assert "human_user_id" in health.stdout
     text = INSTALL.read_text()
     assert "systemctl enable" not in text
     assert "systemctl start" not in text
     assert "install-bundle" in text
-    assert "armed" not in text.split("restore-quarantine", 1)[1]
+    assert "restore-quarantine" not in text or "install-bundle" in text

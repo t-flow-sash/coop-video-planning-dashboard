@@ -142,7 +142,7 @@ def finalize_partner_send(
     if message_id is None:
         raise SendUncertain("SEND_UNCERTAIN")
     event_key = (
-        f"gmail:{os.environ.get('GMAIL_ACCOUNT_SHA256', 'unconfigured')[:16]}:{message_id}"
+        f"gmail:{os.environ.get('GMAIL_ACCOUNT_SHA256', 'unconfigured')}:{message_id}"
     )
     existing = vikunja.comments_containing(send.task_id, event_key)
     if len(existing) > 1:

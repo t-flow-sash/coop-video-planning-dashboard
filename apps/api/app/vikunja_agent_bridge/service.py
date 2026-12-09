@@ -84,9 +84,13 @@ def actor_pins() -> tuple[int, int]:
     return human, bot
 
 
-def health(database: Path) -> dict[str, object]:
+def health(database: Path, *, identity: dict[str, object] | None = None) -> dict[str, object]:
     seen = migrate(database)
     human, bot = actor_pins()
+    if identity is not None and identity.get("id") != bot:
+        raise ValueError("bot_identity_mismatch")
+    if os.environ.get("DIALOG_REQUIRE_IDENTITY") == "1" and identity is None:
+        raise ValueError("bot_identity_missing")
     return {
         "outcome": "ok",
         "command": "health",
@@ -104,7 +108,17 @@ def dispatch(argv: list[str]) -> str:
     command = argv[0] if argv else "health"
     database = Path(os.environ["DIALOG_STATE_DB"])
     if command == "health":
-        return json.dumps(health(database))
+        identity = None
+        if os.environ.get("DIALOG_REQUIRE_IDENTITY") == "1":
+            from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
+
+            identity = VikunjaV2Client(
+                os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"),
+                os.environ["VIKUNJA_TOKEN"],
+                project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
+                view_id=int(os.environ.get("VIKUNJA_VIEW_ID", "16")),
+            ).current_user()
+        return json.dumps(health(database, identity=identity))
     if command == "shadow":
         migrate(database)
         return json.dumps({"outcome": "shadow", "submitted": 0, "command": "shadow"})

@@ -2,8 +2,13 @@
 # Run one dialog command from the pinned installed release. Never prints credentials.
 set -eu
 command=${1:-health}
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-sha=$(cat "$root/etc/coop-vikunja-dialog/source-sha")
-export PYTHONPATH="$root/opt/coop-vikunja-dialog/releases/$sha/apps/api${PYTHONPATH:+:$PYTHONPATH}"
+prefix=${DIALOG_INSTALL_ROOT:-}
+sha_file="${prefix}/etc/coop-vikunja-dialog/source-sha"
+if [ ! -f "$sha_file" ]; then
+  echo "source-sha not found" >&2
+  exit 1
+fi
+sha=$(tr -d '[:space:]' < "$sha_file")
+export PYTHONPATH="${prefix}/opt/coop-vikunja-dialog/releases/${sha}/apps/api${PYTHONPATH:+:$PYTHONPATH}"
 export DIALOG_SOURCE_SHA="$sha"
 exec python3 -m app.vikunja_agent_bridge.service "$command"
