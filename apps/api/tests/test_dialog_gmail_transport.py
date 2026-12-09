@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+from email import message_from_bytes
+
+import pytest
+
+from app.vikunja_agent_bridge.gmail_transport import GmailSendError, HttpGmailTransport
+
+pytestmark = pytest.mark.no_db
+
+
+class FakeHttp:
+    def __init__(self, routes: dict[tuple[str, str], tuple[int, dict[str, object]]]) -> None:
+        self.routes = routes
+        self.calls: list[tuple[str, str, bytes | None]] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        self.calls.append((method, url, body))
+        key = next(
+            (
+                item
+                for item in self.routes
+                if item[0] == method and (item[1] in url)
+            ),
+            None,
+        )
+        if key is None:
+            return 404, {}
+        return self.routes[key]
+
+
+def _token(tmp_path) -> str:
+    path = tmp_path / "token.json"
+    path.write_text(
+        json.dumps(
+            {
+                "client_id": "client",
+                "client_secret": "secret-value",
+                "refresh_token": "refresh-value",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _sent(
+    message_id: str = "msg-1", *, recipient: str = "partner@example.test"
+) -> dict[str, object]:
+    raw = (
+        b"To: partner@example.test\r\n"
+        b"Subject: Re: Kooperation\r\n"
+        b"In-Reply-To: <in-1@mail>\r\n"
+        b"References: <in-1@mail>\r\n"
+        b"X-TFlow-Draft-ID: draft-1\r\n"
+        b"X-TFlow-Approval-ID: approval-1\r\n"
+        b"\r\n"
+        b"Hallo\r\n"
+    )
+    if recipient != "partner@example.test":
+        raw = raw.replace(b"partner@example.test", recipient.encode())
+    return {
+        "id": message_id,
+        "threadId": "thread-1",
+        "labelIds": ["SENT"],
+        "payload": {
+            "headers": [
+                {"name": "To", "value": recipient},
+                {"name": "Subject", "value": "Re: Kooperation"},
+                {"name": "X-TFlow-Draft-ID", "value": "draft-1"},
+                {"name": "X-TFlow-Approval-ID", "value": "approval-1"},
+            ],
+            "body": {"data": base64.urlsafe_b64encode(b"Hallo").decode()},
+        },
+        "raw": base64.urlsafe_b64encode(raw).decode(),
+    }
+
+
+def test_send_uses_thread_reply_headers_and_verifies_sent(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (200, {"messages": []}),
+            ("POST", "/messages/send"): (200, {"id": "msg-1", "threadId": "thread-1"}),
+            ("GET", "/messages/msg-1"): (200, _sent()),
+        }
+    )
+    transport = HttpGmailTransport(http=http)
+
+    message_id = transport.send_reply(
+        thread_id="thread-1",
+        recipient="partner@example.test",
+        subject="Re: Kooperation",
+        body="Hallo",
+        in_reply_to="<in-1@mail>",
+        references="<in-1@mail>",
+        draft_id="draft-1",
+        approval_id="approval-1",
+    )
+
+    assert message_id == "msg-1"
+    send = next(
+        call for call in http.calls if call[0] == "POST" and call[1].endswith("/messages/send")
+    )
+    raw = json.loads(send[2] or b"{}")
+    decoded = message_from_bytes(base64.urlsafe_b64decode(raw["raw"] + "=="))
+    assert raw["threadId"] == "thread-1"
+    assert decoded["To"] == "partner@example.test"
+    assert decoded["X-TFlow-Draft-ID"] == "draft-1"
+    assert transport.readback("msg-1").verified is True
+
+
+def test_timeout_without_evidence_is_uncertain_and_not_retried(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+
+    class TimingOut(FakeHttp):
+        def request(self, method, url, *, headers=None, body=None):
+            if method == "POST" and "/messages/send" in url:
+                self.calls.append((method, url, body))
+                raise TimeoutError("lost")
+            return super().request(method, url, headers=headers, body=body)
+
+    http = TimingOut(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (200, {"messages": []}),
+        }
+    )
+    transport = HttpGmailTransport(http=http)
+
+    with pytest.raises(GmailSendError, match="SEND_UNCERTAIN"):
+        transport.send_reply(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            in_reply_to="<in-1@mail>",
+            references="<in-1@mail>",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+
+    assert sum(1 for call in http.calls if "/messages/send" in call[1]) == 1
+
+
+def test_lost_ack_reconciles_exact_sent_message(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (200, {"messages": [{"id": "msg-9"}]}),
+            ("GET", "/messages/msg-9"): (200, _sent("msg-9")),
+        }
+    )
+    transport = HttpGmailTransport(http=http)
+
+    found = transport.reconcile(
+        thread_id="thread-1",
+        recipient="partner@example.test",
+        subject="Re: Kooperation",
+        body="Hallo",
+        draft_id="draft-1",
+        approval_id="approval-1",
+    )
+
+    assert found is not None and found.message_id == "msg-9"
+    assert found.verified is True
+
+
+def test_wrong_recipient_is_not_a_delivery(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages/msg-2"): (200, _sent("msg-2", recipient="other@example.test")),
+        }
+    )
+    transport = HttpGmailTransport(http=http)
+
+    found = transport.reconcile(
+        thread_id="thread-1",
+        recipient="partner@example.test",
+        subject="Re: Kooperation",
+        body="Hallo",
+        draft_id="draft-1",
+        approval_id="approval-1",
+        message_id="msg-2",
+    )
+
+    assert found is None or found.verified is False
+
+
+def test_token_and_address_never_appear_in_logs(tmp_path, monkeypatch, caplog) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp({("POST", "/token"): (401, {})})
+    transport = HttpGmailTransport(http=http)
+    with caplog.at_level(logging.DEBUG), pytest.raises(GmailSendError):
+        transport.send_reply(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            in_reply_to="<in-1@mail>",
+            references="<in-1@mail>",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+    rendered = caplog.text
+    assert "secret-value" not in rendered
+    assert "refresh-value" not in rendered
+    assert "partner@example.test" not in rendered
+    assert hashlib.sha256(b"probe").hexdigest()
