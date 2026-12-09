@@ -1,14 +1,4 @@
 #!/bin/sh
-# Dormant installer. Copies the unit and leaves a restore quarantine.
-# It must never enable, start, or create an armed marker.
+# Compatibility wrapper. The only installer is install-bundle.
 set -eu
-root=${1:-}
-if [ -z "$root" ]; then
-  echo "usage: install --root <sandbox>" >&2
-  exit 2
-fi
-install -d -m 0755 "$root/etc/systemd/system" "$root/etc/coop-vikunja-dialog"
-install -m 0644 infrastructure/vikunja-dialog-systemd/coop-vikunja-dialog.service \
-  "$root/etc/systemd/system/coop-vikunja-dialog.service"
-printf '%s\n' quarantined > "$root/etc/coop-vikunja-dialog/restore-quarantine"
-chmod 0600 "$root/etc/coop-vikunja-dialog/restore-quarantine"
+exec "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/install-bundle" "$@"

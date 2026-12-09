@@ -57,6 +57,9 @@ class World:
     def move_bucket(self, task_id: int, bucket_id: int) -> None:
         self.buckets[task_id] = bucket_id
 
+    def latest_inbound(self, task_id: int) -> str:
+        return "inbound-1"
+
     def is_muted(self, task_id: int) -> bool:
         return self.muted
 

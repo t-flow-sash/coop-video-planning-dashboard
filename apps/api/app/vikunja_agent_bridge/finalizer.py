@@ -6,6 +6,7 @@ Bucket 18 is recorded before provider I/O. Bucket 14 and the single Bot2
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -140,7 +141,9 @@ def finalize_partner_send(
                 raise SendUncertain("SEND_UNCERTAIN") from error
     if message_id is None:
         raise SendUncertain("SEND_UNCERTAIN")
-    event_key = f"gmail:{send.thread_id}:{message_id}"
+    event_key = (
+        f"gmail:{os.environ.get('GMAIL_ACCOUNT_SHA256', 'unconfigured')[:16]}:{message_id}"
+    )
     existing = vikunja.comments_containing(send.task_id, event_key)
     if len(existing) > 1:
         raise SendUncertain("REVIEW")

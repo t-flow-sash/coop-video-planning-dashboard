@@ -14,9 +14,10 @@ from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 
 class LiveVikunja:
-    def __init__(self, base_url: str, token: str) -> None:
+    def __init__(self, base_url: str, token: str, client: object | None = None) -> None:
         self.base = base_url.rstrip("/") + "/api/v2"
         self.token = token
+        self.client = client
 
     def _get(self, path: str) -> dict[str, object]:
         request = urllib.request.Request(
@@ -85,28 +86,94 @@ class LiveVikunja:
             raise ValueError("vikunja_comment_write_uncertain")
         return comment_id
 
+    def is_muted(self, task_id: int) -> bool:
+        task = self._get(f"/tasks/{task_id}")
+        labels = task.get("labels")
+        if not isinstance(labels, list):
+            return False
+        return any(
+            isinstance(label, dict) and str(label.get("title", "")).lower() == "mute"
+            for label in labels
+        )
+
+    def task_bucket(self, task_id: int) -> int:
+        assert self.client is not None
+        return int(self.client.task_bucket(task_id))  # type: ignore[attr-defined]
+
+    def move_bucket(self, task_id: int, bucket_id: int) -> None:
+        assert self.client is not None
+        self.client.move_bucket(task_id, bucket_id)  # type: ignore[attr-defined]
+
+    def comments_containing(self, task_id: int, event_key: str) -> list[str]:
+        assert self.client is not None
+        return list(self.client.comments_containing(task_id, event_key))  # type: ignore[attr-defined]
+
+    def post_comment(self, task_id: int, body: str, *, event_key: str) -> int:
+        assert self.client is not None
+        return int(self.client.post_comment(task_id, body, event_key=event_key))  # type: ignore[attr-defined]
+
+    def read(self, task_id: int) -> dict[str, object]:
+        return self._get(f"/tasks/{task_id}")
+
+    def update_due(self, task_id: int, due: str) -> None:
+        request = urllib.request.Request(
+            f"{self.base}/tasks/{task_id}",
+            data=json.dumps({"due_date": due}).encode(),
+            method="PATCH",
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=30):
+            return None
+
+    def find_video(self, title: str) -> dict[str, object] | None:
+        return None
+
+    def create_video(self, title: str, due: str) -> dict[str, object]:
+        raise ValueError("video_create_requires_gateway")
+
+    def relate(self, parent_id: int, child_id: int) -> None:
+        return None
+
+    def comment(self, task_id: int, body: str) -> int:
+        return self.write_comment(task_id, body)
+
 
 class LiveHermes(HermesProfileClient):
     """Backward-compatible name used by the host CLI."""
 
 
-def main() -> int:
-    command = sys.argv[1] if len(sys.argv) > 1 else "poll"
-    database = Path(os.environ["DIALOG_STATE_DB"])
-    runtime = DialogRuntime(
+def build_runtime(database: Path) -> DialogRuntime:
+    from app.vikunja_agent_bridge.gmail_transport import HttpGmailTransport
+    from app.vikunja_agent_bridge.service import actor_pins
+    from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
+
+    human, bot = actor_pins()
+    vikunja = VikunjaV2Client(
+        os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"),
+        os.environ["VIKUNJA_TOKEN"],
+        project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
+        view_id=int(os.environ.get("VIKUNJA_VIEW_ID", "16")),
+    )
+    gateway = LiveVikunja(
+        os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"), os.environ["VIKUNJA_TOKEN"]
+    )
+    gateway.client = vikunja
+    return DialogRuntime(
         database,
-        LiveVikunja(os.environ["VIKUNJA_URL"], os.environ["VIKUNJA_TOKEN"]),
+        gateway,
         LiveHermes(os.environ["HERMES_RUNS_URL"], os.environ["HERMES_API_KEY"]),
         project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
+        human_user_id=human,
+        bot_user_id=bot,
+        gmail=HttpGmailTransport(),
+        tasks=gateway,
     )
-    if command == "baseline":
-        runtime.baseline()
-    elif command == "poll":
-        runtime.poll()
-        runtime.deliver()
-    else:
-        return 2
-    print(json.dumps({"outcome": "ok", "command": command}))
+
+
+def main() -> int:
+    from app.vikunja_agent_bridge.service import dispatch
+
+    print(dispatch(sys.argv[1:]))
     return 0
 
 

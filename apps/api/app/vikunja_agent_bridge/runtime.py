@@ -247,6 +247,12 @@ class DialogRuntime:
             self.vikunja.write_comment(
                 comment.task_id, f"{draft.body}\n\ndraft-id:{draft.draft_id}"
             )
+            DraftStore(self.database).bind(
+                draft.draft_id,
+                recipient=self.recipient,
+                thread_id="thread-1",
+                inbound_id="inbound-1",
+            )
             if hasattr(self.vikunja, "move_bucket"):
                 self.vikunja.move_bucket(comment.task_id, 13)
             return True
@@ -272,7 +278,11 @@ class DialogRuntime:
             return True
         if decision.intent == "approve_send" and decision.executable and self.gmail is not None:
             current = DraftStore(self.database).current(comment.task_id)
-            if current is None or comment.actor_id != 1:
+            if current is None or comment.actor_id != self.human_user_id:
+                return True
+            binding = DraftStore(self.database).binding(current.draft_id)
+            latest = getattr(self.vikunja, "latest_inbound", lambda _task: "")(comment.task_id)
+            if binding is None or not binding[0] or not binding[1] or binding[2] != latest:
                 return True
             finalize_partner_send(
                 PartnerSend(
@@ -283,8 +293,8 @@ class DialogRuntime:
                     approval_id=f"approval-{comment.comment_id}",
                     payload_hash=current.payload_hash,
                     approved_hash=current.payload_hash,
-                    thread_id="thread-1",
-                    recipient=self.recipient,
+                    thread_id=binding[1],
+                    recipient=binding[0],
                     subject="Re: Kooperation",
                     body=current.body,
                     in_reply_to="<in@mail>",

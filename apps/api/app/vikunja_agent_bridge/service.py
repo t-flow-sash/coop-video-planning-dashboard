@@ -12,8 +12,6 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from app.vikunja_agent_bridge.runtime import DialogRuntime
-
 SCHEMA_VERSION = 2
 
 
@@ -78,15 +76,24 @@ def migrate(database: Path) -> int:
     return 0 if count is None else int(count[0])
 
 
+def actor_pins() -> tuple[int, int]:
+    human = int(os.environ.get("DIALOG_HUMAN_USER_ID", "1"))
+    bot = int(os.environ.get("DIALOG_BOT_USER_ID", "2"))
+    if human == bot or human < 1 or bot < 1:
+        raise ValueError("actor_pins_invalid")
+    return human, bot
+
+
 def health(database: Path) -> dict[str, object]:
     seen = migrate(database)
+    human, bot = actor_pins()
     return {
         "outcome": "ok",
         "command": "health",
         "schema_version": SCHEMA_VERSION,
         "seen_comments": seen,
-        "human_user_id": 1,
-        "bot_user_id": 2,
+        "human_user_id": human,
+        "bot_user_id": bot,
         "source_sha": os.environ.get("DIALOG_SOURCE_SHA", ""),
         "vikunja_url": os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"),
         "hermes_url": os.environ.get("HERMES_RUNS_URL", "http://127.0.0.1:8642/p/coop-dialog"),
@@ -103,14 +110,9 @@ def dispatch(argv: list[str]) -> str:
         return json.dumps({"outcome": "shadow", "submitted": 0, "command": "shadow"})
     if command not in {"baseline", "poll-once", "live", "poll"}:
         raise ValueError("command_unknown")
-    from app.vikunja_agent_bridge.cli import LiveHermes, LiveVikunja
+    from app.vikunja_agent_bridge.cli import build_runtime
 
-    runtime = DialogRuntime(
-        database,
-        LiveVikunja(os.environ["VIKUNJA_URL"], os.environ["VIKUNJA_TOKEN"]),
-        LiveHermes(os.environ["HERMES_RUNS_URL"], os.environ["HERMES_API_KEY"]),
-        project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
-    )
+    runtime = build_runtime(database)
     if command == "baseline":
         runtime.baseline()
     else:

@@ -12,11 +12,15 @@ case "$sha" in
   *) echo "sha_invalid" >&2; exit 2 ;;
 esac
 src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+release="$root/opt/coop-vikunja-dialog/releases/$sha/apps/api"
 install -d -m 0755 \
   "$root/etc/systemd/system" \
   "$root/etc/coop-vikunja-dialog" \
   "$root/usr/local/libexec/coop-vikunja-dialog" \
-  "$root/var/lib/coop-vikunja-dialog"
+  "$root/var/lib/coop-vikunja-dialog" \
+  "$release"
+repo=$(CDPATH= cd -- "$src/../.." && pwd)
+cp -a "$repo/apps/api/app" "$release/app"
 install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
 install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
 install -m 0755 "$src/run" "$root/usr/local/libexec/coop-vikunja-dialog/run"

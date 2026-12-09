@@ -82,6 +82,16 @@ class DraftStore:
                 )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS draft_binding (
+                    draft_id TEXT PRIMARY KEY,
+                    recipient TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    inbound_id TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
                 INSERT INTO draft(
                     draft_id, task_id, source_comment_id, actor_id, revision,
                     language, body, payload_hash, status
@@ -100,6 +110,24 @@ class DraftStore:
         if row is None:
             raise KeyError(draft_id)
         return Draft(**dict(row))
+
+    def bind(self, draft_id: str, *, recipient: str, thread_id: str, inbound_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO draft_binding(draft_id, recipient, thread_id, inbound_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (draft_id, recipient, thread_id, inbound_id),
+            )
+
+    def binding(self, draft_id: str) -> tuple[str, str, str] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT recipient, thread_id, inbound_id FROM draft_binding WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+        return None if row is None else (str(row[0]), str(row[1]), str(row[2]))
 
     def current(self, task_id: int) -> Draft | None:
         with self._connect() as connection:

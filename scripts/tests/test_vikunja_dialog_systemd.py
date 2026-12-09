@@ -27,5 +27,5 @@ def test_install_script_never_enables_or_starts_the_unit() -> None:
     text = INSTALL.read_text()
     assert "systemctl enable" not in text
     assert "systemctl start" not in text
-    assert "restore-quarantine" in text
+    assert "install-bundle" in text
     assert "armed" not in text.split("restore-quarantine", 1)[1]
