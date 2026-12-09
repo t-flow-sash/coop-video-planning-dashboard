@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.vikunja_agent_bridge.mailsend import Approval, GmailTransport, SendLedger, send_current
+from app.vikunja_agent_bridge.mailsend import Approval, SendLedger, send_current
 
 pytestmark = pytest.mark.no_db
 
@@ -14,7 +14,9 @@ class FakeTransport:
         self.already_sent = already_sent
 
     def send(self, *, thread_id: str, recipient: str, body: str, marker: str) -> str:
-        self.sent.append({"thread_id": thread_id, "recipient": recipient, "body": body, "marker": marker})
+        self.sent.append(
+            {"thread_id": thread_id, "recipient": recipient, "body": body, "marker": marker}
+        )
         if self.fail_after_accept:
             raise TimeoutError("accepted_but_unread")
         return "msg-1"

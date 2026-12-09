@@ -11,8 +11,15 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from typing import Protocol
 
 SCHEMA_VERSION = 2
+
+
+class ActorEvidence(Protocol):
+    def current_user(self) -> dict[str, object]: ...
+
+    def project_actor_ids(self, project_id: int) -> set[int]: ...
 
 
 def migrate(database: Path) -> int:
@@ -79,9 +86,18 @@ def migrate(database: Path) -> int:
 def actor_pins() -> tuple[int, int]:
     human = int(os.environ.get("DIALOG_HUMAN_USER_ID", "1"))
     bot = int(os.environ.get("DIALOG_BOT_USER_ID", "2"))
-    if human == bot or human < 1 or bot < 1:
+    if human != 1 or human == bot or bot < 1:
         raise ValueError("actor_pins_invalid")
     return human, bot
+
+
+def actor_preflight(client: ActorEvidence, *, human: int, bot: int, project_id: int) -> None:
+    identity = client.current_user()
+    if identity.get("id") != bot or identity.get("is_admin") is True:
+        raise ValueError("bot_identity_mismatch")
+    actors = client.project_actor_ids(project_id)
+    if human not in actors:
+        raise ValueError("human_identity_missing")
 
 
 def health(database: Path, *, identity: dict[str, object] | None = None) -> dict[str, object]:
@@ -112,21 +128,29 @@ def dispatch(argv: list[str]) -> str:
         if os.environ.get("DIALOG_REQUIRE_IDENTITY") == "1":
             from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 
-            identity = VikunjaV2Client(
+            client = VikunjaV2Client(
                 os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"),
                 os.environ["VIKUNJA_TOKEN"],
                 project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
                 view_id=int(os.environ.get("VIKUNJA_VIEW_ID", "16")),
-            ).current_user()
+            )
+            human, bot = actor_pins()
+            actor_preflight(
+                client,
+                human=human,
+                bot=bot,
+                project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
+            )
+            identity = client.current_user()
         return json.dumps(health(database, identity=identity))
-    if command == "shadow":
-        migrate(database)
-        return json.dumps({"outcome": "shadow", "submitted": 0, "command": "shadow"})
-    if command not in {"baseline", "poll-once", "live", "poll"}:
+    if command not in {"baseline", "shadow", "poll-once", "live", "poll"}:
         raise ValueError("command_unknown")
     from app.vikunja_agent_bridge.cli import build_runtime
 
     runtime = build_runtime(database)
+    if command == "shadow":
+        result = runtime.shadow()
+        return json.dumps({"outcome": "shadow", "command": "shadow", **result})
     if command == "baseline":
         runtime.baseline()
     else:

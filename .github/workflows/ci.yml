@@ -93,6 +93,13 @@ jobs:
           uv run --project apps/api ruff check scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
           uv run --project apps/api mypy --strict scripts/coop_due_date_calendar.py scripts/tests/test_coop_due_date_calendar.py
           uv run --project apps/api pytest -q scripts/tests/test_coop_due_date_calendar.py
+      - name: Validate Vikunja dialog worker and dormant host bundle
+        run: |
+          uv run --project apps/api ruff format --check scripts/tests/test_vikunja_dialog_systemd.py
+          uv run --project apps/api ruff check scripts/tests/test_vikunja_dialog_systemd.py
+          uv run --project apps/api pytest -q apps/api/tests/test_dialog_*.py scripts/tests/test_vikunja_dialog_systemd.py
+          shellcheck infrastructure/vikunja-dialog-systemd/install infrastructure/vikunja-dialog-systemd/install-bundle infrastructure/vikunja-dialog-systemd/run infrastructure/vikunja-dialog-systemd/verify
+          sh -n infrastructure/vikunja-dialog-systemd/install infrastructure/vikunja-dialog-systemd/install-bundle infrastructure/vikunja-dialog-systemd/run infrastructure/vikunja-dialog-systemd/verify
       - name: Attest PostgreSQL service address
         env:
           POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}

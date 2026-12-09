@@ -11,7 +11,13 @@ class FakeTasks:
     def __init__(self) -> None:
         self.tasks = {
             28: {"id": 28, "project_id": 3, "title": "Aqara", "due_date": None, "bucket_id": 17},
-            12: {"id": 12, "project_id": 2, "title": "Aqara Video", "due_date": "2026-12-20", "hex_color": "009e73"},
+            12: {
+                "id": 12,
+                "project_id": 2,
+                "title": "Aqara Video",
+                "due_date": "2026-12-20",
+                "hex_color": "009e73",
+            },
         }
         self.relations: list[tuple[int, str, int]] = []
         self.comments: list[tuple[int, str]] = []
@@ -30,7 +36,13 @@ class FakeTasks:
 
     def create_video(self, title: str, due: str) -> dict[str, object]:
         task_id = 200 + len(self.tasks)
-        task = {"id": task_id, "project_id": 2, "title": title, "due_date": due, "hex_color": "009e73"}
+        task = {
+            "id": task_id,
+            "project_id": 2,
+            "title": title,
+            "due_date": due,
+            "hex_color": "009e73",
+        }
         self.tasks[task_id] = task
         return dict(task)
 
@@ -62,6 +74,15 @@ def test_integration_without_matching_video_does_not_create_one() -> None:
 
     assert all(task["project_id"] != 2 or task["id"] == 12 for task in tasks.tasks.values())
     assert tasks.comments == []
+
+
+def test_integration_reuses_matching_parent_and_relates_coop_child() -> None:
+    tasks = FakeTasks()
+
+    result = apply_due(tasks, DueAction(28, "2026-12-20", "integration", "Aqara Video", "de"))
+
+    assert result.video_id == 12
+    assert (12, "subtask", 28) in tasks.relations
 
 
 def test_package_master_never_gets_a_video_relation() -> None:

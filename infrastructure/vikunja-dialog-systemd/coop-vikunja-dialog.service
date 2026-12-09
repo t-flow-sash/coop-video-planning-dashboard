@@ -15,9 +15,11 @@ Environment=HERMES_RUNS_URL=http://127.0.0.1:8642/p/coop-dialog
 Environment=DIALOG_STATE_DB=/var/lib/coop-vikunja-dialog/bridge.db
 Environment=DIALOG_HUMAN_USER_ID=1
 Environment=DIALOG_BOT_USER_ID=2
+Environment=DIALOG_REQUIRE_IDENTITY=1
+LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
 StateDirectory=coop-vikunja-dialog
 ReadWritePaths=/var/lib/coop-vikunja-dialog
-ExecStart=/usr/local/libexec/coop-vikunja-dialog/run
+ExecStart=/usr/local/libexec/coop-vikunja-dialog/run poll-once
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

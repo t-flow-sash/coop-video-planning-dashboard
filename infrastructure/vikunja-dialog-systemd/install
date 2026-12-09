@@ -1,4 +1,4 @@
 #!/bin/sh
 # Compatibility wrapper. The only installer is install-bundle.
 set -eu
-exec "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/install-bundle" "$@"
+exec "$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/install-bundle" "$@"

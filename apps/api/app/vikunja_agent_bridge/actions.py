@@ -53,11 +53,18 @@ def apply_due(client: TaskClient, action: DueAction) -> DueResult:
         existing = client.find_video(action.title)
         if existing is None or existing.get("due_date") != action.due_date:
             raise ValueError("integration_video_missing")
-        video_id = int(existing["id"])
+        raw_video_id = existing.get("id")
+        if not isinstance(raw_video_id, int):
+            raise ValueError("integration_video_invalid")
+        video_id = raw_video_id
+        client.relate(video_id, action.coop_task_id)
     elif action.video_kind == "dedicated":
         existing = client.find_video(action.title)
         video = existing or client.create_video(action.title, action.due_date)
-        video_id = int(video["id"])
+        raw_video_id = video.get("id")
+        if not isinstance(raw_video_id, int):
+            raise ValueError("dedicated_video_invalid")
+        video_id = raw_video_id
         client.update_due(video_id, action.due_date)
         read_back = client.read(video_id)
         if read_back.get("hex_color") != "009e73" or read_back.get("due_date") != action.due_date:
@@ -70,5 +77,7 @@ def apply_due(client: TaskClient, action: DueAction) -> DueResult:
     video = client.read(video_id)
     if coop.get("due_date") != action.due_date or video.get("due_date") != action.due_date:
         raise ValueError("due_readback_failed")
-    comment_id = client.comment(action.coop_task_id, _draft(action.language, action.title, action.due_date))
+    comment_id = client.comment(
+        action.coop_task_id, _draft(action.language, action.title, action.due_date)
+    )
     return DueResult(action.coop_task_id, video_id, comment_id)

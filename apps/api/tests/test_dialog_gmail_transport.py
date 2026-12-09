@@ -28,11 +28,7 @@ class FakeHttp:
     ) -> tuple[int, dict[str, object]]:
         self.calls.append((method, url, body))
         key = next(
-            (
-                item
-                for item in self.routes
-                if item[0] == method and (item[1] in url)
-            ),
+            (item for item in self.routes if item[0] == method and (item[1] in url)),
             None,
         )
         if key is None:
@@ -223,3 +219,51 @@ def test_token_and_address_never_appear_in_logs(tmp_path, monkeypatch, caplog) -
     assert "refresh-value" not in rendered
     assert "partner@example.test" not in rendered
     assert hashlib.sha256(b"probe").hexdigest()
+
+
+def test_reply_context_attests_account_and_reads_latest_inbound(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    account = "owner@example.test"
+    monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", hashlib.sha256(account.encode()).hexdigest())
+    inbound = {
+        "id": "in-1",
+        "threadId": "thread-1",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Partner <partner@example.test>"},
+                {"name": "Subject", "value": "Kooperation"},
+                {"name": "Message-ID", "value": "<in-1@mail>"},
+                {"name": "References", "value": "<older@mail>"},
+            ],
+            "body": {"data": ""},
+        },
+    }
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/profile"): (200, {"emailAddress": account}),
+            ("GET", "/messages/in-1"): (200, inbound),
+        }
+    )
+
+    context = HttpGmailTransport(http=http).reply_context("in-1")
+
+    assert context.recipient == "partner@example.test"
+    assert context.thread_id == "thread-1"
+    assert context.subject == "Re: Kooperation"
+    assert context.in_reply_to == "<in-1@mail>"
+    assert context.references == "<older@mail> <in-1@mail>"
+
+
+def test_reply_context_blocks_wrong_account_fingerprint(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "a" * 64)
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/profile"): (200, {"emailAddress": "owner@example.test"}),
+        }
+    )
+
+    with pytest.raises(GmailSendError, match="gmail_account_mismatch"):
+        HttpGmailTransport(http=http).reply_context("in-1")

@@ -7,6 +7,7 @@ seen during baseline and never become runs.
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -41,7 +42,6 @@ class DialogRuntime:
         instance_key: str = "local",
         gmail: object | None = None,
         tasks: object | None = None,
-        recipient: str = "partner@example.test",
     ) -> None:
         self.database = Path(database)
         self.vikunja: Any = vikunja
@@ -52,7 +52,6 @@ class DialogRuntime:
         self.human_user_id = human_user_id
         self.bot_user_id = bot_user_id
         self.instance_key = instance_key
-        self.recipient = recipient
         self._prepare()
 
     def _connect(self) -> sqlite3.Connection:
@@ -117,6 +116,21 @@ class DialogRuntime:
                 "INSERT OR IGNORE INTO seen_comment(comment_id, task_id) VALUES (?, ?)",
                 [(comment.comment_id, comment.task_id) for comment in comments],
             )
+
+    def shadow(self) -> dict[str, int]:
+        features = self.hermes.capabilities().get("features")
+        if not isinstance(features, dict) or features.get("run_submission") is not True:
+            raise ValueError("capabilities_incomplete")
+        comments = self.vikunja.list_project_comments(self.project_id)
+        inbound_tasks = {comment.task_id for comment in comments if comment.imported}
+        parsed = 0
+        if self.gmail is not None and hasattr(self.gmail, "reply_context"):
+            for task_id in inbound_tasks:
+                message_id = self.vikunja.latest_inbound(task_id)
+                if message_id:
+                    self.gmail.reply_context(message_id)
+                    parsed += 1
+        return {"comments": len(comments), "inbounds": parsed, "submitted": 0}
 
     def _session(self, connection: sqlite3.Connection, task_id: int) -> str:
         row = connection.execute(
@@ -237,6 +251,12 @@ class DialogRuntime:
             inbound_changed=False,
         )
         if decision.intent == "draft" and decision.executable:
+            if self.gmail is None or not hasattr(self.gmail, "reply_context"):
+                return True
+            inbound_id = self.vikunja.latest_inbound(comment.task_id)
+            if not inbound_id:
+                return True
+            context = self.gmail.reply_context(inbound_id)
             draft = DraftStore(self.database).save(
                 task_id=comment.task_id,
                 source_comment_id=comment.comment_id,
@@ -249,19 +269,28 @@ class DialogRuntime:
             )
             DraftStore(self.database).bind(
                 draft.draft_id,
-                recipient=self.recipient,
-                thread_id="thread-1",
-                inbound_id="inbound-1",
+                recipient=context.recipient,
+                thread_id=context.thread_id,
+                inbound_id=inbound_id,
             )
             if hasattr(self.vikunja, "move_bucket"):
                 self.vikunja.move_bucket(comment.task_id, 13)
             return True
         if decision.intent == "set_due_date" and self.tasks is not None:
-            kind = (
-                "dedicated"
-                if "eigenes video" in comment.text.lower() or "dedicated" in comment.text.lower()
-                else "integration"
-            )
+            lowered = comment.text.lower()
+            if "paket" in lowered and "master" in lowered:
+                kind = "package_master"
+            elif "eigenes video" in lowered or "dedicated" in lowered:
+                kind = "dedicated"
+            else:
+                kind = "integration"
+            title_match = re.search(r"(?:fuer|für|for)\s+(.+)$", comment.text, re.I)
+            title = title_match.group(1).strip() if title_match else ""
+            if not title:
+                task = self.tasks.read(comment.task_id)
+                title = str(task.get("title", "")).strip()
+            if not title:
+                return True
             try:
                 apply_due(
                     cast(TaskClient, self.tasks),
@@ -269,7 +298,7 @@ class DialogRuntime:
                         comment.task_id,
                         decision.due_date or "",
                         kind,
-                        "Aqara",
+                        title,
                         "de",
                     ),
                 )
@@ -284,6 +313,11 @@ class DialogRuntime:
             latest = getattr(self.vikunja, "latest_inbound", lambda _task: "")(comment.task_id)
             if binding is None or not binding[0] or not binding[1] or binding[2] != latest:
                 return True
+            if not hasattr(self.gmail, "reply_context"):
+                return True
+            context = self.gmail.reply_context(latest)
+            if context.recipient != binding[0] or context.thread_id != binding[1]:
+                return True
             finalize_partner_send(
                 PartnerSend(
                     actor_id=comment.actor_id,
@@ -295,10 +329,10 @@ class DialogRuntime:
                     approved_hash=current.payload_hash,
                     thread_id=binding[1],
                     recipient=binding[0],
-                    subject="Re: Kooperation",
+                    subject=context.subject,
                     body=current.body,
-                    in_reply_to="<in@mail>",
-                    references="<in@mail>",
+                    in_reply_to=context.in_reply_to,
+                    references=context.references,
                     language="de",
                     muted=False,
                     inbound_changed=False,
@@ -308,5 +342,11 @@ class DialogRuntime:
                 self.database,
             )
             return True
-        return decision.intent not in {"review", "approve_send", "draft", "set_due_date"}
-
+        return decision.intent in {
+            "approve_send",
+            "draft",
+            "set_due_date",
+            "dedicated_video",
+            "integration_link",
+            "move_bucket",
+        }

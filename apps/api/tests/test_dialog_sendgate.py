@@ -27,10 +27,6 @@ def test_send_is_prepared_only_for_the_current_human_approval() -> None:
 
 def test_stale_or_muted_approval_is_not_sendable() -> None:
     with pytest.raises(ValueError, match="approval_not_current"):
-        prepare_send(
-            SendRequest(1, "passt", "a" * 64, "b" * 64, False, False, "thread-1")
-        )
+        prepare_send(SendRequest(1, "passt", "a" * 64, "b" * 64, False, False, "thread-1"))
     with pytest.raises(ValueError, match="muted"):
-        prepare_send(
-            SendRequest(1, "passt", "a" * 64, "a" * 64, True, False, "thread-1")
-        )
+        prepare_send(SendRequest(1, "passt", "a" * 64, "a" * 64, True, False, "thread-1"))

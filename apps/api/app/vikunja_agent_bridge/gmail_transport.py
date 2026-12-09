@@ -13,7 +13,7 @@ import logging
 import os
 from dataclasses import dataclass
 from email.message import EmailMessage
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from typing import Protocol
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,16 @@ class SentProof:
     message_id: str
     thread_id: str
     verified: bool
+
+
+@dataclass(frozen=True)
+class ReplyContext:
+    message_id: str
+    thread_id: str
+    recipient: str
+    subject: str
+    in_reply_to: str
+    references: str
 
 
 def payload_digest(body: str) -> str:
@@ -156,6 +166,57 @@ class HttpGmailTransport:
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._refresh()}", "Accept": "application/json"}
+
+    def _attest_account(self) -> None:
+        expected = os.environ.get("GMAIL_ACCOUNT_SHA256", "")
+        if len(expected) != 64 or any(
+            character not in "0123456789abcdef" for character in expected
+        ):
+            raise GmailSendError("gmail_account_fingerprint_invalid")
+        status, payload = self._http.request(
+            "GET", f"{GMAIL_API}/profile", headers=self._auth_headers()
+        )
+        address = payload.get("emailAddress")
+        if status != 200 or not isinstance(address, str):
+            raise GmailSendError("gmail_profile_failed")
+        observed = hashlib.sha256(address.strip().casefold().encode()).hexdigest()
+        if observed != expected:
+            raise GmailSendError("gmail_account_mismatch")
+
+    @staticmethod
+    def _single_mailbox(value: str) -> str:
+        if "\r" in value or "\n" in value or ":;" in value:
+            raise GmailSendError("gmail_sender_invalid")
+        parsed = getaddresses([value])
+        if len(parsed) != 1 or not parsed[0][1] or "@" not in parsed[0][1]:
+            raise GmailSendError("gmail_sender_invalid")
+        return parsed[0][1].casefold()
+
+    def reply_context(self, message_id: str) -> ReplyContext:
+        self._attest_account()
+        message = self._get_message(message_id, full=True)
+        if message is None or message.get("id") != message_id:
+            raise GmailSendError("gmail_inbound_missing")
+        thread_id = message.get("threadId")
+        mime = message.get("payload")
+        if not isinstance(thread_id, str) or not thread_id or not isinstance(mime, dict):
+            raise GmailSendError("gmail_inbound_invalid")
+        recipient = self._single_mailbox(_header(mime, "From"))
+        reply_to = _header(mime, "Reply-To")
+        if reply_to and self._single_mailbox(reply_to) != recipient:
+            raise GmailSendError("gmail_reply_to_mismatch")
+        source_subject = _header(mime, "Subject").strip()
+        subject = (
+            source_subject
+            if source_subject.casefold().startswith("re:")
+            else f"Re: {source_subject}"
+        )
+        in_reply_to = _header(mime, "Message-ID").strip()
+        if not in_reply_to:
+            raise GmailSendError("gmail_message_id_missing")
+        prior = _header(mime, "References").strip()
+        references = f"{prior} {in_reply_to}".strip()
+        return ReplyContext(message_id, thread_id, recipient, subject, in_reply_to, references)
 
     def _get_message(self, message_id: str, *, full: bool) -> dict[str, object] | None:
         fmt = "full" if full else "metadata"

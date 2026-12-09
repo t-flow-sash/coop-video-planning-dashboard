@@ -7,6 +7,11 @@ from app.vikunja_agent_bridge.finalizer import PartnerSend, finalize_partner_sen
 pytestmark = pytest.mark.no_db
 
 
+@pytest.fixture(autouse=True)
+def account_fingerprint(monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "f" * 64)
+
+
 class FakeGmail:
     def __init__(self, *, evidence: str | None = None, timeout: bool = False) -> None:
         self.evidence = evidence
@@ -120,3 +125,15 @@ def test_out_comment_lost_ack_is_not_duplicated(tmp_path) -> None:
 
     assert result.event_key
     assert sum(item.startswith("[OUT]") for item in vikunja.comments) == 1
+
+
+def test_full_account_fingerprint_is_required_in_event_key(tmp_path, monkeypatch) -> None:
+    gmail = FakeGmail()
+    vikunja = FakeVikunja()
+    monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "short")
+
+    with pytest.raises(ValueError, match="gmail_account_fingerprint_invalid"):
+        finalize_partner_send(_send(), gmail, vikunja, tmp_path / "send.db")
+
+    assert gmail.sends == 0
+    assert vikunja.moves == []

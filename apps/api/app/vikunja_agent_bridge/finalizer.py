@@ -7,6 +7,7 @@ Bucket 18 is recorded before provider I/O. Bucket 14 and the single Bot2
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -95,6 +96,9 @@ def finalize_partner_send(
     vikunja: VikunjaWriter,
     database: Path,
 ) -> FinalizeResult:
+    account_fingerprint = os.environ.get("GMAIL_ACCOUNT_SHA256", "")
+    if re.fullmatch(r"[0-9a-f]{64}", account_fingerprint) is None:
+        raise ValueError("gmail_account_fingerprint_invalid")
     if send.actor_id != 1:
         raise ValueError("approval_actor_invalid")
     decision = interpret(
@@ -141,9 +145,7 @@ def finalize_partner_send(
                 raise SendUncertain("SEND_UNCERTAIN") from error
     if message_id is None:
         raise SendUncertain("SEND_UNCERTAIN")
-    event_key = (
-        f"gmail:{os.environ.get('GMAIL_ACCOUNT_SHA256', 'unconfigured')}:{message_id}"
-    )
+    event_key = f"gmail:{account_fingerprint}:{message_id}"
     existing = vikunja.comments_containing(send.task_id, event_key)
     if len(existing) > 1:
         raise SendUncertain("REVIEW")

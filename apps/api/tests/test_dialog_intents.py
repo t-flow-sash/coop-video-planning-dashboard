@@ -9,8 +9,12 @@ pytestmark = pytest.mark.no_db
 
 def test_new_human_comment_supersedes_the_current_draft(tmp_path) -> None:
     store = DraftStore(tmp_path / "drafts.db")
-    first = store.save(task_id=28, source_comment_id=11, actor_id=1, language="de", body="Erster Entwurf")
-    second = store.save(task_id=28, source_comment_id=12, actor_id=1, language="de", body="Zweiter Entwurf")
+    first = store.save(
+        task_id=28, source_comment_id=11, actor_id=1, language="de", body="Erster Entwurf"
+    )
+    second = store.save(
+        task_id=28, source_comment_id=12, actor_id=1, language="de", body="Zweiter Entwurf"
+    )
 
     current = store.current(28)
 
@@ -23,7 +27,9 @@ def test_new_human_comment_supersedes_the_current_draft(tmp_path) -> None:
 
 
 def test_approval_binds_only_the_current_draft() -> None:
-    decision = interpret("passt, schick raus", current_draft=True, muted=False, inbound_changed=False)
+    decision = interpret(
+        "passt, schick raus", current_draft=True, muted=False, inbound_changed=False
+    )
 
     assert decision.intent == "approve_send"
     assert decision.executable is True

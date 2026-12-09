@@ -1,5 +1,5 @@
 # Vikunja-Hermes-Dialog, Slice B
 
-Der Worker ist im Repository vorhanden und bleibt dormant. `install` kopiert nur die Unit und legt `restore-quarantine` an. Er erzeugt keinen `armed`-Marker und ruft weder `systemctl enable` noch `systemctl start` auf.
+`install <root> <sha>` installiert den App-Code aus dem angegebenen Git-Commit unter `/opt/coop-vikunja-dialog/releases/<sha>/apps/api`, pinnt `/etc/coop-vikunja-dialog/source-sha`, installiert Unit, Timer und Runner und legt `restore-quarantine` an. Eine vorhandene `/var/lib/coop-vikunja-dialog/bridge.db` wird nicht ersetzt. Der Installer erzeugt keinen `armed`-Marker und startet oder aktiviert keine Unit.
 
-Host-Installation auf diesem System ist bewusst nicht Teil dieses Slices, solange ein paralleler Slice-A-Install `/etc/coop-gmail-vikunja` schreiben kann. Ohne diesen Konflikt bleibt der Installer trotzdem unarmed.
+Produktivkonfiguration liegt root-owned mit Modus `0600` in `/etc/coop-vikunja-dialog/runtime.env` und wird durch systemd als `LoadCredential` bereitgestellt. Der Timer führt explizit `poll-once` aus. Aktivierung ist ein separater, nach Review und zwei Shadows ausgeführter Operatorschritt; `restore-quarantine` wird vom Installer nie entfernt.

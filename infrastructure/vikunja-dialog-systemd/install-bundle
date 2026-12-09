@@ -11,7 +11,7 @@ case "$sha" in
   [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
   *) echo "sha_invalid" >&2; exit 2 ;;
 esac
-src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 release="$root/opt/coop-vikunja-dialog/releases/$sha/apps/api"
 install -d -m 0755 \
   "$root/etc/systemd/system" \
@@ -19,8 +19,12 @@ install -d -m 0755 \
   "$root/usr/local/libexec/coop-vikunja-dialog" \
   "$root/var/lib/coop-vikunja-dialog" \
   "$release"
-repo=$(CDPATH= cd -- "$src/../.." && pwd)
-cp -a "$repo/apps/api/app" "$release/app"
+repo=$(CDPATH='' cd -- "$src/../.." && pwd)
+if ! git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null; then
+  echo "sha_not_found" >&2
+  exit 2
+fi
+git -C "$repo" archive "$sha" apps/api/app | tar -x -C "$release" --strip-components=2
 install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
 install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
 install -m 0755 "$src/run" "$root/usr/local/libexec/coop-vikunja-dialog/run"

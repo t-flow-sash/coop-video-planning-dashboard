@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -96,6 +97,25 @@ class LiveVikunja:
             for label in labels
         )
 
+    def latest_inbound(self, task_id: int) -> str:
+        assert self.client is not None
+        fingerprint = os.environ.get("GMAIL_ACCOUNT_SHA256", "")
+        if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+            raise ValueError("gmail_account_fingerprint_invalid")
+        matches: list[tuple[int, str]] = []
+        marker = f"Event-Key: gmail:{fingerprint}:"
+        for row in self.client.list_comments(task_id):  # type: ignore[attr-defined]
+            comment = row.get("comment")
+            comment_id = row.get("id")
+            if not isinstance(comment, str) or not isinstance(comment_id, int):
+                continue
+            if not comment.startswith("[IN]") or marker not in comment:
+                continue
+            message_id = comment.split(marker, 1)[1].splitlines()[0].strip()
+            if message_id:
+                matches.append((comment_id, message_id))
+        return max(matches)[1] if matches else ""
+
     def task_bucket(self, task_id: int) -> int:
         assert self.client is not None
         return int(self.client.task_bucket(task_id))  # type: ignore[attr-defined]
@@ -140,7 +160,8 @@ class LiveVikunja:
         return created
 
     def relate(self, parent_id: int, child_id: int) -> None:
-        return None
+        assert self.client is not None
+        self.client.relate(parent_id, child_id)  # type: ignore[attr-defined]
 
     def comment(self, task_id: int, body: str) -> int:
         return self.write_comment(task_id, body)
@@ -152,7 +173,7 @@ class LiveHermes(HermesProfileClient):
 
 def build_runtime(database: Path) -> DialogRuntime:
     from app.vikunja_agent_bridge.gmail_transport import HttpGmailTransport
-    from app.vikunja_agent_bridge.service import actor_pins
+    from app.vikunja_agent_bridge.service import actor_pins, actor_preflight
     from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 
     human, bot = actor_pins()
@@ -161,6 +182,15 @@ def build_runtime(database: Path) -> DialogRuntime:
         os.environ["VIKUNJA_TOKEN"],
         project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
         view_id=int(os.environ.get("VIKUNJA_VIEW_ID", "16")),
+        video_project_id=int(os.environ.get("VIKUNJA_VIDEO_PROJECT_ID", "2")),
+        video_view_id=int(os.environ["VIKUNJA_VIDEO_VIEW_ID"]),
+        video_bucket_id=int(os.environ["VIKUNJA_VIDEO_BUCKET_ID"]),
+    )
+    actor_preflight(
+        vikunja,
+        human=human,
+        bot=bot,
+        project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
     )
     gateway = LiveVikunja(
         os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"), os.environ["VIKUNJA_TOKEN"]

@@ -9,7 +9,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-_APPROVE = re.compile(r"\b(passt|freigegeben|schick raus|senden|send|approve|approved|go ahead)\b", re.I)
+_APPROVE = re.compile(
+    r"\b(passt|freigegeben|schick raus|senden|send|approve|approved|go ahead)\b", re.I
+)
 _DUE = re.compile(r"\b(due date|faellig|fällig|termin)\b", re.I)
 _DUE_VALUE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
 _DRAFT = re.compile(r"\b(entwurf|draft|rewrite|formulier)\b", re.I)
@@ -104,7 +106,8 @@ class DraftStore:
     def get(self, draft_id: str) -> Draft:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT draft_id, task_id, revision, body, status, payload_hash FROM draft WHERE draft_id = ?",
+                "SELECT draft_id, task_id, revision, body, status, payload_hash "
+                "FROM draft WHERE draft_id = ?",
                 (draft_id,),
             ).fetchone()
         if row is None:

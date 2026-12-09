@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 pytestmark = pytest.mark.no_db
+
+
+@pytest.fixture(autouse=True)
+def account_fingerprint(monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "f" * 64)
 
 
 class World:
@@ -35,9 +41,7 @@ class World:
 
     def comments_containing(self, task_id: int, event_key: str) -> list[str]:
         return [
-            body
-            for item_task, body in self.written
-            if item_task == task_id and event_key in body
+            body for item_task, body in self.written if item_task == task_id and event_key in body
         ]
 
     def post_comment(self, task_id: int, body: str, *, event_key: str) -> int:
@@ -59,6 +63,16 @@ class World:
 
     def latest_inbound(self, task_id: int) -> str:
         return "inbound-1"
+
+    def reply_context(self, message_id: str) -> SimpleNamespace:
+        assert message_id == "inbound-1"
+        return SimpleNamespace(
+            recipient="partner@example.test",
+            thread_id="thread-1",
+            subject="Re: Kooperation",
+            in_reply_to="<in@mail>",
+            references="<in@mail>",
+        )
 
     def is_muted(self, task_id: int) -> bool:
         return self.muted
@@ -187,6 +201,17 @@ def test_bot_and_imported_comments_do_not_run_or_send(tmp_path) -> None:
     assert world.submitted == []
     assert world.sends == []
     assert world.written == []
+
+
+def test_approval_without_current_draft_never_enters_generic_hermes(tmp_path) -> None:
+    world = World()
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "schick raus", False))
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+
+    assert world.submitted == []
+    assert world.sends == []
 
 
 def test_mute_blocks_delivery_and_send(tmp_path) -> None:
