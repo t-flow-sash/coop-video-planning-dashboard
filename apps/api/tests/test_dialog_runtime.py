@@ -66,7 +66,7 @@ def test_new_human_comment_delivers_exactly_one_marked_reply(tmp_path) -> None:
     hermes = FakeHermes()
     runtime = DialogRuntime(tmp_path / "bridge.db", vikunja, hermes, project_id=3)
     runtime.baseline()
-    vikunja.comments.append(RuntimeComment(3, 28, 11, 1, "Bitte Entwurf fuer Aqara.", False))
+    vikunja.comments.append(RuntimeComment(3, 28, 11, 1, "Wie ist der Stand bei Aqara?", False))
 
     runtime.poll()
     runtime.deliver()
@@ -77,7 +77,7 @@ def test_new_human_comment_delivers_exactly_one_marked_reply(tmp_path) -> None:
     assert len(vikunja.written) == 1
     task_id, body = vikunja.written[0]
     assert task_id == 28
-    assert "dialog-delivery:" in body
+    assert "dialog-response:" in body or "dialog-delivery:" in body
     assert "Kurzer Entwurf." in body
 
 

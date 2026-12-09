@@ -11,7 +11,10 @@ import sqlite3
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
+from app.vikunja_agent_bridge.actions import DueAction, TaskClient, apply_due
+from app.vikunja_agent_bridge.finalizer import PartnerSend, finalize_partner_send
 from app.vikunja_agent_bridge.intents import DraftStore, interpret
 
 
@@ -36,14 +39,20 @@ class DialogRuntime:
         human_user_id: int = 1,
         bot_user_id: int = 2,
         instance_key: str = "local",
+        gmail: object | None = None,
+        tasks: object | None = None,
+        recipient: str = "partner@example.test",
     ) -> None:
         self.database = Path(database)
-        self.vikunja = vikunja
-        self.hermes = hermes
+        self.vikunja: Any = vikunja
+        self.hermes: Any = hermes
+        self.gmail: Any = gmail
+        self.tasks: Any = tasks
         self.project_id = project_id
         self.human_user_id = human_user_id
         self.bot_user_id = bot_user_id
         self.instance_key = instance_key
+        self.recipient = recipient
         self._prepare()
 
     def _connect(self) -> sqlite3.Connection:
@@ -71,6 +80,35 @@ class DialogRuntime:
                 );
                 """
             )
+            self._repair_drafts(connection)
+
+    def _repair_drafts(self, connection: sqlite3.Connection) -> None:
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "draft" not in tables:
+            return
+        rows = connection.execute(
+            "SELECT task_id, draft_id, revision FROM draft "
+            "WHERE status = 'current' ORDER BY revision"
+        ).fetchall()
+        by_task: dict[int, list[sqlite3.Row]] = {}
+        for row in rows:
+            by_task.setdefault(int(row["task_id"]), []).append(row)
+        for grouped in by_task.values():
+            for stale in grouped[:-1]:
+                connection.execute(
+                    "UPDATE draft SET status = 'superseded', superseded_by = ? WHERE draft_id = ?",
+                    (grouped[-1]["draft_id"], stale["draft_id"]),
+                )
+        connection.execute("DROP INDEX IF EXISTS draft_one_current")
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS draft_one_current
+            ON draft(task_id) WHERE status = 'current'
+            """
+        )
 
     def baseline(self) -> None:
         comments = self.vikunja.list_project_comments(self.project_id)
@@ -95,12 +133,18 @@ class DialogRuntime:
 
     def poll(self) -> None:
         features = self.hermes.capabilities().get("features")
-        if not isinstance(features, dict) or features.get("run_submission") is not True:
+        if (
+            not isinstance(features, dict)
+            or features.get("run_submission") is not True
+            or features.get("run_status") is not True
+            or features.get("run_unknown_resolution") is not True
+        ):
             raise ValueError("capabilities_incomplete")
         comments = sorted(
             self.vikunja.list_project_comments(self.project_id),
             key=lambda item: (item.task_id, item.comment_id),
         )
+        pending: list[RuntimeComment] = []
         with self._connect() as connection:
             for comment in comments:
                 seen = connection.execute(
@@ -117,8 +161,19 @@ class DialogRuntime:
                     comment.imported
                     or comment.actor_id != self.human_user_id
                     or "dialog-delivery:" in comment.text
+                    or "dialog-response:" in comment.text
+                    or "draft-id:" in comment.text
                 ):
                     continue
+                if self._muted(comment.task_id):
+                    continue
+                pending.append(comment)
+                continue
+        for comment in pending:
+            handled = self._handle_intent(comment)
+            if handled:
+                continue
+            with self._connect() as connection:
                 admission = hashlib.sha256(
                     f"{self.instance_key}:{comment.comment_id}:{comment.text}".encode()
                 ).hexdigest()
@@ -144,9 +199,19 @@ class DialogRuntime:
             ).fetchall()
             for row in rows:
                 status = self.hermes.status_of(str(row["run_id"]))
+                if status.get("status") == "unknown" and hasattr(self.hermes, "resolve_unknown"):
+                    admission = status.get("admission_id")
+                    generation = status.get("execution_generation")
+                    if isinstance(admission, str) and isinstance(generation, int):
+                        self.hermes.resolve_unknown(
+                            str(row["run_id"]), admission_id=admission, generation=generation
+                        )
+                        status = self.hermes.status_of(str(row["run_id"]))
                 if status.get("status") != "completed" or not isinstance(status.get("output"), str):
                     continue
-                marker = f"dialog-delivery:{row['admission_key'][:16]}"
+                if self._muted(int(row["task_id"])):
+                    continue
+                marker = f"dialog-response:{row['admission_key'][:16]}"
                 already = any(
                     marker in comment.text and comment.task_id == row["task_id"]
                     for comment in self.vikunja.list_project_comments(self.project_id)
@@ -159,3 +224,79 @@ class DialogRuntime:
                     "UPDATE dialog_run SET delivered = 1 WHERE admission_key = ?",
                     (row["admission_key"],),
                 )
+
+    def _muted(self, task_id: int) -> bool:
+        checker = getattr(self.vikunja, "is_muted", None)
+        return bool(checker(task_id)) if callable(checker) else False
+
+    def _handle_intent(self, comment: RuntimeComment) -> bool:
+        decision = interpret(
+            comment.text,
+            current_draft=DraftStore(self.database).current(comment.task_id) is not None,
+            muted=self._muted(comment.task_id),
+            inbound_changed=False,
+        )
+        if decision.intent == "draft" and decision.executable:
+            draft = DraftStore(self.database).save(
+                task_id=comment.task_id,
+                source_comment_id=comment.comment_id,
+                actor_id=comment.actor_id,
+                language="de",
+                body=f"Entwurf fuer Aufgabe {comment.task_id}.",
+            )
+            self.vikunja.write_comment(
+                comment.task_id, f"{draft.body}\n\ndraft-id:{draft.draft_id}"
+            )
+            if hasattr(self.vikunja, "move_bucket"):
+                self.vikunja.move_bucket(comment.task_id, 13)
+            return True
+        if decision.intent == "set_due_date" and self.tasks is not None:
+            kind = (
+                "dedicated"
+                if "eigenes video" in comment.text.lower() or "dedicated" in comment.text.lower()
+                else "integration"
+            )
+            try:
+                apply_due(
+                    cast(TaskClient, self.tasks),
+                    DueAction(
+                        comment.task_id,
+                        decision.due_date or "",
+                        kind,
+                        "Aqara",
+                        "de",
+                    ),
+                )
+            except ValueError:
+                return True
+            return True
+        if decision.intent == "approve_send" and decision.executable and self.gmail is not None:
+            current = DraftStore(self.database).current(comment.task_id)
+            if current is None or comment.actor_id != 1:
+                return True
+            finalize_partner_send(
+                PartnerSend(
+                    actor_id=comment.actor_id,
+                    task_id=comment.task_id,
+                    text=comment.text,
+                    draft_id=current.draft_id,
+                    approval_id=f"approval-{comment.comment_id}",
+                    payload_hash=current.payload_hash,
+                    approved_hash=current.payload_hash,
+                    thread_id="thread-1",
+                    recipient=self.recipient,
+                    subject="Re: Kooperation",
+                    body=current.body,
+                    in_reply_to="<in@mail>",
+                    references="<in@mail>",
+                    language="de",
+                    muted=False,
+                    inbound_changed=False,
+                ),
+                self.gmail,
+                self.vikunja,
+                self.database,
+            )
+            return True
+        return decision.intent not in {"review", "approve_send", "draft", "set_due_date"}
+

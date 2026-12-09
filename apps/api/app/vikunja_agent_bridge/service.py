@@ -55,6 +55,22 @@ def migrate(database: Path) -> int:
             """
         )
         connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS draft (
+                draft_id TEXT PRIMARY KEY,
+                task_id INTEGER NOT NULL,
+                source_comment_id INTEGER NOT NULL,
+                actor_id INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                language TEXT NOT NULL,
+                body TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                superseded_by TEXT
+            )
+            """
+        )
+        connection.execute(
             "INSERT OR REPLACE INTO service_meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )

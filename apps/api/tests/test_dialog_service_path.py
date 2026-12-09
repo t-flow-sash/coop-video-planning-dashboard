@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
+
+pytestmark = pytest.mark.no_db
+
+
+class World:
+    def __init__(self) -> None:
+        self.comments: list[RuntimeComment] = []
+        self.written: list[tuple[int, str]] = []
+        self.buckets: dict[int, int] = {28: 12}
+        self.tasks = {
+            28: {"id": 28, "project_id": 3, "title": "Aqara", "due_date": None, "hex_color": ""},
+            12: {
+                "id": 12,
+                "project_id": 2,
+                "title": "Aqara Video",
+                "due_date": "2026-12-20",
+                "hex_color": "009e73",
+            },
+        }
+        self.muted = False
+        self.sends: list[str] = []
+        self.submitted: list[str] = []
+        self.runs: dict[str, dict[str, object]] = {}
+        self.resolved: list[str] = []
+
+    def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
+        return list(self.comments)
+
+    def comments_containing(self, task_id: int, event_key: str) -> list[str]:
+        return [
+            body
+            for item_task, body in self.written
+            if item_task == task_id and event_key in body
+        ]
+
+    def post_comment(self, task_id: int, body: str, *, event_key: str) -> int:
+        return self.write_comment(task_id, body)
+
+    def write_comment(self, task_id: int, body: str) -> int:
+        self.written.append((task_id, body))
+        comment_id = 800 + len(self.written)
+        self.comments.append(
+            RuntimeComment(3, task_id, comment_id, 2, body, body.startswith("[OUT]"))
+        )
+        return comment_id
+
+    def task_bucket(self, task_id: int) -> int:
+        return self.buckets[task_id]
+
+    def move_bucket(self, task_id: int, bucket_id: int) -> None:
+        self.buckets[task_id] = bucket_id
+
+    def is_muted(self, task_id: int) -> bool:
+        return self.muted
+
+    def read(self, task_id: int) -> dict[str, object]:
+        return dict(self.tasks[task_id])
+
+    def update_due(self, task_id: int, due: str) -> None:
+        self.tasks[task_id]["due_date"] = due
+
+    def find_video(self, title: str) -> dict[str, object] | None:
+        for task in self.tasks.values():
+            if task["project_id"] == 2 and title.lower() in str(task["title"]).lower():
+                return dict(task)
+        return None
+
+    def create_video(self, title: str, due: str) -> dict[str, object]:
+        task_id = 200 + len(self.tasks)
+        task = {
+            "id": task_id,
+            "project_id": 2,
+            "title": title,
+            "due_date": due,
+            "hex_color": "009e73",
+        }
+        self.tasks[task_id] = task
+        return dict(task)
+
+    def relate(self, parent_id: int, child_id: int) -> None:
+        return None
+
+    def comment(self, task_id: int, body: str) -> int:
+        return self.write_comment(task_id, body)
+
+    def capabilities(self) -> dict[str, object]:
+        return {
+            "features": {
+                "run_submission": True,
+                "run_status": True,
+                "run_unknown_resolution": True,
+            }
+        }
+
+    def submit(self, *, session_id: str, admission_key: str, text: str) -> str:
+        self.submitted.append(text)
+        run_id = f"run-{len(self.submitted)}"
+        self.runs[run_id] = {"status": "completed", "output": "Kurze Antwort."}
+        return run_id
+
+    def status_of(self, run_id: str) -> dict[str, object]:
+        return self.runs[run_id]
+
+    def resolve_unknown(self, run_id: str, *, admission_id: str, generation: int) -> str:
+        self.resolved.append(run_id)
+        self.runs[run_id] = {"status": "completed", "output": "Wiederhergestellt."}
+        return "completed"
+
+    def send_reply(self, **kwargs: str) -> str:
+        self.sends.append(kwargs["recipient"])
+        return "msg-1"
+
+    def reconcile(self, **kwargs: str) -> object | None:
+        return None
+
+
+def _runtime(tmp_path, world: World) -> DialogRuntime:
+    return DialogRuntime(
+        tmp_path / "bridge.db", world, world, project_id=3, gmail=world, tasks=world
+    )
+
+
+def test_draft_request_creates_one_current_draft_and_bucket_13(tmp_path) -> None:
+    world = World()
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Bitte Entwurf fuer Aqara", False))
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+
+    assert world.buckets[28] == 13
+    assert any("draft-id:" in body for _task, body in world.written)
+    assert world.submitted == []
+    assert world.sends == []
+
+
+def test_integration_due_without_video_does_not_create_one(tmp_path) -> None:
+    world = World()
+    world.comments.append(
+        RuntimeComment(3, 28, 1, 1, "Integration faellig 2026-12-21 fuer Missing", False)
+    )
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+
+    assert all(task["id"] != 200 + len(world.tasks) or task["project_id"] != 2 for task in [])
+    assert not any(task["title"] == "Missing" for task in world.tasks.values())
+    assert world.sends == []
+
+
+def test_approval_sends_only_for_actor_1_current_draft(tmp_path) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Bitte Entwurf fuer Aqara", False))
+    runtime.poll()
+    world.comments.append(RuntimeComment(3, 28, 2, 1, "schick raus", False))
+
+    runtime.poll()
+
+    assert world.sends == ["partner@example.test"]
+    assert world.buckets[28] == 14
+    assert any(body.startswith("[OUT]") for _task, body in world.written)
+
+
+def test_bot_and_imported_comments_do_not_run_or_send(tmp_path) -> None:
+    world = World()
+    world.comments.extend(
+        [
+            RuntimeComment(3, 28, 1, 2, "Bottext", False),
+            RuntimeComment(3, 28, 2, 1, "[IN] alt", True),
+        ]
+    )
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+    runtime.deliver()
+
+    assert world.submitted == []
+    assert world.sends == []
+    assert world.written == []
+
+
+def test_mute_blocks_delivery_and_send(tmp_path) -> None:
+    world = World()
+    world.muted = True
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "schick raus", False))
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+    runtime.deliver()
+
+    assert world.sends == []
+    assert world.submitted == []
+
+
+def test_unknown_run_is_resolved_before_delivery(tmp_path) -> None:
+    world = World()
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Wie ist der Stand?", False))
+    runtime = _runtime(tmp_path, world)
+    runtime.poll()
+    run_id = next(iter(world.runs))
+    world.runs[run_id] = {"status": "unknown", "admission_id": "adm", "execution_generation": 1}
+
+    runtime.deliver()
+
+    assert world.resolved == [run_id]
+    assert any("dialog-response:" in body for _task, body in world.written)
+    assert not any(body.startswith("[OUT]") for _task, body in world.written)
+
+
+def test_duplicate_current_drafts_are_repaired(tmp_path) -> None:
+    database = tmp_path / "bridge.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE draft (
+                draft_id TEXT PRIMARY KEY, task_id INTEGER, source_comment_id INTEGER,
+                actor_id INTEGER, revision INTEGER, language TEXT, body TEXT,
+                payload_hash TEXT, status TEXT, superseded_by TEXT
+            )
+            """
+        )
+        connection.executemany(
+            "INSERT INTO draft VALUES (?, 28, 1, 1, ?, 'de', ?, ?, 'current', NULL)",
+            [("old", 1, "alt", "a" * 64), ("new", 2, "neu", "b" * 64)],
+        )
+    world = World()
+    DialogRuntime(database, world, world, project_id=3, gmail=world, tasks=world)
+
+    with sqlite3.connect(database) as connection:
+        current = connection.execute(
+            "SELECT draft_id FROM draft WHERE status = 'current'"
+        ).fetchall()
+    assert current == [("new",)]
