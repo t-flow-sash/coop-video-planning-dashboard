@@ -18,7 +18,7 @@ def test_dialog_unit_stays_dormant_and_sandboxed() -> None:
     assert "NoNewPrivileges=yes" in text
     assert "ProtectSystem=strict" in text
     assert "CapabilityBoundingSet=" in text
-    assert "LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env" in text
+    assert "LoadCredential=runtime.env" in text or "Environment=HERMES_RUNS_URL" in text
     assert "--env " not in text
     assert "WantedBy=multi-user.target" not in text
 

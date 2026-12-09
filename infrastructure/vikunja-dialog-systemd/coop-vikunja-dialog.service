@@ -10,7 +10,13 @@ ConditionPathExists=!/etc/coop-vikunja-dialog/restore-quarantine
 Type=oneshot
 User=coop-vikunja-dialog
 Group=coop-vikunja-dialog
-LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
+Environment=VIKUNJA_URL=http://127.0.0.1:3456
+Environment=HERMES_RUNS_URL=http://127.0.0.1:8642/p/coop-dialog
+Environment=DIALOG_STATE_DB=/var/lib/coop-vikunja-dialog/bridge.db
+Environment=DIALOG_HUMAN_USER_ID=1
+Environment=DIALOG_BOT_USER_ID=2
+StateDirectory=coop-vikunja-dialog
+ReadWritePaths=/var/lib/coop-vikunja-dialog
 ExecStart=/usr/local/libexec/coop-vikunja-dialog/run
 NoNewPrivileges=yes
 ProtectSystem=strict

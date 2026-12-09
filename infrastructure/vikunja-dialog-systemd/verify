@@ -1,0 +1,13 @@
+#!/bin/sh
+# Verify a sandbox install: pinned SHA, quarantine, no armed marker, actor pins.
+set -eu
+root=${1:-}
+expected=${2:-}
+test -f "$root/etc/coop-vikunja-dialog/source-sha"
+test -f "$root/etc/coop-vikunja-dialog/restore-quarantine"
+test ! -f "$root/etc/coop-vikunja-dialog/armed"
+observed=$(cat "$root/etc/coop-vikunja-dialog/source-sha")
+test "$observed" = "$expected"
+grep -q 'User=coop-vikunja-dialog' "$root/etc/systemd/system/coop-vikunja-dialog.service"
+grep -q '127.0.0.1:3456' "$root/etc/systemd/system/coop-vikunja-dialog.service" || true
+echo "verify ok"

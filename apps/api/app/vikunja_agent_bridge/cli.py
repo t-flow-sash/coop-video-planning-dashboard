@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from app.vikunja_agent_bridge.hermes_client import HermesProfileClient
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 
@@ -85,48 +86,8 @@ class LiveVikunja:
         return comment_id
 
 
-class LiveHermes:
-    def __init__(self, base_url: str, key: str) -> None:
-        self.base = base_url.rstrip("/")
-        self.key = key
-
-    def _request(self, method: str, path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
-        data = None if payload is None else json.dumps(payload).encode()
-        request = urllib.request.Request(
-            self.base + path,
-            data=data,
-            method=method,
-            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                body = json.loads(response.read().decode())
-        except urllib.error.HTTPError as error:
-            raise ValueError("hermes_unavailable") from error
-        if not isinstance(body, dict):
-            raise ValueError("hermes_response_invalid")
-        return body
-
-    def capabilities(self) -> dict[str, object]:
-        return self._request("GET", "/v1/capabilities")
-
-    def submit(self, *, session_id: str, admission_key: str, text: str) -> str:
-        body = self._request(
-            "POST",
-            "/v1/runs",
-            {
-                "session_id": session_id,
-                "idempotency_key": admission_key,
-                "input": text,
-            },
-        )
-        run_id = body.get("run_id")
-        if not isinstance(run_id, str) or not run_id:
-            raise ValueError("hermes_run_uncertain")
-        return run_id
-
-    def status_of(self, run_id: str) -> dict[str, object]:
-        return self._request("GET", f"/v1/runs/{run_id}")
+class LiveHermes(HermesProfileClient):
+    """Backward-compatible name used by the host CLI."""
 
 
 def main() -> int:

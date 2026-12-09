@@ -1,0 +1,27 @@
+#!/bin/sh
+# Install the dormant dialog bundle and pin the source SHA. Does not arm or start.
+set -eu
+root=${1:-}
+sha=${2:-}
+if [ -z "$root" ] || [ -z "$sha" ]; then
+  echo "usage: install-bundle <sandbox> <40-hex-sha>" >&2
+  exit 2
+fi
+case "$sha" in
+  *[!0-9a-f]*|?????????????????????????????????????????) ;;
+  *) echo "sha_invalid" >&2; exit 2 ;;
+esac
+src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+install -d -m 0755 \
+  "$root/etc/systemd/system" \
+  "$root/etc/coop-vikunja-dialog" \
+  "$root/usr/local/libexec/coop-vikunja-dialog" \
+  "$root/var/lib/coop-vikunja-dialog"
+install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
+install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
+install -m 0755 "$src/run" "$root/usr/local/libexec/coop-vikunja-dialog/run"
+printf '%s\n' "$sha" > "$root/etc/coop-vikunja-dialog/source-sha"
+printf '%s\n' quarantined > "$root/etc/coop-vikunja-dialog/restore-quarantine"
+chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha"
+chmod 0600 "$root/etc/coop-vikunja-dialog/restore-quarantine"
+echo "installed dormant $sha"

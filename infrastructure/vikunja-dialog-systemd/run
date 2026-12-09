@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run one dialog command from the pinned source tree. Never prints credentials.
+set -eu
+command=${1:-health}
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+export PYTHONPATH="$root/apps/api${PYTHONPATH:+:$PYTHONPATH}"
+export DIALOG_SOURCE_SHA="${DIALOG_SOURCE_SHA:-$(git -C "$root" rev-parse HEAD)}"
+exec python3 -m app.vikunja_agent_bridge.service "$command"
