@@ -140,6 +140,43 @@ def test_baseline_resumes_durable_preparing_snapshot_after_crash(tmp_path) -> No
     assert [int(row[0]) for row in seen] == [10]
 
 
+def test_baseline_resumes_after_mute_inventory_failure_without_catch_up(tmp_path) -> None:
+    class MuteFailureVikunja(FakeVikunja):
+        fail_mute = True
+
+        def is_muted(self, task_id: int) -> bool:
+            if self.fail_mute:
+                raise ValueError("labels_unavailable")
+            return super().is_muted(task_id)
+
+    vikunja = MuteFailureVikunja()
+    vikunja.task_ids.add(28)
+    vikunja.comments.append(RuntimeComment(3, 28, 10, 1, "Altbestand", False))
+    runtime = runtime_for(tmp_path, vikunja, FakeHermes())
+
+    with pytest.raises(ValueError, match="labels_unavailable"):
+        runtime.baseline()
+    with runtime._connect() as connection:
+        row = connection.execute(
+            "SELECT state,cutoff,task_denominator FROM baseline_generation"
+        ).fetchone()
+        assert tuple(row) == ("PREPARING", 10, 1)
+
+    vikunja.task_ids.add(30)
+    vikunja.comments.append(RuntimeComment(3, 30, 11, 1, "Neu nach Cutoff", False))
+    vikunja.fail_mute = False
+    receipt = runtime.baseline()
+
+    assert receipt["state"] == "SEALED"
+    assert receipt["cutoff"] == 10
+    assert receipt["task_denominator"] == 1
+    with runtime._connect() as connection:
+        seen = connection.execute(
+            "SELECT comment_id FROM seen_comment ORDER BY comment_id"
+        ).fetchall()
+    assert [int(row[0]) for row in seen] == [10]
+
+
 def test_new_human_comment_delivers_exactly_one_marked_reply(tmp_path) -> None:
     vikunja = FakeVikunja()
     vikunja.comments.append(RuntimeComment(3, 28, 10, 1, "alter stand", False))

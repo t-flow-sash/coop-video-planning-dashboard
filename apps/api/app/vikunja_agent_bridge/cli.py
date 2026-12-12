@@ -127,6 +127,9 @@ class LiveVikunja:
         return comment_id
 
     def is_muted(self, task_id: int) -> bool:
+        if self.client is None:
+            raise ValueError("vikunja_client_missing")
+        client: Any = self.client
         pending = [task_id]
         visited: set[int] = set()
         while pending:
@@ -134,9 +137,23 @@ class LiveVikunja:
             if current in visited:
                 raise ValueError("task_relation_cycle")
             visited.add(current)
-            task = self._get(f"/tasks/{current}")
-            labels = task.get("labels")
-            if not isinstance(labels, list) or not all(isinstance(label, dict) for label in labels):
+            task = client.get_task(current)
+            task_identity = task.get("id") if isinstance(task, dict) else None
+            if (
+                isinstance(task_identity, bool)
+                or not isinstance(task_identity, int)
+                or task_identity != current
+            ):
+                raise ValueError("task_identity_invalid")
+            labels = client.task_labels(current)
+            if not isinstance(labels, list) or not all(
+                isinstance(label, dict)
+                and isinstance(label.get("id"), int)
+                and not isinstance(label.get("id"), bool)
+                and int(label["id"]) > 0
+                and isinstance(label.get("title"), str)
+                for label in labels
+            ):
                 raise ValueError("labels_unavailable")
             if any(str(label.get("title", "")).casefold() == "mute" for label in labels):
                 return True

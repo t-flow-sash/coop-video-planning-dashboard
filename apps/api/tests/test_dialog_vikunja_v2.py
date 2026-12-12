@@ -384,6 +384,118 @@ class IdentityHttp:
         raise AssertionError(f"unexpected URL: {url}")
 
 
+class TaskLabelHttp:
+    def __init__(self, pages: list[dict[str, object] | tuple[int, dict[str, object]]]) -> None:
+        self.pages = pages
+        self.calls: list[str] = []
+
+    def request(self, method: str, url: str, *, headers=None, body=None):
+        assert method == "GET"
+        self.calls.append(url)
+        page = int(url.split("page=", 1)[1].split("&", 1)[0])
+        response = self.pages[page - 1]
+        return response if isinstance(response, tuple) else (200, response)
+
+
+def _label_page(
+    *,
+    items: list[object],
+    page: int = 1,
+    per_page: int = 50,
+    total: int | None = None,
+    total_pages: int = 1,
+) -> dict[str, object]:
+    return {
+        "$schema": "http://127.0.0.1:3456/api/v2/schemas/PaginatedLabelWithTaskID.json",
+        "items": items,
+        "page": page,
+        "per_page": per_page,
+        "total": len(items) if total is None else total,
+        "total_pages": total_pages,
+    }
+
+
+def _label_client(http: TaskLabelHttp) -> VikunjaV2Client:
+    return VikunjaV2Client(
+        "http://127.0.0.1:3456",
+        "token",
+        project_id=3,
+        view_id=16,
+        http=http,
+    )
+
+
+def test_task_labels_accept_live_empty_and_nonempty_shapes() -> None:
+    empty = TaskLabelHttp([_label_page(items=[], total=0, total_pages=0)])
+    present = TaskLabelHttp([_label_page(items=[{"id": 3, "title": "mute", "description": ""}])])
+
+    assert _label_client(empty).task_labels(20) == []
+    assert _label_client(present).task_labels(20) == [{"id": 3, "title": "mute", "description": ""}]
+
+
+def test_task_labels_collect_full_multi_page_inventory() -> None:
+    http = TaskLabelHttp(
+        [
+            _label_page(
+                items=[{"id": 1, "title": "a"}, {"id": 2, "title": "b"}],
+                page=1,
+                per_page=2,
+                total=3,
+                total_pages=2,
+            ),
+            _label_page(
+                items=[{"id": 3, "title": "c"}],
+                page=2,
+                per_page=2,
+                total=3,
+                total_pages=2,
+            ),
+        ]
+    )
+
+    assert [row["id"] for row in _label_client(http)._paginate_task_labels(20, per_page=2)] == [
+        1,
+        2,
+        3,
+    ]
+    assert len(http.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        [_label_page(items=["bad"])],
+        [_label_page(items=[{"id": True, "title": "mute"}])],
+        [_label_page(items=[{"id": 3, "title": None}])],
+        [_label_page(items=[{"id": 3, "title": "mute", "task_id": True}])],
+        [_label_page(items=[{"id": 3, "title": "mute", "task_id": 21}])],
+        [_label_page(items=[], page=True, total=0, total_pages=0)],
+        [_label_page(items=[], per_page=49, total=0, total_pages=0)],
+        [_label_page(items=[{"id": 3, "title": "mute"}], total=1, total_pages=0)],
+        [_label_page(items=[], total=1, total_pages=0)],
+        [_label_page(items=[{"id": 3, "title": "mute"}], total=2, total_pages=1)],
+        [
+            _label_page(items=[{"id": 3, "title": "mute"}], page=1, total=2, total_pages=2),
+            _label_page(items=[{"id": 3, "title": "mute"}], page=2, total=2, total_pages=2),
+        ],
+        [
+            _label_page(items=[{"id": 3, "title": "mute"}], page=1, total=2, total_pages=2),
+            _label_page(items=[{"id": 4, "title": "other"}], page=1, total=2, total_pages=2),
+        ],
+        [
+            _label_page(items=[{"id": 3, "title": "mute"}], page=1, total=2, total_pages=2),
+            _label_page(items=[{"id": 4, "title": "other"}], page=2, total=3, total_pages=2),
+        ],
+        [(500, _label_page(items=[], total=0, total_pages=0))],
+    ],
+)
+def test_task_labels_reject_malformed_wrong_task_duplicate_loop_and_count_drift(
+    pages: list[dict[str, object] | tuple[int, dict[str, object]]],
+) -> None:
+    with pytest.raises(VikunjaError, match="vikunja_label_pagination_invalid"):
+        _label_client(TaskLabelHttp(pages)).task_labels(20)
+
+
 def test_project_owner_uses_exact_project_read_without_share_scope() -> None:
     http = IdentityHttp({"id": 3, "owner": {"id": 1}}, {"id": 2})
     client = VikunjaV2Client(

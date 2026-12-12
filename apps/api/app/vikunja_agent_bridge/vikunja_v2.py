@@ -254,6 +254,89 @@ class VikunjaV2Client:
     def list_comments(self, task_id: int) -> list[dict[str, object]]:
         return self._paginate_comments(task_id, per_page=50)
 
+    def _paginate_task_labels(self, task_id: int, *, per_page: int) -> list[dict[str, object]]:
+        """Read the authoritative per-task label relation, including empty pages."""
+        collected: list[dict[str, object]] = []
+        seen_ids: set[int] = set()
+        expected_pages: int | None = None
+        expected_total: int | None = None
+        page = 1
+        while True:
+            status, payload = self._http.request(
+                "GET",
+                f"{self.base_url}/api/v2/tasks/{task_id}/labels?page={page}&per_page={per_page}",
+                headers=self._headers(),
+            )
+            items = payload.get("items")
+            reported_page = payload.get("page")
+            reported_per_page = payload.get("per_page")
+            reported_pages = payload.get("total_pages")
+            reported_total = payload.get("total")
+            if (
+                status != 200
+                or not isinstance(items, list)
+                or not all(isinstance(item, dict) for item in items)
+                or isinstance(reported_page, bool)
+                or not isinstance(reported_page, int)
+                or reported_page != page
+                or isinstance(reported_per_page, bool)
+                or not isinstance(reported_per_page, int)
+                or reported_per_page != per_page
+                or isinstance(reported_pages, bool)
+                or not isinstance(reported_pages, int)
+                or not 0 <= reported_pages <= 100
+                or isinstance(reported_total, bool)
+                or not isinstance(reported_total, int)
+                or reported_total < 0
+            ):
+                raise VikunjaError("vikunja_label_pagination_invalid")
+            if reported_total == 0:
+                if page != 1 or reported_pages != 0 or items:
+                    raise VikunjaError("vikunja_label_pagination_invalid")
+                return []
+            if reported_pages < 1 or reported_pages != (reported_total + per_page - 1) // per_page:
+                raise VikunjaError("vikunja_label_pagination_invalid")
+            if expected_pages is None:
+                expected_pages = reported_pages
+                expected_total = reported_total
+            elif reported_pages != expected_pages or reported_total != expected_total:
+                raise VikunjaError("vikunja_label_pagination_invalid")
+            expected_items = (
+                per_page
+                if page < reported_pages
+                else reported_total - per_page * (reported_pages - 1)
+            )
+            if len(items) != expected_items:
+                raise VikunjaError("vikunja_label_pagination_invalid")
+            for item in items:
+                raw_id = item.get("id")
+                title = item.get("title")
+                item_task_id = item.get("task_id") if "task_id" in item else task_id
+                if (
+                    isinstance(raw_id, bool)
+                    or not isinstance(raw_id, int)
+                    or raw_id <= 0
+                    or raw_id in seen_ids
+                    or not isinstance(title, str)
+                    or isinstance(item_task_id, bool)
+                    or not isinstance(item_task_id, int)
+                    or item_task_id != task_id
+                ):
+                    raise VikunjaError("vikunja_label_pagination_invalid")
+                seen_ids.add(raw_id)
+                collected.append(item)
+            if page == expected_pages:
+                break
+            page += 1
+        if expected_total != len(collected):
+            raise VikunjaError("vikunja_label_pagination_invalid")
+        return collected
+
+    def task_labels(self, task_id: int) -> list[dict[str, object]]:
+        if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id <= 0:
+            raise VikunjaError("vikunja_label_pagination_invalid")
+        return self._paginate_task_labels(task_id, per_page=50)
+
     def comments_containing(self, task_id: int, event_key: str) -> list[str]:
         marker = f"Event-Key: {event_key}"
         return [
