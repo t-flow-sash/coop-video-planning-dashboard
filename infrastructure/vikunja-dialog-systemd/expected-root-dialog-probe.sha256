@@ -9,7 +9,7 @@ a7e829a4f8293416f7f06228b1da60d68fd164bab97b1aaf877c8d4e5d904021  usr/local/libe
 c42e0c8c8c0c9b79488210b9cccfbc7d79c20fa2a823c72917ed8063d4ed4fac  usr/local/libexec/coop-vikunja-dialog-probe/gate
 a654f57db2cfd217589e5069748dec376fc3e2da153d2f6b685a04bbc5bac6c1  usr/local/libexec/coop-vikunja-dialog-probe/install-bundle
 e7d3d974ed3157e19b090341000e2fe1cabaa58179dc92fce6b28a9b078dd2c2  usr/local/libexec/coop-vikunja-dialog-probe/migrate-state
-89b6cc67d4c980e3e5a612e0693a3043115bc41f9c17bf41253573ee8795bc84  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
+5b356eb916f6e87736b131b138dbcbafeeb6976564a4ebe4e81a620a927ecb6b  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
 97f4132fbb39c394ed91cca94421ebad0aa82f78b16e9c39c3e72868b0ee9c07  usr/local/libexec/coop-vikunja-dialog-probe/quarantine
 247d119847bcf9325858a1a0017bb5f9754e2d0c28c2e8567184a8790da419c4  usr/local/libexec/coop-vikunja-dialog-probe/release-tree
 2dbf0051759c6b19e2a726af54bd43e254a91a1e2eba5b62d2566aa82bfe2faa  usr/local/libexec/coop-vikunja-dialog-probe/rollback
@@ -71,7 +71,7 @@ cc8605310b67da59df695420e8ebf8f5e534edf4a52b3ea02c3ccb7562ec6d40  usr/local/libe
 fbea52b382f20ff994f88c6489cffcf492c88a844b09ba139d04b103b503dcfc  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/safety.py
 b0c8b0d8fd65c51b0a43973b9094066a8f31326a0324c499f38447f657471622  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/sendgate.py
 0ae0c9ac1ff00ea974214be11e5858b2c29c63b5138ae203439433b6a21937df  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/service.py
-670a8f825bf02863a78eba037729d6944d0a0546dde7c9a3b1a96f26cf1fd531  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/vikunja_v2.py
+94cbc6a93a8a151894ce7ea54da0619f4868b169915a933f55dad4f99afa607a  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/vikunja_v2.py
 73f88ccfd01601003b601412bad4e91d61903e68dbe1c5d27d04df83d44f9f92  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/worker.py
 2769b5cb73f5c6cba138b839826624a4010509733daeb0d6a12d2b1ac6f748a8  usr/local/libexec/coop-vikunja-dialog-probe/test-negative-dialog-matrix
 4e759b2994ee6e239ad2f651b882c47fc56bb8db7a762199a0defd4574c4de78  usr/local/libexec/coop-vikunja-dialog-probe/test-root-dialog-lifecycle

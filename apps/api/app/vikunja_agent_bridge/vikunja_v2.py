@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from app.vikunja_agent_bridge.operations import VideoCreateAction
@@ -464,4 +464,4 @@ class VikunjaV2Client:
         owner_id = owner.get("id") if isinstance(owner, dict) else None
         if not isinstance(owner_id, int) or isinstance(owner_id, bool) or owner_id <= 0:
             raise VikunjaError("vikunja_identity_failed")
-        return cast(int, owner_id)
+        return owner_id
