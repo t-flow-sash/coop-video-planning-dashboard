@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from app.vikunja_agent_bridge.service import actor_preflight, dispatch
+from app.vikunja_agent_bridge.service import actor_preflight, dispatch, sqlite_state_digest
 
 pytestmark = pytest.mark.no_db
 
@@ -45,6 +45,7 @@ def test_health_reports_baselined_legacy_db(tmp_path, monkeypatch) -> None:
             "comment_admission",
             "draft_binding",
             "send_intent_v2",
+            "task_mute_state",
         } <= tables
 
 
@@ -67,6 +68,39 @@ def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch
     assert payload["outcome"] == "shadow"
     assert payload["submitted"] == 0
     assert payload["comments"] == 177
+
+
+def test_shadow_rejects_runtime_build_state_mutation_with_same_row_count(
+    tmp_path, monkeypatch
+) -> None:
+    database = tmp_path / "bridge.db"
+    _legacy_db(database, 1)
+    monkeypatch.setenv("DIALOG_STATE_DB", str(database))
+
+    class ShadowRuntime:
+        def shadow(self) -> dict[str, int]:
+            return {"comments": 1, "submitted": 0, "writes": 0}
+
+    def mutating_builder(_database):
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE seen_comment SET task_id=29 WHERE comment_id=1")
+        return ShadowRuntime()
+
+    monkeypatch.setattr("app.vikunja_agent_bridge.cli.build_runtime", mutating_builder)
+
+    with pytest.raises(ValueError, match="shadow_database_mutated"):
+        dispatch(["shadow"])
+
+
+def test_shadow_digest_covers_schema_and_index_mutation(tmp_path) -> None:
+    database = tmp_path / "bridge.db"
+    _legacy_db(database, 1)
+    before = sqlite_state_digest(database)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE INDEX unexpected_shadow_index ON seen_comment(task_id)")
+
+    assert sqlite_state_digest(database) != before
 
 
 class ActorEvidence:

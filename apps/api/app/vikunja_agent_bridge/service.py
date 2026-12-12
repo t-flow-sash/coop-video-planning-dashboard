@@ -6,6 +6,7 @@ migrated in place. Baseline rows are never deleted.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -13,7 +14,39 @@ import sys
 from pathlib import Path
 from typing import Protocol
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+
+def sqlite_state_digest(database: Path) -> str:
+    """Digest complete logical SQLite state, independent of page layout/WAL."""
+    if not database.exists():
+        return "missing"
+    with sqlite3.connect(database) as connection:
+        schema_version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+        schema_objects = [
+            (str(row[0]), str(row[1]), str(row[2] or ""))
+            for row in connection.execute(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            )
+        ]
+        tables = [name for kind, name, _sql in schema_objects if kind == "table"]
+        rows_by_table: list[object] = []
+        for table in tables:
+            columns = [str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')]
+            order = ",".join(f'"{column}"' for column in columns)
+            rows = [
+                tuple(row)
+                for row in connection.execute(f'SELECT {order} FROM "{table}" ORDER BY {order}')
+            ]
+            rows_by_table.append((table, rows))
+    return hashlib.sha256(
+        json.dumps(
+            (schema_version, schema_objects, rows_by_table),
+            default=str,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
 class ActorEvidence(Protocol):
@@ -111,6 +144,13 @@ def migrate(database: Path) -> int:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS task_mute_state (
+                task_id INTEGER PRIMARY KEY,
+                muted INTEGER NOT NULL CHECK(muted IN (0, 1)),
+                generation INTEGER NOT NULL DEFAULT 0,
+                last_comment_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         connection.execute(
@@ -185,9 +225,12 @@ def dispatch(argv: list[str]) -> str:
         raise ValueError("command_unknown")
     from app.vikunja_agent_bridge.cli import build_runtime
 
+    shadow_before = sqlite_state_digest(database) if command == "shadow" else ""
     runtime = build_runtime(database)
     if command == "shadow":
         result = runtime.shadow()
+        if sqlite_state_digest(database) != shadow_before:
+            raise ValueError("shadow_database_mutated")
         return json.dumps({"outcome": "shadow", "command": "shadow", **result})
     if command == "baseline":
         runtime.baseline()

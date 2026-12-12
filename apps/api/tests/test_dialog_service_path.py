@@ -124,6 +124,7 @@ class World:
                 "run_submission": True,
                 "run_status": True,
                 "run_unknown_resolution": True,
+                "runs_idempotency": {"durable": True, "retention_seconds": 86400},
             }
         }
 
@@ -300,6 +301,42 @@ def test_duplicate_current_drafts_are_repaired(tmp_path) -> None:
     assert current == [("new",)]
 
 
+def test_repeated_runtime_initialization_is_schema_read_only(tmp_path) -> None:
+    database = tmp_path / "bridge.db"
+    world = World()
+    first = DialogRuntime(database, world, world, project_id=3, gmail=world, tasks=world)
+    first.bindings.register(CaseBinding(28, "aqara-main", 12))
+    with sqlite3.connect(database) as connection:
+        before = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+
+    DialogRuntime(database, world, world, project_id=3, gmail=world, tasks=world)
+
+    with sqlite3.connect(database) as connection:
+        after = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+    assert after == before
+
+
+def test_runtime_rejects_weakened_current_draft_index(tmp_path) -> None:
+    database = tmp_path / "bridge.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE draft (
+                draft_id TEXT PRIMARY KEY, task_id INTEGER, source_comment_id INTEGER,
+                actor_id INTEGER, revision INTEGER, language TEXT, body TEXT,
+                payload_hash TEXT, status TEXT, superseded_by TEXT
+            )
+            """
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX draft_one_current ON draft(task_id) WHERE status = 'current' AND 0"
+        )
+    world = World()
+
+    with pytest.raises(ValueError, match="draft_index_invalid"):
+        DialogRuntime(database, world, world, project_id=3, gmail=world, tasks=world)
+
+
 def test_comment_checkpoint_retries_after_provider_failure_and_review_is_deduplicated(
     tmp_path,
 ) -> None:
@@ -357,3 +394,66 @@ def test_due_date_updates_bound_tasks_and_calendar_with_readback(tmp_path) -> No
     assert world.tasks[12]["due_date"] == "2026-12-21"
     assert len(calendar.events) == 1
     assert next(iter(calendar.events.values()))["start"] == {"date": "2026-12-21"}
+
+
+def test_runtime_rejects_submission_without_durable_idempotency(tmp_path) -> None:
+    world = World()
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Wie ist der Stand?", False))
+    world.capabilities = lambda: {  # type: ignore[method-assign]
+        "features": {
+            "run_submission": True,
+            "run_status": True,
+            "run_unknown_resolution": True,
+        }
+    }
+    runtime = _runtime(tmp_path, world)
+
+    with pytest.raises(ValueError, match="capabilities_incomplete"):
+        runtime.poll()
+
+    assert world.submitted == []
+
+
+def test_mute_generation_rebaselines_without_unmute_catch_up(tmp_path) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    runtime.poll()  # Persist the initial unmuted generation.
+
+    world.muted = True
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Während mute", False))
+    runtime.poll()
+    world.muted = False
+    world.comments.append(RuntimeComment(3, 28, 2, 1, "Vor Unmute-Poll", False))
+    runtime.poll()
+
+    assert world.submitted == []
+
+    world.comments.append(RuntimeComment(3, 28, 3, 1, "Wie ist der neue Stand?", False))
+    runtime.poll()
+    assert world.submitted == ["Wie ist der neue Stand?"]
+
+
+def test_shadow_detects_same_cardinality_database_update(tmp_path) -> None:
+    world = World()
+    database = tmp_path / "bridge.db"
+    runtime = _runtime(tmp_path, world)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO dialog_run(admission_key,task_id,run_id,delivered) "
+            "VALUES ('admission',28,'before',1)"
+        )
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "[IN] Nachricht", True))
+
+    original = world.reply_context
+
+    def mutating_reply_context(message_id: str) -> SimpleNamespace:
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "UPDATE dialog_run SET run_id='after' WHERE admission_key='admission'"
+            )
+        return original(message_id)
+
+    world.reply_context = mutating_reply_context  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="shadow_state_mutated"):
+        runtime.shadow()

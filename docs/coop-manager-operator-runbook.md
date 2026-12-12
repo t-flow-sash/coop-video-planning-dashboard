@@ -118,7 +118,9 @@ Evidence außerhalb des Repos, ohne PII/Secrets speichern. Beide Läufe müssen 
 
 Zusätzlich alle nicht kurzgeschlossenen Read-only-Abhängigkeiten prüfen: Gmail-Thread/MIME/Teilnehmer, letzter Inbound, Task/Aktivität/Topologie, Bot-Profil und Projekt-Allowlist.
 
-Jeder Shadow-Record muss mindestens `comments`, `inbounds`, `bindings`, `package_bindings`, `muted`, `send_ready`, `approvals`, `outbox`, `send_uncertain`, `submitted=0` und `writes=0` enthalten. Der Worker liest dabei jedes Binding gegen die Live-Tasks/Relationen, ermittelt aktuelle Draft-/Approval-/Outbox-Zustände und vergleicht vor/nach dem Lauf die persistenten Ledger-Zähler. Ein fehlendes Binding, eine abweichende Relation, ein nicht eindeutig lesbarer Kommentar oder irgendeine State-Änderung blockiert den Shadow.
+Jeder Shadow-Record muss mindestens `comments`, `inbounds`, `bindings`, `package_bindings`, `muted`, `send_ready`, `approvals`, `outbox`, `send_uncertain`, `submitted=0` und `writes=0` enthalten. Der Worker liest dabei jedes Binding gegen die Live-Tasks/Relationen und ermittelt aktuelle Draft-/Approval-/Outbox-Zustände. Mutierende Transportmethoden werden im Shadow durch messende Read-only-Guards blockiert; zusätzlich werden vollständige kanonische Tabelleninhalte innerhalb der Runtime und der komplette logische SQLite-Zustand bereits vor dem Runtime-Aufbau sowie nach dem Lauf verglichen. Eine Schema-Reparatur, ein Update bei unveränderter Zeilenzahl, ein Submit-/Write-Versuch, ein fehlendes Binding, eine abweichende Relation oder ein nicht eindeutig lesbarer Kommentar ist ein Blocker. Deshalb müssen Migration, Binding-Import und Baseline vor dem ersten Shadow abgeschlossen sein.
+
+Vor jedem Poll attestiert die Runtime außerdem Hermes-Run-Submission, Status, Unknown-Reconciliation sowie durable Idempotency mit mindestens 86.400 Sekunden Retention. Fehlt diese Zusage, erfolgt kein Submit.
 
 ## Aktivierung nach Reviewer-PASS
 

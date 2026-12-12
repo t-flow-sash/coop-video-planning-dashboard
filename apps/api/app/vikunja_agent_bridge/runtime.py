@@ -7,13 +7,14 @@ seen during baseline and never become runs.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
 
 from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
@@ -31,6 +32,39 @@ class RuntimeComment:
     actor_id: int
     text: str
     imported: bool
+
+
+class _ShadowGuard:
+    """Reject and count every mutating transport call during shadow."""
+
+    _MUTATIONS: ClassVar[set[str]] = {
+        "comment",
+        "create_video",
+        "insert_event",
+        "move_bucket",
+        "post_comment",
+        "relate",
+        "send_reply",
+        "submit",
+        "update_due",
+        "update_event",
+        "write_comment",
+    }
+
+    def __init__(self, target: object) -> None:
+        self.target = target
+        self.attempted: list[str] = []
+
+    def __getattr__(self, name: str) -> object:
+        value = getattr(self.target, name)
+        if name not in self._MUTATIONS or not callable(value):
+            return value
+
+        def blocked(*args: object, **kwargs: object) -> None:
+            self.attempted.append(name)
+            raise RuntimeError(f"shadow_write_attempt:{name}")
+
+        return blocked
 
 
 class DialogRuntime:
@@ -94,6 +128,13 @@ class DialogRuntime:
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY(instance_key, comment_id)
                 );
+                CREATE TABLE IF NOT EXISTS task_mute_state (
+                    task_id INTEGER PRIMARY KEY,
+                    muted INTEGER NOT NULL CHECK(muted IN (0, 1)),
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    last_comment_id INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
             self._repair_drafts(connection)
@@ -104,6 +145,19 @@ class DialogRuntime:
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         if "draft" not in tables:
+            return
+        index = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='draft_one_current'"
+        ).fetchone()
+        if index is not None:
+            normalized = " ".join(str(index[0]).lower().split())
+            expected = {
+                "create unique index draft_one_current on draft(task_id) where status = 'current'",
+                "create unique index if not exists draft_one_current on draft(task_id) "
+                "where status = 'current'",
+            }
+            if normalized not in expected:
+                raise ValueError("draft_index_invalid")
             return
         rows = connection.execute(
             "SELECT task_id, draft_id, revision FROM draft "
@@ -118,7 +172,6 @@ class DialogRuntime:
                     "UPDATE draft SET status = 'superseded', superseded_by = ? WHERE draft_id = ?",
                     (grouped[-1]["draft_id"], stale["draft_id"]),
                 )
-        connection.execute("DROP INDEX IF EXISTS draft_one_current")
         connection.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS draft_one_current
@@ -138,8 +191,26 @@ class DialogRuntime:
                 "VALUES (?, ?, ?, 'IGNORED')",
                 [(self.instance_key, item.comment_id, item.task_id) for item in comments],
             )
+        self._sync_mute_state(comments, baseline=True)
 
     def shadow(self) -> dict[str, int]:
+        guards = {
+            "vikunja": _ShadowGuard(self.vikunja),
+            "hermes": _ShadowGuard(self.hermes),
+            "gmail": _ShadowGuard(self.gmail) if self.gmail is not None else None,
+            "tasks": _ShadowGuard(self.tasks) if self.tasks is not None else None,
+        }
+        original = (self.vikunja, self.hermes, self.gmail, self.tasks)
+        self.vikunja = guards["vikunja"]
+        self.hermes = guards["hermes"]
+        self.gmail = guards["gmail"]
+        self.tasks = guards["tasks"]
+        try:
+            return self._shadow_guarded(guards)
+        finally:
+            self.vikunja, self.hermes, self.gmail, self.tasks = original
+
+    def _shadow_guarded(self, guards: dict[str, _ShadowGuard | None]) -> dict[str, int]:
         features = self.hermes.capabilities().get("features")
         if not isinstance(features, dict) or features.get("run_submission") is not True:
             raise ValueError("capabilities_incomplete")
@@ -199,7 +270,8 @@ class DialogRuntime:
             if decision.intent == "approve_send" and decision.executable:
                 self._fresh_partner_send(comment)
                 approvals += 1
-        if self._shadow_state() != before:
+        after = self._shadow_state()
+        if after != before:
             raise RuntimeError("shadow_state_mutated")
         return {
             "comments": len(comments),
@@ -211,8 +283,8 @@ class DialogRuntime:
             "approvals": approvals,
             "outbox": outbox,
             "send_uncertain": uncertain,
-            "submitted": 0,
-            "writes": 0,
+            "submitted": len(guards["hermes"].attempted) if guards["hermes"] else 0,
+            "writes": sum(len(guard.attempted) for guard in guards.values() if guard),
         }
 
     @staticmethod
@@ -222,7 +294,7 @@ class DialogRuntime:
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
 
-    def _shadow_state(self) -> tuple[tuple[str, int], ...]:
+    def _shadow_state(self) -> tuple[str, int]:
         with self._connect() as connection:
             tables = self._table_names(connection)
             watched = {
@@ -231,11 +303,104 @@ class DialogRuntime:
                 "dialog_run",
                 "draft",
                 "send_intent_v2",
+                "task_mute_state",
             }
-            return tuple(
-                (table, int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]))
-                for table in sorted(watched & tables)
+            snapshot: list[tuple[str, list[tuple[object, ...]]]] = []
+            for table in sorted(watched & tables):
+                columns = [str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")]
+                order = ",".join(f'"{column}"' for column in columns)
+                rows = [
+                    tuple(row)
+                    for row in connection.execute(f'SELECT {order} FROM "{table}" ORDER BY {order}')
+                ]
+                snapshot.append((table, rows))
+            digest = hashlib.sha256(
+                json.dumps(snapshot, sort_keys=True, default=str, separators=(",", ":")).encode()
+            ).hexdigest()
+            runs = int(
+                connection.execute("SELECT count(*) FROM dialog_run").fetchone()[0]
+                if "dialog_run" in tables
+                else 0
             )
+            return digest, runs
+
+    def _invalidate_for_mute_transition(
+        self,
+        connection: sqlite3.Connection,
+        task_id: int,
+        comments: list[RuntimeComment],
+    ) -> None:
+        tables = self._table_names(connection)
+        if "draft" in tables:
+            connection.execute(
+                "UPDATE draft SET status='superseded', superseded_by=NULL "
+                "WHERE task_id=? AND status='current'",
+                (task_id,),
+            )
+        connection.execute("UPDATE dialog_run SET delivered=1 WHERE task_id=?", (task_id,))
+        for comment in comments:
+            connection.execute(
+                "INSERT INTO comment_admission(instance_key,comment_id,task_id,status,error) "
+                "VALUES (?, ?, ?, 'IGNORED', 'mute_generation_changed') "
+                "ON CONFLICT(instance_key,comment_id) DO UPDATE SET "
+                "status='IGNORED',error='mute_generation_changed',updated_at=CURRENT_TIMESTAMP",
+                (self.instance_key, comment.comment_id, task_id),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO seen_comment(comment_id,task_id) VALUES (?,?)",
+                (comment.comment_id, task_id),
+            )
+
+    def _sync_mute_state(
+        self, comments: list[RuntimeComment], *, baseline: bool = False
+    ) -> set[int]:
+        """Persist mute generations and re-baseline every transition.
+
+        Returning task ids must be skipped for this poll. This makes unmute a
+        no-catch-up boundary instead of a release of queued work.
+        """
+        by_task: dict[int, list[RuntimeComment]] = {}
+        for comment in comments:
+            by_task.setdefault(comment.task_id, []).append(comment)
+        with self._connect() as connection:
+            if "case_binding" in self._table_names(connection):
+                for row in connection.execute("SELECT coop_task_id FROM case_binding"):
+                    by_task.setdefault(int(row[0]), [])
+            skip: set[int] = set()
+            for task_id, task_comments in by_task.items():
+                muted = self._muted(task_id)
+                maximum = max((item.comment_id for item in task_comments), default=0)
+                row = connection.execute(
+                    "SELECT muted,generation FROM task_mute_state WHERE task_id=?", (task_id,)
+                ).fetchone()
+                if row is None:
+                    connection.execute(
+                        "INSERT INTO task_mute_state(task_id,muted,generation,last_comment_id) "
+                        "VALUES (?,?,0,?)",
+                        (task_id, int(muted), maximum),
+                    )
+                    if baseline or muted:
+                        self._invalidate_for_mute_transition(connection, task_id, task_comments)
+                        skip.add(task_id)
+                    continue
+                changed = bool(row["muted"]) != muted
+                if changed:
+                    self._invalidate_for_mute_transition(connection, task_id, task_comments)
+                    connection.execute(
+                        "UPDATE task_mute_state SET muted=?,generation=?,last_comment_id=?,"
+                        "updated_at=CURRENT_TIMESTAMP WHERE task_id=?",
+                        (int(muted), int(row["generation"]) + 1, maximum, task_id),
+                    )
+                    skip.add(task_id)
+                elif muted:
+                    self._invalidate_for_mute_transition(connection, task_id, task_comments)
+                    connection.execute(
+                        "UPDATE task_mute_state SET last_comment_id=?,updated_at=CURRENT_TIMESTAMP "
+                        "WHERE task_id=?",
+                        (maximum, task_id),
+                    )
+                    skip.add(task_id)
+            return skip
 
     def _session(self, connection: sqlite3.Connection, task_id: int) -> str:
         row = connection.execute(
@@ -252,18 +417,27 @@ class DialogRuntime:
 
     def poll(self) -> None:
         features = self.hermes.capabilities().get("features")
+        idempotency = features.get("runs_idempotency") if isinstance(features, dict) else None
+        retention = idempotency.get("retention_seconds") if isinstance(idempotency, dict) else None
         if (
             not isinstance(features, dict)
             or features.get("run_submission") is not True
             or features.get("run_status") is not True
             or features.get("run_unknown_resolution") is not True
+            or not isinstance(idempotency, dict)
+            or idempotency.get("durable") is not True
+            or not isinstance(retention, int)
+            or retention < 86400
         ):
             raise ValueError("capabilities_incomplete")
         comments = sorted(
             self.vikunja.list_project_comments(self.project_id),
             key=lambda item: (item.task_id, item.comment_id),
         )
+        skip_tasks = self._sync_mute_state(comments)
         for comment in comments:
+            if comment.task_id in skip_tasks:
+                continue
             with self._connect() as connection:
                 row = connection.execute(
                     "SELECT status FROM comment_admission WHERE instance_key=? AND comment_id=?",
@@ -397,7 +571,19 @@ class DialogRuntime:
 
     def _muted(self, task_id: int) -> bool:
         checker = getattr(self.vikunja, "is_muted", None)
-        return bool(checker(task_id)) if callable(checker) else False
+        if not callable(checker):
+            return False
+        if bool(checker(task_id)):
+            return True
+        try:
+            binding = self.bindings.require(task_id)
+        except ValueError:
+            return False
+        return bool(
+            binding.package_master_id is not None
+            and binding.package_master_id != task_id
+            and checker(binding.package_master_id)
+        )
 
     @staticmethod
     def _related_ids(task: dict[str, object]) -> set[int]:

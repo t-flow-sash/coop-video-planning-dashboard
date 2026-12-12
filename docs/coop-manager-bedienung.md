@@ -129,7 +129,7 @@ Das Label heißt exakt `mute` (Groß-/Kleinschreibung wird dedupliziert).
 
 Gmail-Inbounds dürfen weiterhin read-only synchronisiert werden; interne Planung und Kalenderarbeit bleiben möglich. `mute` blockiert neue Drafts, Follow-ups, Due-Date-Mitteilungen und Freigaben. Eine Freigabe umgeht `mute` nie.
 
-Beim bewussten Unmute werden alte Approvals, Draft-Kandidaten und Runs ungültig; Gmail und Task werden neu gebaselined. Es gibt keinen Catch-up aus der stummen Zeit. Danach ist für einen Versand eine neue aktuelle Vorlage plus neue Sascha-Freigabe nötig.
+Der Worker persistiert pro Task eine Mute-Generation. Beim Erkennen von Mute und erneut beim Unmute werden alle bis dahin sichtbaren Kommentare als gesehen versiegelt, offene Dialog-Runs als nicht auslieferbar markiert und aktuelle Drafts ungültig. Es gibt keinen Catch-up aus der stummen Zeit. Danach ist für einen Versand eine neue aktuelle Vorlage plus neue Sascha-Freigabe nötig. Voraussetzung ist der vorgesehene periodische Workerbetrieb: ein Mute, das vollständig zwischen zwei Polls gesetzt und wieder entfernt wird, ist keine belastbare Kontrollhandlung.
 
 ## 10. Fehler und `REVIEW`
 
