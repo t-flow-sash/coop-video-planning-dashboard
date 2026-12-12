@@ -35,17 +35,12 @@ class FakeHttp:
         self.calls.append((method, url, body))
         if method == "GET" and "/comments" in url and "page=1" in url:
             return 200, {
+                "$schema": "http://127.0.0.1:3456/api/v2/schemas/PaginatedTaskComment.json",
                 "items": self.comments,
                 "page": 1,
-                "total_pages": 2,
-                "total": len(self.comments) + 1,
-            }
-        if method == "GET" and "/comments" in url and "page=2" in url:
-            return 200, {
-                "items": [{"id": 2, "comment": "[IN] neu\nEvent-Key: gmail:acct:in-2"}],
-                "page": 2,
-                "total_pages": 2,
-                "total": len(self.comments) + 1,
+                "per_page": 50,
+                "total_pages": 1,
+                "total": len(self.comments),
             }
         if method == "GET" and url.endswith("/tasks/28"):
             return 200, {
@@ -104,7 +99,7 @@ class FakeHttp:
         return 404, {}
 
 
-def test_comment_pagination_and_lost_ack_reconcile() -> None:
+def test_comment_read_and_lost_ack_reconcile() -> None:
     http = FakeHttp()
     client = VikunjaV2Client(
         "http://127.0.0.1:3456",
@@ -120,7 +115,7 @@ def test_comment_pagination_and_lost_ack_reconcile() -> None:
     comment_id = client.post_comment(28, body, event_key="gmail:thread-1:msg-1")
     again = client.comments_containing(28, "gmail:thread-1:msg-1")
 
-    assert [row["id"] for row in rows] == [1, 2]
+    assert [row["id"] for row in rows] == [1]
     assert comment_id == 0
     assert len(again) == 1
     assert sum(1 for call in http.calls if call[0] == "POST") == 1
@@ -268,6 +263,109 @@ def _client(http: PageHttp) -> VikunjaV2Client:
         http=http,
         write_gate=lambda _operation: None,
     )
+
+
+class CommentPageHttp:
+    def __init__(self, pages: list[dict[str, object] | tuple[int, dict[str, object]]]) -> None:
+        self.pages = pages
+        self.calls: list[str] = []
+
+    def request(self, method: str, url: str, *, headers=None, body=None):
+        assert method == "GET"
+        self.calls.append(url)
+        page = int(url.split("page=", 1)[1].split("&", 1)[0])
+        response = self.pages[page - 1]
+        return response if isinstance(response, tuple) else (200, response)
+
+
+def _comment_client(http: CommentPageHttp) -> VikunjaV2Client:
+    return VikunjaV2Client(
+        "http://127.0.0.1:3456",
+        "token",
+        project_id=3,
+        view_id=16,
+        http=http,
+        write_gate=lambda _operation: None,
+    )
+
+
+def _comment_page(
+    *,
+    items: list[object],
+    page: int = 1,
+    per_page: int = 50,
+    total: int | None = None,
+    total_pages: int = 1,
+) -> dict[str, object]:
+    return {
+        "$schema": "http://127.0.0.1:3456/api/v2/schemas/PaginatedTaskComment.json",
+        "items": items,
+        "page": page,
+        "per_page": per_page,
+        "total": len(items) if total is None else total,
+        "total_pages": total_pages,
+    }
+
+
+def test_comments_accept_live_vikunja_empty_zero_page_contract() -> None:
+    http = CommentPageHttp([_comment_page(items=[], total=0, total_pages=0)])
+
+    assert _comment_client(http).list_comments(28) == []
+    assert len(http.calls) == 1
+
+
+def test_comments_collect_complete_live_multi_page_inventory() -> None:
+    http = CommentPageHttp(
+        [
+            _comment_page(items=[{"id": 1}, {"id": 2}], page=1, per_page=2, total=5, total_pages=3),
+            _comment_page(items=[{"id": 3}, {"id": 4}], page=2, per_page=2, total=5, total_pages=3),
+            _comment_page(items=[{"id": 5}], page=3, per_page=2, total=5, total_pages=3),
+        ]
+    )
+    client = VikunjaV2Client(
+        "http://127.0.0.1:3456",
+        "token",
+        project_id=3,
+        view_id=16,
+        http=http,
+    )
+
+    assert [row["id"] for row in client._paginate_comments(28, per_page=2)] == [1, 2, 3, 4, 5]
+    assert len(http.calls) == 3
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        [_comment_page(items=["bad"])],
+        [_comment_page(items=[{"id": True}])],
+        [_comment_page(items=[{"id": 0}])],
+        [_comment_page(items=[], page=True, total=0, total_pages=0)],
+        [_comment_page(items=[], per_page=True, total=0, total_pages=0)],
+        [_comment_page(items=[], per_page=49, total=0, total_pages=0)],
+        [_comment_page(items=[{"id": 1}], total=1, total_pages=0)],
+        [_comment_page(items=[], total=1, total_pages=0)],
+        [_comment_page(items=[{"id": 1}], total=2, total_pages=1)],
+        [
+            _comment_page(items=[{"id": 1}], page=1, total=2, total_pages=2),
+            _comment_page(items=[{"id": 1}], page=2, total=2, total_pages=2),
+        ],
+        [
+            _comment_page(items=[{"id": 1}], page=1, total=2, total_pages=2),
+            _comment_page(items=[{"id": 2}], page=1, total=2, total_pages=2),
+        ],
+        [
+            _comment_page(items=[{"id": 1}], page=1, total=2, total_pages=2),
+            _comment_page(items=[{"id": 2}], page=2, total=3, total_pages=2),
+        ],
+        [(500, _comment_page(items=[], total=0, total_pages=0))],
+    ],
+)
+def test_comments_reject_malformed_duplicate_loop_overlap_and_incomplete_pages(
+    pages: list[dict[str, object] | tuple[int, dict[str, object]]],
+) -> None:
+    with pytest.raises(VikunjaError, match="vikunja_pagination_invalid"):
+        _comment_client(CommentPageHttp(pages)).list_comments(28)
 
 
 class IdentityHttp:
