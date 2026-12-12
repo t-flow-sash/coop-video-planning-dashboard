@@ -41,7 +41,7 @@ def parse_systemctl_show(payload: str) -> dict[str, str]:
     return values
 
 
-def validate_unit_state(unit: str, values: dict[str, str]) -> None:
+def validate_unit_state(unit: str, values: dict[str, str]) -> str:
     absent = {
         "LoadState": "not-found",
         "ActiveState": "inactive",
@@ -71,6 +71,16 @@ def validate_unit_state(unit: str, values: dict[str, str]) -> None:
     installed = installed_by_unit.get(unit)
     if installed is None or values not in (absent, installed):
         raise ValueError(f"systemd_state_invalid:{unit}")
+    return "absent" if values == absent else "installed_dormant"
+
+
+def validate_unit_pair(states: dict[str, dict[str, str]]) -> str:
+    if set(states) != set(UNITS):
+        raise ValueError("systemd_unit_pair_invalid")
+    classified = {unit: validate_unit_state(unit, states[unit]) for unit in UNITS}
+    if len(set(classified.values())) != 1:
+        raise ValueError("systemd_unit_pair_mixed")
+    return classified[UNITS[0]]
 
 
 def query_unit_state(
@@ -100,9 +110,12 @@ def query_unit_state(
     return parse_systemctl_show(completed.stdout)
 
 
-def verify_systemd_dormant() -> None:
-    for unit in UNITS:
-        validate_unit_state(unit, query_unit_state(unit))
+def verify_systemd_dormant() -> str:
+    first = {unit: query_unit_state(unit) for unit in UNITS}
+    second = {unit: query_unit_state(unit) for unit in UNITS}
+    if first != second:
+        raise ValueError("systemd_unit_pair_unstable")
+    return validate_unit_pair(first)
 
 
 def verify_marker(root: Path) -> None:
@@ -148,9 +161,10 @@ def main() -> int:
             raise ValueError("install_root_invalid")
         root = Path(install_root or "/")
         verify_marker(root)
+        pair = "sandbox_not_attested"
         if install_root in ("", "/"):
-            verify_systemd_dormant()
-        print("dialog quarantine verified")
+            pair = verify_systemd_dormant()
+        print(f"dialog quarantine verified unit_pair={pair}")
         return 0
     except (OSError, ValueError, PermissionError, RuntimeError) as error:
         print(f"verify-quarantine: {error}", file=sys.stderr)

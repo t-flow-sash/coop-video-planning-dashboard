@@ -12,10 +12,12 @@ from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
 from app.vikunja_agent_bridge.intents import DraftStore, interpret
 from app.vikunja_agent_bridge.operations import DueAction, DueActionLedger
 from app.vikunja_agent_bridge.safety import (
+    RECEIPT_NAMES,
     RuntimeGate,
     binding_digest,
     control_state_digest,
     credential_fingerprint,
+    receipt_bundle_digest,
     register_activation,
 )
 
@@ -114,6 +116,14 @@ def _activation(
     armed: bool = True,
     killed: bool = False,
 ) -> None:
+    for name in RECEIPT_NAMES:
+        receipt = path.parent / name
+        if not receipt.exists():
+            receipt.write_text(json.dumps({"name": name}) + "\n")
+            receipt.chmod(0o600)
+    receipts = receipt_bundle_digest(
+        path.parent, expected_uid=os.getuid(), expected_gid=os.getgid()
+    )
     path.write_text(
         json.dumps(
             {
@@ -124,7 +134,7 @@ def _activation(
                 "state_digest": control_state_digest(state),
                 "binding_digest": binding_digest(bindings),
                 "credential_fingerprint": credential_fingerprint(environment),
-                "receipt_bundle_sha256": "b" * 64,
+                "receipt_bundle_sha256": receipts,
                 "baseline_instance_key": "test-instance",
                 "baseline_generation": 1,
                 "armed": armed,
@@ -169,6 +179,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
         expected_source_sha="a" * 40,
         environment=environment,
         activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
     )
     with pytest.raises(ValueError, match="activation_generation_not_monotone"):
         register_activation(
@@ -178,6 +189,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
             expected_source_sha="a" * 40,
             environment=environment,
             activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
         )
     gate = RuntimeGate(
         state,
@@ -187,6 +199,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
         bindings_path=bindings,
         environment=environment,
         activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
     )
     gate.assert_writable("vikunja")
     gate.assert_writable("gmail_send")
@@ -198,9 +211,18 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
         bindings_path=bindings,
         environment=environment,
         activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
     )
     with pytest.raises(ValueError, match="external_write_rate_exceeded"):
         restarted.assert_writable("calendar")
+    receipt = tmp_path / "health-receipt.json"
+    original_receipt = receipt.read_bytes()
+    receipt.write_bytes(b'{"drift":true}\n')
+    receipt.chmod(0o600)
+    with pytest.raises(ValueError, match="receipt_bundle_drift"):
+        restarted.status()
+    receipt.write_bytes(original_receipt)
+    receipt.chmod(0o600)
     bindings.write_text('[{"tampered":true}]')
     with pytest.raises(ValueError, match="activation_binding_drift"):
         restarted.assert_armed()
@@ -215,6 +237,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
             bindings_path=bindings,
             environment=changed_environment,
             activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
         ).assert_armed()
     with sqlite3.connect(state) as connection:
         connection.execute("UPDATE baseline_generation SET denominator=1")
@@ -230,6 +253,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
             quarantine,
             "a" * 40,
             activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
         ).assert_writable("vikunja")
     quarantine.write_text("quarantined\n")
     with pytest.raises(ValueError, match="restore_quarantine_active"):
@@ -239,6 +263,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
             quarantine,
             "a" * 40,
             activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
         ).assert_writable("vikunja")
 
 
@@ -373,7 +398,11 @@ def test_approval_challenge_claim_is_bound_to_exact_comment(tmp_path: Path) -> N
     store = DraftStore(tmp_path / "state.db")
     draft = store.save(task_id=9, source_comment_id=1, actor_id=1, language="de", body="A")
     store.seal_challenge(
-        draft.draft_id, event_key="dialog-draft:x", payload_hash="a" * 64, comment_id=10
+        draft.draft_id,
+        event_key="dialog-draft:x",
+        payload_hash="a" * 64,
+        comment_id=10,
+        presentation_sha256="b" * 64,
     )
     store.claim_challenge(draft.draft_id, payload_hash="a" * 64, comment_id=11)
     assert store.challenge(draft.draft_id, approval_comment_id=11) is not None
@@ -382,3 +411,159 @@ def test_approval_challenge_claim_is_bound_to_exact_comment(tmp_path: Path) -> N
         store.claim_challenge(draft.draft_id, payload_hash="a" * 64, comment_id=12)
     store.approve_challenge(draft.draft_id, comment_id=11)
     assert store.challenge(draft.draft_id, approval_comment_id=11) is None
+
+
+@pytest.mark.parametrize("drift", ["deleted", "edited", "duplicate", "imported", "actor"])
+def test_materialized_review_is_revalidated_live(tmp_path: Path, drift: str) -> None:
+    from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
+    from app.vikunja_agent_bridge.service import migrate
+
+    database = tmp_path / "state.db"
+    migrate(database)
+    body = "REVIEW\nEvent-Key: review:key"
+    canonical = RuntimeComment(3, 9, 41, 2, body, False, True)
+    comments = [canonical]
+    if drift == "deleted":
+        comments = []
+    elif drift == "edited":
+        comments = [RuntimeComment(3, 9, 41, 2, body + "!", False, True)]
+    elif drift == "duplicate":
+        comments.append(RuntimeComment(3, 9, 42, 2, body, False, True))
+    elif drift == "imported":
+        comments = [RuntimeComment(3, 9, 41, 2, body, True, True)]
+    elif drift == "actor":
+        comments = [RuntimeComment(3, 9, 41, 1, body, False, True)]
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO review_ledger(event_key,task_id,source_comment_id,status,"
+            "current_reason,vikunja_comment_id,body_sha256,attempts) "
+            "VALUES ('review:key',9,1,'MATERIALIZED','reason',41,?,1)",
+            (hashlib.sha256(body.encode()).hexdigest(),),
+        )
+    runtime = object.__new__(DialogRuntime)
+    runtime.database = database
+    runtime.project_id = 3
+    runtime.bot_user_id = 2
+    runtime.vikunja = type(
+        "ReviewClient", (), {"list_project_comments": lambda _self, _project: comments}
+    )()
+    with pytest.raises(RuntimeError, match="REVIEW_EVIDENCE_DRIFT"):
+        runtime._reconcile_materialized_reviews()
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT status FROM review_ledger WHERE event_key='review:key'"
+        ).fetchone() == ("DRIFT",)
+    with pytest.raises(RuntimeError, match="REVIEW_EVIDENCE_DRIFT"):
+        runtime._reconcile_materialized_reviews()
+
+
+def test_materialized_review_exact_live_comment_remains_valid(tmp_path: Path) -> None:
+    from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
+    from app.vikunja_agent_bridge.service import migrate
+
+    database = tmp_path / "state.db"
+    migrate(database)
+    body = "REVIEW\nEvent-Key: review:key"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO review_ledger(event_key,task_id,source_comment_id,status,"
+            "current_reason,vikunja_comment_id,body_sha256,attempts) "
+            "VALUES ('review:key',9,1,'MATERIALIZED','reason',41,?,1)",
+            (hashlib.sha256(body.encode()).hexdigest(),),
+        )
+    runtime = object.__new__(DialogRuntime)
+    runtime.database = database
+    runtime.project_id = 3
+    runtime.bot_user_id = 2
+    runtime.vikunja = type(
+        "ReviewClient",
+        (),
+        {
+            "list_project_comments": lambda _self, _project: [
+                RuntimeComment(3, 9, 41, 2, body, False, True)
+            ]
+        },
+    )()
+    runtime._reconcile_materialized_reviews()
+
+
+def test_approval_challenge_rejects_marker_preserving_visible_edit(tmp_path: Path) -> None:
+    from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
+
+    database = tmp_path / "state.db"
+    store = DraftStore(database)
+    draft = store.save(task_id=9, source_comment_id=1, actor_id=1, language="de", body="A")
+    expected = f"A\n\nFrage\n\ndraft-id:{draft.draft_id}\nEvent-Key: dialog-draft:key"
+    store.seal_challenge(
+        draft.draft_id,
+        event_key="dialog-draft:key",
+        payload_hash=draft.payload_hash,
+        comment_id=10,
+        presentation_sha256=hashlib.sha256(expected.encode()).hexdigest(),
+    )
+    approval = RuntimeComment(3, 9, 11, 1, "schick raus", False, True)
+    edited = RuntimeComment(
+        3,
+        9,
+        10,
+        2,
+        expected.replace("Frage", "geänderte Frage"),
+        False,
+        True,
+    )
+    runtime = object.__new__(DialogRuntime)
+    runtime.database = database
+    runtime.project_id = 3
+    runtime.bot_user_id = 2
+    runtime.human_user_id = 1
+    runtime.vikunja = type(
+        "ApprovalClient",
+        (),
+        {"list_project_comments": lambda _self, _project: [edited, approval]},
+    )()
+    assert runtime._approval_challenge_visible(approval) is False
+    exact = RuntimeComment(3, 9, 10, 2, expected, False, True)
+    runtime.vikunja = type(
+        "ExactApprovalClient",
+        (),
+        {"list_project_comments": lambda _self, _project: [exact, approval]},
+    )()
+    assert runtime._approval_challenge_visible(approval) is True
+
+
+@pytest.mark.parametrize("drift", ["delete", "symlink", "hardlink", "mode", "replace"])
+def test_receipt_bundle_rejects_filesystem_drift(tmp_path: Path, drift: str) -> None:
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    receipt_dir.chmod(0o700)
+    for name in RECEIPT_NAMES:
+        path = receipt_dir / name
+        path.write_text(name)
+        path.chmod(0o600)
+    original = receipt_bundle_digest(
+        receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid()
+    )
+    target = receipt_dir / "health-receipt.json"
+    if drift == "delete":
+        target.unlink()
+    elif drift == "symlink":
+        target.unlink()
+        target.symlink_to(receipt_dir / "shadow-a.json")
+    elif drift == "hardlink":
+        target.unlink()
+        os.link(receipt_dir / "shadow-a.json", target)
+    elif drift == "mode":
+        target.chmod(0o644)
+    else:
+        replacement = receipt_dir / ".replacement"
+        replacement.write_text("replacement")
+        replacement.chmod(0o600)
+        replacement.replace(target)
+    if drift == "replace":
+        assert (
+            receipt_bundle_digest(receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid())
+            != original
+        )
+    else:
+        with pytest.raises(ValueError, match="receipt_bundle_invalid"):
+            receipt_bundle_digest(receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid())

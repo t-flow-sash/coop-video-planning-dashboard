@@ -375,7 +375,7 @@ def all_relation_ids(task: dict[str, object]) -> set[int]:
 
 
 def provider_health_attestation(database: Path, client: Any) -> dict[str, object]:
-    from app.vikunja_agent_bridge.bindings import CaseBinding
+    from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
     from app.vikunja_agent_bridge.calendar_transport import GoogleCalendarClient
     from app.vikunja_agent_bridge.gmail_transport import HttpGmailTransport
     from app.vikunja_agent_bridge.hermes_client import HermesProfileClient
@@ -386,6 +386,32 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
     tasks = api.list_project_tasks(project_id)
     if not tasks:
         raise ValueError("project_inventory_empty")
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        review_rows = connection.execute(
+            "SELECT event_key,task_id,vikunja_comment_id,body_sha256,status FROM review_ledger "
+            "WHERE status IN ('MATERIALIZED','DRIFT') ORDER BY event_key"
+        ).fetchall()
+    if review_rows:
+        if any(str(row[4]) == "DRIFT" for row in review_rows):
+            raise ValueError("review_materialization_drift")
+        comments = api.list_project_comments(project_id)
+        bot_id = int(os.environ["DIALOG_BOT_USER_ID"])
+        for event_key, task_id, comment_id, body_sha256, _status in review_rows:
+            marked = [
+                item for item in comments if f"Event-Key: {event_key}" in item.text.splitlines()
+            ]
+            canonical = [
+                item
+                for item in marked
+                if item.task_id == task_id
+                and item.comment_id == comment_id
+                and item.actor_id == bot_id
+                and not item.imported
+                and item.provenance_valid
+                and hashlib.sha256(item.text.encode()).hexdigest() == body_sha256
+            ]
+            if len(marked) != 1 or len(canonical) != 1:
+                raise ValueError("review_materialization_drift")
     video_tasks = api.list_project_tasks(video_project_id)
     video_task_ids = {item.get("id") for item in video_tasks if isinstance(item, dict)}
     if len(video_task_ids) != len(video_tasks) or any(
@@ -409,8 +435,6 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
                 "delivery_kind,attestation FROM case_binding"
             )
         }
-    if len(persisted) != len(inventory):
-        raise ValueError("binding_inventory_drift")
 
     def related(task: dict[str, object], kind: str, other: int) -> bool:
         all_relation_ids(task)
@@ -423,6 +447,10 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
     if not all(isinstance(raw, dict) for raw in inventory):
         raise ValueError("binding_inventory_invalid")
     parsed_bindings = [CaseBinding(**raw) for raw in inventory]
+    BindingStore._validate_topology(parsed_bindings)
+    inventory_ids = [binding.coop_task_id for binding in parsed_bindings]
+    if len(inventory_ids) != len(set(inventory_ids)) or not set(inventory_ids).issubset(persisted):
+        raise ValueError("binding_inventory_drift")
     for binding in parsed_bindings:
         stored = persisted.get(binding.coop_task_id)
         expected = (
@@ -434,6 +462,22 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
         )
         if stored != expected:
             raise ValueError("binding_inventory_drift")
+    effective_bindings = [
+        CaseBinding(
+            identifier,
+            str(values[0]),
+            None if values[1] is None else int(values[1]),
+            None if values[2] is None else int(values[2]),
+            str(values[3]),
+        )
+        for identifier, values in persisted.items()
+    ]
+    BindingStore._validate_topology(effective_bindings)
+    if any(
+        binding.attestation != persisted[binding.coop_task_id][4] for binding in effective_bindings
+    ):
+        raise ValueError("binding_inventory_drift")
+    for binding in effective_bindings:
         coop = api.get_task(binding.coop_task_id)
         if coop.get("project_id") != project_id:
             raise ValueError("binding_project_mismatch")
@@ -459,6 +503,11 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
             raise ValueError("binding_relation_mismatch")
         if binding.package_master_id is not None:
             master = api.get_task(binding.package_master_id)
+            if (
+                master.get("id") != binding.package_master_id
+                or master.get("project_id") != project_id
+            ):
+                raise ValueError("package_master_binding_mismatch")
             if not related(master, "subtask", binding.coop_task_id) or not related(
                 coop, "parenttask", binding.package_master_id
             ):
@@ -574,6 +623,10 @@ def health(
             source_sha,
             bindings_path=os.environ.get("DIALOG_BINDINGS_PATH", ""),
             environment=dict(os.environ),
+            activation_owner_uid=os.geteuid(),
+            activation_owner_gid=os.getegid(),
+            receipt_directory=os.environ.get("DIALOG_RECEIPT_DIR"),
+            evidence_mode=int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8),
         ).status()
     else:
         activation = {"armed": False, "kill_switch": True}

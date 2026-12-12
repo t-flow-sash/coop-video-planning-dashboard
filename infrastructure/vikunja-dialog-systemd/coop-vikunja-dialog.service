@@ -16,9 +16,17 @@ Environment=DIALOG_STATE_DB=/var/lib/coop-vikunja-dialog/bridge.db
 Environment=DIALOG_HUMAN_USER_ID=1
 Environment=DIALOG_BOT_USER_ID=2
 Environment=DIALOG_REQUIRE_IDENTITY=1
+Environment=DIALOG_EVIDENCE_MODE=0400
 LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
 LoadCredential=bindings.json:/etc/coop-vikunja-dialog/bindings.json
 LoadCredential=gmail-authorized-user.json:/etc/coop-vikunja-dialog/gmail-authorized-user.json
+LoadCredential=activation.json:/etc/coop-vikunja-dialog/activation.json
+LoadCredential=migration-receipt.json:/etc/coop-vikunja-dialog/migration-receipt.json
+LoadCredential=baseline-receipt.json:/etc/coop-vikunja-dialog/baseline-receipt.json
+LoadCredential=shadow-a.json:/etc/coop-vikunja-dialog/shadow-a.json
+LoadCredential=shadow-b.json:/etc/coop-vikunja-dialog/shadow-b.json
+LoadCredential=review-b-pass.json:/etc/coop-vikunja-dialog/review-b-pass.json
+LoadCredential=health-receipt.json:/etc/coop-vikunja-dialog/health-receipt.json
 StateDirectory=coop-vikunja-dialog
 UMask=0077
 ReadWritePaths=/var/lib/coop-vikunja-dialog

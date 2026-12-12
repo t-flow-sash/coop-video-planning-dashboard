@@ -8,7 +8,14 @@ from email import message_from_bytes
 
 import pytest
 
-from app.vikunja_agent_bridge.gmail_transport import GmailSendError, HttpGmailTransport
+from app.vikunja_agent_bridge.gmail_transport import (
+    GMAIL_API,
+    TOKEN_URL,
+    GmailSendError,
+    HttpGmailTransport,
+    SentProof,
+    gmail_operation_class,
+)
 
 pytestmark = pytest.mark.no_db
 
@@ -84,6 +91,14 @@ def _sent(
         },
         "raw": base64.urlsafe_b64encode(raw).decode(),
     }
+
+
+def test_oauth_refresh_is_authentication_not_business_mutation() -> None:
+    assert gmail_operation_class("POST", TOKEN_URL) == "authentication_exchange"
+    assert (
+        gmail_operation_class("POST", f"{GMAIL_API}/messages/send") == "external_business_mutation"
+    )
+    assert gmail_operation_class("POST", f"{GMAIL_API}/drafts") == "unclassified"
 
 
 def test_send_uses_thread_reply_headers_and_verifies_sent(tmp_path, monkeypatch) -> None:
@@ -206,6 +221,141 @@ def test_reconcile_paginates_sent_search(tmp_path, monkeypatch) -> None:
     )
 
     assert found is not None and found.message_id == "msg-9"
+
+
+@pytest.mark.parametrize(
+    ("second_page", "error"),
+    [
+        ((500, {}), "gmail_sent_search_failed"),
+        ((200, {"messages": [{}]}), "gmail_sent_search_invalid"),
+        ((200, {"messages": [{"id": ""}]}), "gmail_sent_search_invalid"),
+    ],
+)
+def test_reconcile_never_treats_incomplete_or_malformed_pagination_as_absence(
+    tmp_path, monkeypatch, second_page, error
+) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+
+    class BrokenPage(FakeHttp):
+        def request(self, method, url, *, headers=None, body=None):
+            self.calls.append((method, url, body))
+            if method == "POST" and "/token" in url:
+                return 200, {"access_token": "access-1"}
+            if "pageToken=next" in url:
+                return second_page
+            if method == "GET" and "/messages?q=" in url:
+                return 200, {"messages": [], "nextPageToken": "next"}
+            return 404, {}
+
+    http = BrokenPage({})
+    with pytest.raises(GmailSendError, match=error):
+        HttpGmailTransport(http=http).send_reply(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            in_reply_to="<in-1@mail>",
+            references="<in-1@mail>",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+    assert not any(url.endswith("/messages/send") for method, url, _body in http.calls)
+
+
+def test_reconcile_rejects_truncated_final_page(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (
+                200,
+                {"messages": [{"id": "msg-9"}], "resultSizeEstimate": 2},
+            ),
+        }
+    )
+    with pytest.raises(GmailSendError, match="gmail_sent_search_incomplete"):
+        HttpGmailTransport(http=http).reconcile(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+
+
+def test_reconcile_rejects_duplicate_candidate_ids(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (
+                200,
+                {"messages": [{"id": "msg-9"}, {"id": "msg-9"}]},
+            ),
+        }
+    )
+    with pytest.raises(GmailSendError, match="gmail_sent_search_invalid"):
+        HttpGmailTransport(http=http).reconcile(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+
+
+def test_reconcile_rejects_candidate_detail_failure(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (200, {"messages": [{"id": "msg-9"}]}),
+            ("GET", "/messages/msg-9"): (503, {}),
+        }
+    )
+    with pytest.raises(GmailSendError, match="gmail_sent_candidate_unavailable"):
+        HttpGmailTransport(http=http).reconcile(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+
+
+def test_reconcile_does_not_refetch_verified_candidate(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+
+    class SingleReadHttp(FakeHttp):
+        candidate_reads = 0
+
+        def request(self, method, url, *, headers=None, body=None):
+            if method == "GET" and "/messages/msg-9" in url:
+                self.candidate_reads += 1
+                if self.candidate_reads > 1:
+                    return 503, {}
+            return super().request(method, url, headers=headers, body=body)
+
+    http = SingleReadHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (200, {"messages": [{"id": "msg-9"}]}),
+            ("GET", "/messages/msg-9"): (200, _sent("msg-9")),
+        }
+    )
+    found = HttpGmailTransport(http=http).reconcile(
+        thread_id="thread-1",
+        recipient="partner@example.test",
+        subject="Re: Kooperation",
+        body="Hallo",
+        draft_id="draft-1",
+        approval_id="approval-1",
+    )
+    assert found == SentProof("msg-9", "thread-1", True)
+    assert http.candidate_reads == 1
 
 
 def test_multiple_exact_sent_matches_require_review(tmp_path, monkeypatch) -> None:

@@ -641,6 +641,7 @@ class DialogRuntime:
         return session_id
 
     def poll(self) -> None:
+        self._reconcile_materialized_reviews()
         features = self.hermes.capabilities().get("features")
         idempotency = features.get("runs_idempotency") if isinstance(features, dict) else None
         retention = idempotency.get("retention_seconds") if isinstance(idempotency, dict) else None
@@ -819,6 +820,41 @@ class DialogRuntime:
                 (posted_id, body_sha, event_key),
             )
 
+    def _reconcile_materialized_reviews(self) -> None:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT event_key,task_id,vikunja_comment_id,body_sha256,status FROM review_ledger "
+                "WHERE status IN ('MATERIALIZED','DRIFT') ORDER BY event_key"
+            ).fetchall()
+        if not rows:
+            return
+        if any(str(row["status"]) == "DRIFT" for row in rows):
+            raise RuntimeError("REVIEW_EVIDENCE_DRIFT")
+        inventory = self.vikunja.list_project_comments(self.project_id)
+        for row in rows:
+            event_key = str(row["event_key"])
+            marked = [
+                item for item in inventory if f"Event-Key: {event_key}" in item.text.splitlines()
+            ]
+            canonical = [
+                item
+                for item in marked
+                if item.task_id == int(row["task_id"])
+                and item.comment_id == int(row["vikunja_comment_id"])
+                and item.actor_id == self.bot_user_id
+                and not item.imported
+                and item.provenance_valid
+                and hashlib.sha256(item.text.encode()).hexdigest() == row["body_sha256"]
+            ]
+            if len(marked) != 1 or len(canonical) != 1:
+                with self._connect() as connection:
+                    connection.execute(
+                        "UPDATE review_ledger SET status='DRIFT',updated_at=CURRENT_TIMESTAMP "
+                        "WHERE event_key=?",
+                        (event_key,),
+                    )
+                raise RuntimeError("REVIEW_EVIDENCE_DRIFT")
+
     def deliver(self) -> None:
         with self._connect() as connection:
             rows = connection.execute(
@@ -943,6 +979,13 @@ class DialogRuntime:
         ):
             raise ValueError("deliverable_relation_missing")
         if binding.package_master_id is not None:
+            persisted_master = self.bindings.require(binding.package_master_id)
+            if (
+                persisted_master.delivery_kind != "package_master"
+                or persisted_master.video_task_id is not None
+                or persisted_master.package_master_id is not None
+            ):
+                raise ValueError("package_master_binding_invalid")
             master = self.tasks.read(binding.package_master_id)
             if (
                 master.get("id") != binding.package_master_id
@@ -1019,7 +1062,10 @@ class DialogRuntime:
         if (
             visible.comment_id != challenge[2]
             or visible.actor_id != self.bot_user_id
+            or visible.imported
+            or not visible.provenance_valid
             or f"Event-Key: {challenge[0]}" not in visible.text.splitlines()
+            or hashlib.sha256(visible.text.encode()).hexdigest() != challenge[3]
         ):
             raise ValueError("approval_context_missing")
         return PartnerSend(
@@ -1064,9 +1110,17 @@ class DialogRuntime:
             return False
         previous = ordered[positions[0] - 1]
         return (
-            previous.comment_id == challenge[2]
+            comment.actor_id == self.human_user_id
+            and not comment.imported
+            and comment.provenance_valid
+            and sum(item.comment_id == challenge[2] for item in ordered) == 1
+            and previous.comment_id == challenge[2]
             and previous.actor_id == self.bot_user_id
+            and not previous.imported
+            and previous.provenance_valid
+            and f"draft-id:{current.draft_id}" in previous.text.splitlines()
             and f"Event-Key: {challenge[0]}" in previous.text.splitlines()
+            and hashlib.sha256(previous.text.encode()).hexdigest() == challenge[3]
         )
 
     @staticmethod
@@ -1219,7 +1273,11 @@ class DialogRuntime:
                 event_key=event_key,
             )
         store.seal_challenge(
-            draft.draft_id, event_key=event_key, payload_hash=digest, comment_id=presented
+            draft.draft_id,
+            event_key=event_key,
+            payload_hash=digest,
+            comment_id=presented,
+            presentation_sha256=hashlib.sha256(expected.encode()).hexdigest(),
         )
         self.vikunja.move_bucket(comment.task_id, 13)
 
@@ -1351,6 +1409,13 @@ class DialogRuntime:
         if decision.intent == "approve_send" and decision.executable and self.gmail is not None:
             send = self._fresh_partner_send(comment)
             store = DraftStore(self.database)
+            challenge = store.challenge(send.draft_id)
+            if (
+                challenge is None
+                or challenge[1] != send.payload_hash
+                or not self._approval_challenge_visible(comment)
+            ):
+                raise ValueError("approval_challenge_drift")
             store.claim_challenge(
                 send.draft_id, payload_hash=send.payload_hash, comment_id=comment.comment_id
             )

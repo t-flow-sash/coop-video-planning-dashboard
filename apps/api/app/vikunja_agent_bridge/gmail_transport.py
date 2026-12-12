@@ -22,6 +22,16 @@ GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
+def gmail_operation_class(method: str, url: str) -> str:
+    if method == "POST" and url == TOKEN_URL:
+        return "authentication_exchange"
+    if method == "GET" and url.startswith(f"{GMAIL_API}/"):
+        return "provider_read"
+    if method == "POST" and url == f"{GMAIL_API}/messages/send":
+        return "external_business_mutation"
+    return "unclassified"
+
+
 class GmailSendError(RuntimeError):
     """Fail-closed send outcome. Message is a stable code, never a secret."""
 
@@ -121,6 +131,18 @@ class HttpGmailTransport:
         self._token_path = token_path or os.environ.get("GMAIL_AUTHORIZED_USER_PATH", "")
         self._access_token: str | None = None
 
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        if gmail_operation_class(method, url) == "unclassified":
+            raise GmailSendError("gmail_operation_unclassified")
+        return self._http.request(method, url, headers=headers, body=body)
+
     def _credentials(self) -> dict[str, str]:
         if not self._token_path:
             raise GmailSendError("gmail_credentials_missing")
@@ -149,7 +171,7 @@ class HttpGmailTransport:
             }
         )
         try:
-            status, payload = self._http.request(
+            status, payload = self._request(
                 "POST",
                 TOKEN_URL,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -178,9 +200,7 @@ class HttpGmailTransport:
             character not in "0123456789abcdef" for character in expected
         ):
             raise GmailSendError("gmail_account_fingerprint_invalid")
-        status, payload = self._http.request(
-            "GET", f"{GMAIL_API}/profile", headers=self._auth_headers()
-        )
+        status, payload = self._request("GET", f"{GMAIL_API}/profile", headers=self._auth_headers())
         address = payload.get("emailAddress")
         if status != 200 or not isinstance(address, str):
             raise GmailSendError("gmail_profile_failed")
@@ -223,14 +243,22 @@ class HttpGmailTransport:
         references = f"{prior} {in_reply_to}".strip()
         return ReplyContext(message_id, thread_id, recipient, subject, in_reply_to, references)
 
-    def _get_message(self, message_id: str, *, full: bool) -> dict[str, object] | None:
+    def _get_message(
+        self, message_id: str, *, full: bool, required: bool = False
+    ) -> dict[str, object] | None:
         fmt = "full" if full else "metadata"
-        status, payload = self._http.request(
+        status, payload = self._request(
             "GET",
             f"{GMAIL_API}/messages/{message_id}?format={fmt}",
             headers=self._auth_headers(),
         )
         if status != 200:
+            if required:
+                raise GmailSendError("gmail_sent_candidate_unavailable")
+            return None
+        if payload.get("id") != message_id:
+            if required:
+                raise GmailSendError("gmail_sent_candidate_invalid")
             return None
         return payload
 
@@ -267,27 +295,44 @@ class HttpGmailTransport:
             query = f"in:sent {draft_id} {approval_id}"
             page_token: str | None = None
             seen_tokens: set[str] = set()
+            result_size_estimate = 0
             for _page in range(100):
                 url = f"{GMAIL_API}/messages?q={urllib_quote(query)}"
                 if page_token is not None:
                     url += f"&pageToken={urllib_quote(page_token)}"
-                status, listing = self._http.request(
+                status, listing = self._request(
                     "GET",
                     url,
                     headers=self._auth_headers(),
                 )
                 if status != 200:
-                    return None
+                    raise GmailSendError("gmail_sent_search_failed")
                 rows = listing.get("messages", [])
                 if not isinstance(rows, list):
                     raise GmailSendError("gmail_sent_search_invalid")
-                candidates.extend(
-                    str(row["id"])
-                    for row in rows
-                    if isinstance(row, dict) and isinstance(row.get("id"), str)
-                )
+                estimate = listing.get("resultSizeEstimate", 0)
+                if not isinstance(estimate, int) or isinstance(estimate, bool) or estimate < 0:
+                    raise GmailSendError("gmail_sent_search_invalid")
+                result_size_estimate = max(result_size_estimate, estimate)
+                page_ids: list[str] = []
+                for row in rows:
+                    if (
+                        not isinstance(row, dict)
+                        or set(row) - {"id", "threadId"}
+                        or not isinstance(row.get("id"), str)
+                        or not row["id"]
+                    ):
+                        raise GmailSendError("gmail_sent_search_invalid")
+                    page_ids.append(row["id"])
+                if len(page_ids) != len(set(page_ids)) or any(
+                    candidate in candidates for candidate in page_ids
+                ):
+                    raise GmailSendError("gmail_sent_search_invalid")
+                candidates.extend(page_ids)
                 next_token = listing.get("nextPageToken")
                 if next_token is None:
+                    if len(candidates) < result_size_estimate:
+                        raise GmailSendError("gmail_sent_search_incomplete")
                     break
                 if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
                     raise GmailSendError("gmail_sent_search_invalid")
@@ -297,7 +342,7 @@ class HttpGmailTransport:
                 raise GmailSendError("gmail_sent_search_incomplete")
         matches = [
             candidate
-            for candidate in dict.fromkeys(candidates)
+            for candidate in candidates
             if self._matches(
                 candidate,
                 thread_id,
@@ -315,8 +360,7 @@ class HttpGmailTransport:
             raise GmailSendError("REVIEW")
         if not matches:
             return None
-        proof = self.readback(matches[0])
-        return proof if proof.verified and proof.thread_id == thread_id else None
+        return SentProof(matches[0], thread_id, True)
 
     def _matches(
         self,
@@ -331,15 +375,19 @@ class HttpGmailTransport:
         references: str,
         inbound_id: str,
     ) -> bool:
-        payload = self._get_message(message_id, full=True)
-        if payload is None or payload.get("threadId") != thread_id:
+        payload = self._get_message(message_id, full=True, required=True)
+        if payload is None:
+            raise GmailSendError("gmail_sent_candidate_unavailable")
+        if payload.get("threadId") != thread_id:
             return False
         labels = payload.get("labelIds")
-        if not isinstance(labels, list) or "SENT" not in labels:
+        if not isinstance(labels, list) or any(not isinstance(item, str) for item in labels):
+            raise GmailSendError("gmail_sent_candidate_invalid")
+        if "SENT" not in labels:
             return False
         mime = payload.get("payload")
         if not isinstance(mime, dict):
-            return False
+            raise GmailSendError("gmail_sent_candidate_invalid")
         observed_recipient = parseaddr(_header(mime, "To"))[1].casefold()
         if observed_recipient != recipient.casefold():
             return False
@@ -400,7 +448,7 @@ class HttpGmailTransport:
         raw = base64.urlsafe_b64encode(message.as_bytes()).rstrip(b"=").decode("ascii")
         encoded = json.dumps({"raw": raw, "threadId": thread_id}, separators=(",", ":")).encode()
         try:
-            status, response = self._http.request(
+            status, response = self._request(
                 "POST",
                 f"{GMAIL_API}/messages/send",
                 headers={**self._auth_headers(), "Content-Type": "application/json"},

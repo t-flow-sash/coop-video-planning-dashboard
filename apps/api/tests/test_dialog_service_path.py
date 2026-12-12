@@ -256,6 +256,23 @@ def test_approval_sends_only_for_actor_1_current_draft(tmp_path) -> None:
     assert any(body.startswith("[OUT]") for _task, body in world.written)
 
 
+def test_approval_revalidates_exact_payload_immediately_before_claim(tmp_path) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Bitte Entwurf fuer Aqara", False))
+    runtime.poll()
+    with sqlite3.connect(runtime.database) as connection:
+        connection.execute("UPDATE draft_binding SET recipient='other@example.test'")
+    world.comments.append(RuntimeComment(3, 28, 802, 1, "schick raus", False))
+
+    runtime.poll()
+
+    assert world.sends == []
+    current = DraftStore(runtime.database).current(28)
+    assert current is not None
+    assert DraftStore(runtime.database).challenge(current.draft_id) is not None
+
+
 def test_bot_and_imported_comments_do_not_run_or_send(tmp_path) -> None:
     world = World()
     world.comments.extend(

@@ -414,7 +414,7 @@ def test_dialog_release_and_root_manifests_are_current(tmp_path: Path) -> None:
         text=True,
         capture_output=True,
     )
-    assert "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 10/10" in negative.stdout
+    assert "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 24/24" in negative.stdout
 
 
 def _build_private_root_probe_bundle(destination: Path) -> Path:
@@ -763,6 +763,13 @@ def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
     assert 'str(bundle_dir / "verify-quarantine")' in gate
     assert '["/usr/bin/python3", "-I", "-B"' in gate
     assert '"preinstall_quarantine": "PASS"' in gate
+    assert (
+        'EVIDENCE = Path("/var/lib/coop-vikunja-dialog-probe/last-evidence.json")'
+        in gate
+    )
+    assert '"negative_matrix": "24/24"' in gate
+    assert '"unit_pair": unit_pair' in gate
+    assert "_persist_evidence(result)" in gate
     lifecycle = (BASE / "test-root-dialog-lifecycle").read_text()
     assert lifecycle.count("verify-quarantine") >= 2
     assert 'quarantine" verify' not in lifecycle
@@ -1091,6 +1098,53 @@ def test_quarantine_systemd_contract_accepts_only_safe_dormant_states(
 ) -> None:
     verifier = _load_quarantine_verifier()
     verifier.validate_unit_state(unit, verifier.parse_systemctl_show(payload))
+
+
+def test_quarantine_systemd_contract_accepts_only_coherent_unit_pairs() -> None:
+    verifier = _load_quarantine_verifier()
+    absent = {
+        unit: verifier.parse_systemctl_show(
+            _systemctl_show(
+                load="not-found",
+                active="inactive",
+                sub="dead",
+                unit_file="",
+                fragment="",
+            )
+        )
+        for unit in verifier.UNITS
+    }
+    installed = {
+        "coop-vikunja-dialog.timer": verifier.parse_systemctl_show(
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="disabled",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+            )
+        ),
+        "coop-vikunja-dialog.service": verifier.parse_systemctl_show(
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="static",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+            )
+        ),
+    }
+    assert verifier.validate_unit_pair(absent) == "absent"
+    assert verifier.validate_unit_pair(installed) == "installed_dormant"
+    for mixed in (
+        {**absent, "coop-vikunja-dialog.timer": installed["coop-vikunja-dialog.timer"]},
+        {
+            **absent,
+            "coop-vikunja-dialog.service": installed["coop-vikunja-dialog.service"],
+        },
+    ):
+        with pytest.raises(ValueError, match="systemd_unit_pair_mixed"):
+            verifier.validate_unit_pair(mixed)
 
 
 @pytest.mark.parametrize(

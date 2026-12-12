@@ -297,6 +297,10 @@ def build_runtime(database: Path) -> DialogRuntime:
             os.environ["DIALOG_SOURCE_SHA"],
             bindings_path=bindings_path,
             environment=dict(os.environ),
+            activation_owner_uid=os.geteuid(),
+            activation_owner_gid=os.getegid(),
+            receipt_directory=os.environ.get("DIALOG_RECEIPT_DIR"),
+            evidence_mode=int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8),
         ),
     )
     runtime.bindings.import_json(bindings_path)

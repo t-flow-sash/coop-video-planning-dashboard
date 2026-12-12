@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -IB
 """Root-owned exact-SHA lifecycle gate for the dialog bundle."""
+
 from __future__ import annotations
 
 import fcntl
@@ -17,6 +18,7 @@ from typing import Any
 
 POLICY = Path("/etc/coop-vikunja-dialog-probe/policy.json")
 LOCK = Path("/run/lock/coop-vikunja-dialog-probe.lock")
+EVIDENCE = Path("/var/lib/coop-vikunja-dialog-probe/last-evidence.json")
 BASE = Path("/usr/local/libexec/coop-vikunja-dialog-probe")
 REQUEST_KEYS = ("commit", "tree", "root_manifest", "release_manifest")
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -117,9 +119,15 @@ def _artifact_modes(raw: bytes) -> dict[str, int]:
 
 def _validate_policy(value: Any, artifact_modes: dict[str, int]) -> dict[str, Any]:
     expected = {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}
-    if not isinstance(value, dict) or set(value) != expected or value.get("schema") != 2:
+    if (
+        not isinstance(value, dict)
+        or set(value) != expected
+        or value.get("schema") != 2
+    ):
         raise ValueError("policy_invalid")
-    if isinstance(value["caller_uid"], bool) or not isinstance(value["caller_uid"], int):
+    if isinstance(value["caller_uid"], bool) or not isinstance(
+        value["caller_uid"], int
+    ):
         raise ValueError("policy_invalid")  # noqa: TRY004
     if value["caller_uid"] != CALLER_UID:
         raise ValueError("policy_invalid")
@@ -129,7 +137,10 @@ def _validate_policy(value: Any, artifact_modes: dict[str, int]) -> dict[str, An
     artifacts = value["artifacts"]
     if not isinstance(artifacts, dict) or set(artifacts) != set(artifact_modes):
         raise ValueError("policy_invalid")
-    if any(not isinstance(item, str) or HEX64.fullmatch(item) is None for item in artifacts.values()):
+    if any(
+        not isinstance(item, str) or HEX64.fullmatch(item) is None
+        for item in artifacts.values()
+    ):
         raise ValueError("policy_invalid")
     return value
 
@@ -177,7 +188,10 @@ def _run_exact_probe(
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             target.write_bytes(payload)
             target.chmod(artifact_modes[name])
-        directories = [bundle_dir, *(path for path in bundle_dir.rglob("*") if path.is_dir())]
+        directories = [
+            bundle_dir,
+            *(path for path in bundle_dir.rglob("*") if path.is_dir()),
+        ]
         for directory in sorted(
             directories, key=lambda path: len(path.parts), reverse=True
         ):
@@ -212,8 +226,16 @@ def _run_exact_probe(
             timeout=10,
             env=HERMETIC_ENV,
         )
-        if preinstall.stdout.strip() != "dialog quarantine verified":
+        prefix = "dialog quarantine verified unit_pair="
+        preinstall_output = preinstall.stdout.strip()
+        if not preinstall_output.startswith(prefix) or preinstall_output.removeprefix(
+            prefix
+        ) not in {
+            "absent",
+            "installed_dormant",
+        }:
             raise RuntimeError("preinstall_quarantine_evidence_invalid")
+        unit_pair = preinstall_output.removeprefix(prefix)
         negative = subprocess.run(
             [
                 "/usr/bin/python3",
@@ -227,7 +249,7 @@ def _run_exact_probe(
             timeout=20,
             env=HERMETIC_ENV,
         )
-        if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 10/10" not in negative.stdout:
+        if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 24/24" not in negative.stdout:
             raise RuntimeError("negative_matrix_invalid")
         reverified = subprocess.run(
             [
@@ -272,7 +294,10 @@ def _run_exact_probe(
                 "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
             },
         )
-        if "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" not in result.stdout:
+        if (
+            "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS"
+            not in result.stdout
+        ):
             raise RuntimeError("lifecycle_evidence_invalid")
         final_verified = subprocess.run(
             [
@@ -293,12 +318,41 @@ def _run_exact_probe(
         return {
             "lifecycle": "PASS",
             "preinstall_quarantine": "PASS",
-            "negative_matrix": "10/10",
+            "negative_matrix": "24/24",
             "install": "PASS",
             "migration": "PASS",
             "rollback": "PASS",
             "dormant": True,
+            "unit_pair": unit_pair,
         }
+
+
+def _persist_evidence(value: dict[str, object]) -> None:
+    EVIDENCE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = EVIDENCE.parent.stat()
+    if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o700:
+        raise PermissionError("evidence_directory_invalid")
+    temporary = EVIDENCE.with_name(f".{EVIDENCE.name}.{os.getpid()}")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        payload = (
+            json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode()
+        os.write(descriptor, payload)
+        os.fchmod(descriptor, 0o600)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, EVIDENCE)
+    directory = os.open(EVIDENCE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def main() -> int:
@@ -306,7 +360,9 @@ def main() -> int:
         if len(sys.argv) != 1 or os.geteuid() != 0 or os.getuid() != 0:
             raise PermissionError("root_execution_required")
         request = parse_request(_read_stdin())
-        private_manifest = _read_root_file(BASE / "private-bundle.json", 0o444, 4_194_304)
+        private_manifest = _read_root_file(
+            BASE / "private-bundle.json", 0o444, 4_194_304
+        )
         artifact_modes = _artifact_modes(private_manifest)
         policy = _validate_policy(
             json.loads(_read_root_file(POLICY, 0o444, 4_194_304).decode("ascii")),
@@ -332,7 +388,9 @@ def main() -> int:
         artifacts = _attest_artifacts(policy, artifact_modes)
         if artifacts["private-bundle.json"] != private_manifest:
             raise PermissionError("private_bundle_manifest_changed")
-        descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        descriptor = os.open(
+            LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+        )
         try:
             metadata = os.fstat(descriptor)
             if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
@@ -348,9 +406,17 @@ def main() -> int:
             )
         finally:
             os.close(descriptor)
-        print(json.dumps({**request, **evidence}, sort_keys=True, separators=(",", ":")))
+        result = {**request, **evidence}
+        _persist_evidence(result)
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
-    except (OSError, ValueError, PermissionError, RuntimeError, subprocess.SubprocessError) as error:
+    except (
+        OSError,
+        ValueError,
+        PermissionError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as error:
         print(f"root-dialog-probe-gate: {error}", file=sys.stderr)
         return 1
 

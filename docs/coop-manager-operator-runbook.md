@@ -46,11 +46,15 @@ Zusätzlich CI-Gates aus `.github/workflows/ci.yml`, Container-Build, Non-root/r
 
 Werte nie ausgeben. Nur Existenz, Eigentümer/Modus und nicht umkehrbare Fingerprints attestieren.
 
+Die sechs Ceremony-Receipts und `activation.json` bleiben root-owned `0600`. systemd lädt sie bei jedem Timerlauf neu als private read-only Credentials; die Runtime prüft unmittelbar vor jedem aktivierungssensitiven Schritt per `O_NOFOLLOW`/`fstat` exaktes Inventar, Eigentümer, Modus, Linkzahl, Größe und Inhaltsdigest gegen die Activation-Generation. Löschen, Austauschen, Symlink, Hardlink, Modus- oder Inhaltsdrift blockieren. Die Credential-Kopien sind `0400`; dieser Modus ist in der Unit ausdrücklich gebunden.
+
+OAuth-Refresh-POSTs sind ausschließlich `authentication_exchange`: sie können Token erneuern, aber weder Partnernachrichten noch Kalender-/Vikunja-Fachmutationen erzeugen. Das Per-Provider-Mutationsbudget gilt exakt für externe fachliche Mutationen (`messages/send`, Vikunja-/Kalender-Schreiboperationen), nicht für beliebige HTTP-Schreibmethoden. Die Gmail-Transport-Allowlist klassifiziert Token-Refresh, Provider-Reads und `messages/send`; unbekannte Methoden/Ziele blockieren. Kill-Switch und Runtime-Activation werden vor dem fachlichen Send geprüft; Lost-ACK-Reconciliation nutzt danach nur vollständige Gmail-`SENT`-Pagination.
+
 ## Installation bleibt dormant
 
 Der Installer benötigt den freigegebenen Commit und erzeugt weder Arm-Marker noch Timer-Aktivierung:
 
-Der read-only Preinstall-Check darf Timer und Service als `not-found/inactive/dead` vorfinden; dafür wird keine Produktiv-Unit installiert. Nach Installation sind ausschließlich Timer `loaded/disabled/inactive/dead` und Service `loaded/static/inactive/dead` aus `/etc/systemd/system` zulässig. Derselbe Check läuft in Postinstall, Migration, Rollback und Activation-Preflight fail-closed erneut.
+Der read-only Preinstall-Check akzeptiert nur ein kohärentes Paar: entweder Timer und Service beide `not-found/inactive/dead`, oder Timer `loaded/disabled/inactive/dead` plus Service `loaded/static/inactive/dead`, jeweils nicht transient und exakt aus `/etc/systemd/system`. Jede gemischte Installation, Aktivierung, falsche Fragmentquelle oder instabile zweite Messung blockiert. Nur der Produktinstaller darf vom vollständig abwesenden in den vollständig installierten dormant Zustand wechseln. Derselbe Check läuft in Postinstall, Migration, Rollback und Activation-Preflight fail-closed erneut; sein Ergebnis ist Bestandteil der persistenten Root-Evidence.
 
 ```bash
 sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA>

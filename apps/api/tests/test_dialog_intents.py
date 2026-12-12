@@ -1,10 +1,38 @@
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from app.vikunja_agent_bridge.intents import DraftStore, interpret
 
 pytestmark = pytest.mark.no_db
+
+
+def test_legacy_approval_challenge_migration_preserves_audit_row_fail_closed(
+    tmp_path,
+) -> None:
+    database = tmp_path / "drafts.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE approval_challenge("
+            "draft_id TEXT PRIMARY KEY,event_key TEXT NOT NULL UNIQUE,payload_hash TEXT NOT NULL,"
+            "presentation_comment_id INTEGER NOT NULL,status TEXT NOT NULL CHECK("
+            "status IN ('OPEN','APPROVED','SUPERSEDED')))"
+        )
+        connection.execute(
+            "INSERT INTO approval_challenge VALUES ('draft-1','event-1',?,17,'OPEN')",
+            ("a" * 64,),
+        )
+
+    store = DraftStore(database)
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT draft_id,event_key,payload_hash,presentation_comment_id,"
+            "presentation_sha256,status FROM approval_challenge"
+        ).fetchone() == ("draft-1", "event-1", "a" * 64, 17, "0" * 64, "OPEN")
+    assert store.challenge("draft-1") is None
 
 
 def test_new_human_comment_supersedes_the_current_draft(tmp_path) -> None:

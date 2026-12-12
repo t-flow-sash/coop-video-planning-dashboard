@@ -111,6 +111,7 @@ class DraftStore:
                 CREATE TABLE IF NOT EXISTS approval_challenge (
                     draft_id TEXT PRIMARY KEY, event_key TEXT NOT NULL UNIQUE,
                     payload_hash TEXT NOT NULL, presentation_comment_id INTEGER NOT NULL,
+                    presentation_sha256 TEXT NOT NULL,
                     status TEXT NOT NULL CHECK(
                         status IN ('OPEN','CLAIMED','APPROVED','SUPERSEDED')
                     ),
@@ -122,22 +123,43 @@ class DraftStore:
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_challenge'"
             ).fetchone()
             if challenge_sql is not None and "'CLAIMED'" not in str(challenge_sql[0]):
-                connection.executescript(
+                legacy_columns = {
+                    str(row[1])
+                    for row in connection.execute("PRAGMA table_info(approval_challenge)")
+                }
+                connection.execute(
+                    "ALTER TABLE approval_challenge RENAME TO approval_challenge_legacy"
+                )
+                connection.execute(
                     """
-                    ALTER TABLE approval_challenge RENAME TO approval_challenge_legacy;
                     CREATE TABLE approval_challenge (
                         draft_id TEXT PRIMARY KEY, event_key TEXT NOT NULL UNIQUE,
                         payload_hash TEXT NOT NULL, presentation_comment_id INTEGER NOT NULL,
+                        presentation_sha256 TEXT NOT NULL,
                         status TEXT NOT NULL CHECK(
                             status IN ('OPEN','CLAIMED','APPROVED','SUPERSEDED')
                         ), approval_comment_id INTEGER
-                    );
-                    INSERT INTO approval_challenge(
-                        draft_id,event_key,payload_hash,presentation_comment_id,status
-                    ) SELECT draft_id,event_key,payload_hash,presentation_comment_id,status
-                      FROM approval_challenge_legacy;
-                    DROP TABLE approval_challenge_legacy;
+                    )
                     """
+                )
+                approval_column = (
+                    "approval_comment_id" if "approval_comment_id" in legacy_columns else "NULL"
+                )
+                connection.execute(
+                    "INSERT INTO approval_challenge("
+                    "draft_id,event_key,payload_hash,presentation_comment_id,"
+                    "presentation_sha256,status,approval_comment_id) "
+                    "SELECT draft_id,event_key,payload_hash,presentation_comment_id,?,status,"
+                    f"{approval_column} FROM approval_challenge_legacy",
+                    ("0" * 64,),
+                )
+                connection.execute("DROP TABLE approval_challenge_legacy")
+            columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(approval_challenge)")
+            }
+            if "presentation_sha256" not in columns:
+                connection.execute(
+                    "ALTER TABLE approval_challenge ADD COLUMN presentation_sha256 TEXT"
                 )
 
     def _connect(self) -> sqlite3.Connection:
@@ -251,9 +273,20 @@ class DraftStore:
         return draft
 
     def seal_challenge(
-        self, draft_id: str, *, event_key: str, payload_hash: str, comment_id: int
+        self,
+        draft_id: str,
+        *,
+        event_key: str,
+        payload_hash: str,
+        comment_id: int,
+        presentation_sha256: str,
     ) -> None:
-        if comment_id <= 0 or len(payload_hash) != 64:
+        if (
+            comment_id <= 0
+            or re.fullmatch(r"[0-9a-f]{64}", payload_hash) is None
+            or re.fullmatch(r"[0-9a-f]{64}", presentation_sha256) is None
+            or presentation_sha256 == "0" * 64
+        ):
             raise ValueError("approval_challenge_invalid")
         with self._connect() as connection:
             connection.execute(
@@ -263,30 +296,44 @@ class DraftStore:
             )
             connection.execute(
                 "INSERT OR IGNORE INTO approval_challenge("
-                "draft_id,event_key,payload_hash,presentation_comment_id,status) "
-                "VALUES (?,?,?,?,'OPEN')",
-                (draft_id, event_key, payload_hash, comment_id),
+                "draft_id,event_key,payload_hash,presentation_comment_id,"
+                "presentation_sha256,status) "
+                "VALUES (?,?,?,?,?,'OPEN')",
+                (draft_id, event_key, payload_hash, comment_id, presentation_sha256),
             )
             row = connection.execute(
-                "SELECT event_key,payload_hash,presentation_comment_id,status "
+                "SELECT event_key,payload_hash,presentation_comment_id,presentation_sha256,status "
                 "FROM approval_challenge WHERE draft_id=?",
                 (draft_id,),
             ).fetchone()
-            if row is None or tuple(row) != (event_key, payload_hash, comment_id, "OPEN"):
+            if row is None or tuple(row) != (
+                event_key,
+                payload_hash,
+                comment_id,
+                presentation_sha256,
+                "OPEN",
+            ):
                 raise ValueError("approval_challenge_conflict")
 
     def challenge(
         self, draft_id: str, *, approval_comment_id: int | None = None
-    ) -> tuple[str, str, int] | None:
+    ) -> tuple[str, str, int, str] | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT event_key,payload_hash,presentation_comment_id,status,approval_comment_id "
+                "SELECT event_key,payload_hash,presentation_comment_id,presentation_sha256,"
+                "status,approval_comment_id "
                 "FROM approval_challenge WHERE draft_id=? AND status IN ('OPEN','CLAIMED')",
                 (draft_id,),
             ).fetchone()
-        if row is None or (row[3] == "CLAIMED" and row[4] != approval_comment_id):
+        if (
+            row is None
+            or not isinstance(row[3], str)
+            or re.fullmatch(r"[0-9a-f]{64}", row[3]) is None
+            or row[3] == "0" * 64
+            or (row[4] == "CLAIMED" and row[5] != approval_comment_id)
+        ):
             return None
-        return str(row[0]), str(row[1]), int(row[2])
+        return str(row[0]), str(row[1]), int(row[2]), str(row[3])
 
     def claim_challenge(self, draft_id: str, *, payload_hash: str, comment_id: int) -> None:
         with self._connect() as connection:

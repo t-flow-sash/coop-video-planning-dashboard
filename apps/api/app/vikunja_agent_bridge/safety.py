@@ -30,13 +30,23 @@ ACTIVATION_KEYS = {
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 CEREMONY = re.compile(r"^[A-Za-z0-9_.:-]{16,120}$")
+RECEIPT_NAMES = (
+    "migration-receipt.json",
+    "baseline-receipt.json",
+    "shadow-a.json",
+    "shadow-b.json",
+    "review-b-pass.json",
+    "health-receipt.json",
+)
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _secure_bytes(path: Path, *, expected_uid: int = 0) -> bytes:
+def _secure_bytes(
+    path: Path, *, expected_uid: int = 0, expected_gid: int = 0, expected_mode: int = 0o600
+) -> bytes:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError as error:
@@ -46,13 +56,76 @@ def _secure_bytes(path: Path, *, expected_uid: int = 0) -> bytes:
         if (
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_uid != expected_uid
-            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_gid != expected_gid
+            or metadata.st_nlink != 1
+            or stat.S_IMODE(metadata.st_mode) != expected_mode
+            or metadata.st_size > 1_048_576
         ):
             raise ValueError("activation_invalid")
         with os.fdopen(os.dup(descriptor), "rb") as source:
             return source.read()
     finally:
         os.close(descriptor)
+
+
+def receipt_bundle_digest(
+    directory: Path,
+    *,
+    expected_uid: int = 0,
+    expected_gid: int = 0,
+    expected_mode: int = 0o600,
+) -> str:
+    try:
+        directory_fd = os.open(
+            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except OSError as error:
+        raise ValueError("receipt_bundle_invalid") from error
+    try:
+        metadata = os.fstat(directory_fd)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or metadata.st_gid != expected_gid
+            or stat.S_IMODE(metadata.st_mode) not in {0o700, 0o750}
+        ):
+            raise ValueError("receipt_bundle_invalid")
+        hashes: dict[str, str] = {}
+        for name in RECEIPT_NAMES:
+            try:
+                descriptor = os.open(
+                    name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd
+                )
+            except OSError as error:
+                raise ValueError("receipt_bundle_invalid") from error
+            try:
+                item = os.fstat(descriptor)
+                if (
+                    not stat.S_ISREG(item.st_mode)
+                    or item.st_uid != expected_uid
+                    or item.st_gid != expected_gid
+                    or item.st_nlink != 1
+                    or stat.S_IMODE(item.st_mode) != expected_mode
+                    or not 1 <= item.st_size <= 1_048_576
+                ):
+                    raise ValueError("receipt_bundle_invalid")
+                payload = b""
+                while chunk := os.read(descriptor, 65536):
+                    payload += chunk
+                after = os.fstat(descriptor)
+                if (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                ):
+                    raise ValueError("receipt_bundle_changed")
+                hashes[name] = _sha256(payload)
+            finally:
+                os.close(descriptor)
+        return _sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode())
+    finally:
+        os.close(directory_fd)
 
 
 def binding_digest(path: Path) -> str:
@@ -160,18 +233,28 @@ def register_activation(
     expected_source_sha: str,
     environment: dict[str, str] | None = None,
     activation_owner_uid: int = 0,
+    activation_owner_gid: int = 0,
+    receipt_directory: Path | None = None,
 ) -> None:
-    raw = _secure_bytes(activation_path, expected_uid=activation_owner_uid)
+    raw = _secure_bytes(
+        activation_path, expected_uid=activation_owner_uid, expected_gid=activation_owner_gid
+    )
     activation = parse_activation(raw)
     if activation["source_sha"] != expected_source_sha:
         raise ValueError("release_identity_mismatch")
     observed_state = control_state_digest(database)
     observed_bindings = binding_digest(bindings_path)
     observed_credentials = credential_fingerprint(environment)
+    observed_receipts = receipt_bundle_digest(
+        receipt_directory or activation_path.parent,
+        expected_uid=activation_owner_uid,
+        expected_gid=activation_owner_gid,
+    )
     if (
         activation["state_digest"] != observed_state
         or activation["binding_digest"] != observed_bindings
         or activation["credential_fingerprint"] != observed_credentials
+        or activation["receipt_bundle_sha256"] != observed_receipts
     ):
         raise ValueError("activation_binding_drift")
     generation = int(activation["generation"])
@@ -228,6 +311,9 @@ class RuntimeGate:
         bindings_path: str | Path | None = None,
         environment: dict[str, str] | None = None,
         activation_owner_uid: int = 0,
+        activation_owner_gid: int = 0,
+        receipt_directory: str | Path | None = None,
+        evidence_mode: int = 0o600,
     ) -> None:
         self.database = Path(database)
         self.activation_path = Path(activation_path)
@@ -236,15 +322,34 @@ class RuntimeGate:
         self.bindings_path = Path(bindings_path) if bindings_path is not None else None
         self.environment = environment
         self.activation_owner_uid = activation_owner_uid
+        self.activation_owner_gid = activation_owner_gid
+        self.evidence_mode = evidence_mode
+        self.receipt_directory = (
+            Path(receipt_directory)
+            if receipt_directory is not None
+            else self.activation_path.parent
+        )
 
     def _activation(self) -> tuple[dict[str, Any], str]:
         if os.path.lexists(self.quarantine_path):
             raise ValueError("restore_quarantine_active")
-        raw = _secure_bytes(self.activation_path, expected_uid=self.activation_owner_uid)
+        raw = _secure_bytes(
+            self.activation_path,
+            expected_uid=self.activation_owner_uid,
+            expected_gid=self.activation_owner_gid,
+            expected_mode=self.evidence_mode,
+        )
         value = parse_activation(raw)
         activation_sha = _sha256(raw)
         if value["source_sha"] != self.source_sha:
             raise ValueError("release_identity_mismatch")
+        if value["receipt_bundle_sha256"] != receipt_bundle_digest(
+            self.receipt_directory,
+            expected_uid=self.activation_owner_uid,
+            expected_gid=self.activation_owner_gid,
+            expected_mode=self.evidence_mode,
+        ):
+            raise ValueError("receipt_bundle_drift")
         if self.bindings_path is not None and value["binding_digest"] != binding_digest(
             self.bindings_path
         ):
@@ -316,7 +421,12 @@ class RuntimeGate:
                 "partner_sends=partner_sends+? WHERE generation=? AND activation_sha256=?",
                 (int(send), generation, activation_sha),
             )
-        current_raw = _secure_bytes(self.activation_path, expected_uid=self.activation_owner_uid)
+        current_raw = _secure_bytes(
+            self.activation_path,
+            expected_uid=self.activation_owner_uid,
+            expected_gid=self.activation_owner_gid,
+            expected_mode=self.evidence_mode,
+        )
         if _sha256(current_raw) != activation_sha:
             raise ValueError("activation_changed_during_budget_reservation")
 
@@ -358,7 +468,14 @@ class RuntimeGate:
                 (generation, activation_sha),
             )
         if (
-            _sha256(_secure_bytes(self.activation_path, expected_uid=self.activation_owner_uid))
+            _sha256(
+                _secure_bytes(
+                    self.activation_path,
+                    expected_uid=self.activation_owner_uid,
+                    expected_gid=self.activation_owner_gid,
+                    expected_mode=self.evidence_mode,
+                )
+            )
             != activation_sha
         ):
             raise ValueError("activation_changed_during_send_claim")
