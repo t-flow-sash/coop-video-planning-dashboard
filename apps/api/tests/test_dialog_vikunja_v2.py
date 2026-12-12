@@ -283,6 +283,59 @@ def test_project_members_are_fully_paginated() -> None:
     assert all("/projects/3/users" in call for call in http.calls)
 
 
+class IdentityHttp:
+    def __init__(self, project: dict[str, object], user: dict[str, object]) -> None:
+        self.project = project
+        self.user = user
+        self.calls: list[str] = []
+
+    def request(self, method: str, url: str, *, headers=None, body=None):
+        assert method == "GET"
+        self.calls.append(url)
+        if url.endswith("/api/v2/projects/3"):
+            return 200, self.project
+        if url.endswith("/api/v2/user"):
+            return 200, self.user
+        raise AssertionError(f"unexpected URL: {url}")
+
+
+def test_actor_pins_use_project_owner_and_current_token_without_share_scope() -> None:
+    http = IdentityHttp({"id": 3, "owner": {"id": 1}}, {"id": 2})
+    client = VikunjaV2Client(
+        "http://127.0.0.1:3456",
+        "token",
+        project_id=3,
+        view_id=16,
+        http=http,
+    )
+
+    assert client.project_actor_ids(3) == {1, 2}
+    assert all("/projects/3/users" not in call for call in http.calls)
+
+
+@pytest.mark.parametrize(
+    ("project", "user"),
+    [
+        ({"id": 3}, {"id": 2}),
+        ({"id": 3, "owner": {"id": True}}, {"id": 2}),
+        ({"id": 3, "owner": {"id": 1}}, {"id": 0}),
+    ],
+)
+def test_actor_pins_reject_missing_or_invalid_owner_and_current_identity(
+    project: dict[str, object], user: dict[str, object]
+) -> None:
+    client = VikunjaV2Client(
+        "http://127.0.0.1:3456",
+        "token",
+        project_id=3,
+        view_id=16,
+        http=IdentityHttp(project, user),
+    )
+
+    with pytest.raises(VikunjaError, match="vikunja_identity_failed"):
+        client.project_actor_ids(3)
+
+
 @pytest.mark.parametrize(
     "pages",
     [

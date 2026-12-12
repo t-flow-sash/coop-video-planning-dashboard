@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
     from app.vikunja_agent_bridge.operations import VideoCreateAction
@@ -460,10 +460,15 @@ class VikunjaV2Client:
         return payload
 
     def project_actor_ids(self, project_id: int) -> set[int]:
-        actors: set[int] = set()
-        for member in self.list_project_members(project_id):
-            actor = member.get("id")
+        # API tokens deliberately need no share-management permission.  The
+        # project read proves the token can access this exact project; its
+        # immutable owner and the authenticated token identity are sufficient
+        # to pin the human owner and automation bot without broadening scopes.
+        project = self._get(f"/projects/{project_id}")
+        owner = project.get("owner")
+        owner_id = owner.get("id") if isinstance(owner, dict) else None
+        current_id = self.current_user().get("id")
+        for actor in (owner_id, current_id):
             if not isinstance(actor, int) or isinstance(actor, bool) or actor <= 0:
-                raise VikunjaError("vikunja_pagination_invalid")
-            actors.add(actor)
-        return actors
+                raise VikunjaError("vikunja_identity_failed")
+        return {cast(int, owner_id), cast(int, current_id)}
