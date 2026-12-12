@@ -15,5 +15,5 @@ manifest="$root/usr/local/share/coop-vikunja-dialog/expected-release.sha256"
 test -f "$manifest"
 (cd "$root" && sha256sum -c "${manifest#"$root"/}")
 test -d "$root/opt/coop-vikunja-dialog/releases/$sha/apps/api/app"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 printf '%s\n' "dialog installation verified: $sha"

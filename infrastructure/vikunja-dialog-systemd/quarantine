@@ -1,6 +1,7 @@
 #!/bin/sh
+# Mutating quarantine setter. Verification is a separate attested helper.
 set -eu
-command=${1:-verify}
+command=${1:-}
 root=${DIALOG_INSTALL_ROOT:-${2:-}}
 etc="$root/etc/coop-vikunja-dialog"
 marker="$etc/restore-quarantine"
@@ -16,14 +17,5 @@ case "$command" in
     printf '%s\n' quarantined > "$marker"
     chmod 0600 "$marker"
     ;;
-  verify|disarmed)
-    test -f "$marker" || { echo "dialog quarantine missing" >&2; exit 1; }
-    test ! -e "$armed" || { echo "dialog remains armed" >&2; exit 1; }
-    if [ -z "$root" ]; then
-      test "$(systemctl is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)" = disabled
-      test "$(systemctl is-active coop-vikunja-dialog.timer 2>/dev/null || true)" = inactive
-      test "$(systemctl is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
-    fi
-    ;;
-  *) echo "usage: quarantine set|verify" >&2; exit 2 ;;
+  *) echo "usage: quarantine set" >&2; exit 2 ;;
 esac

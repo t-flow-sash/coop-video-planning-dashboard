@@ -52,7 +52,7 @@ Der Installer benötigt den freigegebenen Commit und erzeugt weder Arm-Marker no
 
 ```bash
 sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA>
-sudo /usr/local/libexec/coop-vikunja-dialog/quarantine verify
+sudo /usr/local/libexec/coop-vikunja-dialog/verify-quarantine
 systemctl is-enabled coop-vikunja-dialog.timer  # erwartet: disabled
 systemctl is-active coop-vikunja-dialog.timer   # erwartet: inactive
 ```
@@ -169,7 +169,7 @@ Bei Verdacht sofort, in dieser Reihenfolge:
 sudo systemctl disable --now coop-vikunja-dialog.timer
 sudo systemctl stop coop-vikunja-dialog.service
 sudo /usr/local/libexec/coop-vikunja-dialog/quarantine set
-sudo /usr/local/libexec/coop-vikunja-dialog/quarantine verify
+sudo /usr/local/libexec/coop-vikunja-dialog/verify-quarantine
 systemctl is-active coop-vikunja-dialog.timer coop-vikunja-dialog.service
 ```
 

@@ -8,6 +8,7 @@ Root-owned Exact-SHA-Evidence:
 
 - `expected-release.sha256`: alle installierten statischen Bundle-Bytes;
 - `expected-root-dialog-probe.sha256`: Root-Gate, Sudoers-Regel, Lifecycle, Negativmatrix, Installer und Release-Manifest;
+- `verify-quarantine`: eigenständige read-only Attestation von Marker, Modus, Owner, Disarm und dormant Units;
 - `root-dialog-probe-gate`: akzeptiert nur das unabhängig allowlistete Commit-/Tree-/Manifest-Tupel;
 - `test-root-dialog-lifecycle`: Exact-SHA-Installation, Quarantäne, versionierte State-Migration, kompatibler Rollback und abschließender Dormant-State;
 - `test-negative-dialog-matrix`: malformed/dirty/abweichende Tupel fail-closed.

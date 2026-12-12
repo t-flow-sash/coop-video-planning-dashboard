@@ -71,9 +71,11 @@ class RestoreScriptTests(unittest.TestCase):
             dialog_config = temp / "host-dialog"
             dialog_config.mkdir()
             dialog_quarantine = temp / "dialog-quarantine"
+            dialog_verify = temp / "dialog-verify"
             log_file.touch()
             for helper, operation in (
                 (dialog_quarantine, "dialog-quarantine"),
+                (dialog_verify, "dialog-verify"),
                 (host_quarantine, "host-quarantine"),
                 (host_verify, "host-verify"),
             ):
@@ -435,7 +437,7 @@ class RestoreScriptTests(unittest.TestCase):
                     "COOP_RESTORE_HOST_GMAIL_VIKUNJA_VERIFY": str(host_verify),
                     "COOP_RESTORE_HOST_DIALOG_CONFIG": str(dialog_config),
                     "COOP_RESTORE_HOST_DIALOG_QUARANTINE": str(dialog_quarantine),
-                    "COOP_RESTORE_HOST_DIALOG_VERIFY": str(dialog_quarantine),
+                    "COOP_RESTORE_HOST_DIALOG_VERIFY": str(dialog_verify),
                     "MOCK_ACTIVE_WRITER": "1" if active_writer else "0",
                     "MOCK_PENDING_WRITER": "1" if pending_writer else "0",
                     "MOCK_FAIL_EXEC": "1" if fail_exec else "0",
@@ -498,7 +500,7 @@ class RestoreScriptTests(unittest.TestCase):
         quarantine = rendered.index("host-quarantine set")
         verify = rendered.index("host-verify disarmed")
         dialog_set = rendered.index("dialog-quarantine set")
-        dialog_verify = rendered.index("dialog-quarantine verify")
+        dialog_verify = rendered.index("dialog-verify")
         first_cluster_write = next(
             index for index, call in enumerate(rendered) if " patch " in f" {call} "
         )

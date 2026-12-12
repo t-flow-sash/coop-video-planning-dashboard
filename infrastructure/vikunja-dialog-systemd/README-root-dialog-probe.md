@@ -18,11 +18,11 @@ Alle drei Werte sind 40-stellige lowercase Git-Objekt-IDs. Das Manifest listet d
 
 Unter `/usr/local/libexec/coop-vikunja-dialog-probe/` werden root:root, nicht symlinkbar und mit den im Gate festgelegten Modi installiert:
 
-- `gate` (`root-dialog-probe-gate`), Installer, Runner, Quarantäne-, Verify-, Activation-, Rollback- und Migrationshelfer: `0555`;
+- `gate` (`root-dialog-probe-gate`), Installer, Runner, mutierender Quarantäne-Setter, eigenständiger read-only `verify-quarantine`, Installations-, Activation-, Rollback- und Migrationshelfer: `0555`;
 - Lifecycle und Negativmatrix: `0555`;
 - Unit, Timer, `expected-release.sha256`, `repository.bundle`: `0444`.
 
-Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root `0440`, installiert und mit `visudo -cf` geprüft. Das Repository-Bundle wird ausschließlich aus `<commit>` erzeugt und muss den Commit enthalten:
+Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root `0440`, installiert und mit `visudo -cf` geprüft. Sie autorisiert ausschließlich den realen CI-Account `gha-coop` für exakt `/usr/local/libexec/coop-vikunja-dialog-probe/gate`, ohne Argument-Wildcard oder weitere sudo-Kommandos. Auf dem vorgesehenen Runner muss `getent passwd gha-coop` die nicht-root UID `992` ergeben. Das Repository-Bundle wird ausschließlich aus `<commit>` erzeugt und muss den Commit enthalten:
 
 ```bash
 git bundle create repository.bundle HEAD
@@ -38,7 +38,7 @@ test "$(git rev-parse HEAD)" = "$commit"
 ```json
 {
   "schema": 1,
-  "caller_uid": 1000,
+  "caller_uid": 992,
   "commit": "<40hex>",
   "tree": "<40hex>",
   "manifest": "<40hex>",
@@ -47,6 +47,7 @@ test "$(git rev-parse HEAD)" = "$commit"
     "install-bundle": "<sha256>",
     "run": "<sha256>",
     "quarantine": "<sha256>",
+    "verify-quarantine": "<sha256>",
     "verify-installation": "<sha256>",
     "activate": "<sha256>",
     "rollback": "<sha256>",
@@ -62,11 +63,11 @@ test "$(git rev-parse HEAD)" = "$commit"
 }
 ```
 
-`caller_uid` ist die konkrete nicht-root UID des CI-Runners. Keine zusätzlichen Keys, Wildcards oder Pfade sind erlaubt.
+`caller_uid` ist exakt die über die Account-Datenbank rückgelesene nicht-root UID `992` von `gha-coop`. Sudoers-Accountname, Policy-UID und `SUDO_UID` müssen gemeinsam stimmen. Keine zusätzlichen Keys, Wildcards oder Pfade sind erlaubt.
 
 ## Evidence
 
-Das Gate liest nur drei kanonische newline-terminierte Felder von stdin, attestiert Caller, Policy, Eigentümer, Modi und SHA-256 jedes Root-Artefakts, klont das root-owned Bundle in ein privates temporäres Verzeichnis, führt `5/5` Negativmatrix und den Exact-SHA-Installations-/Dormant-Lifecycle aus und entfernt den Sandboxzustand wieder. Erwartete Evidence enthält:
+Das Gate liest nur drei kanonische newline-terminierte Felder von stdin, attestiert Caller, Policy, Eigentümer, Modi und SHA-256 jedes Root-Artefakts einschließlich des eigenständigen Quarantäne-Verifiers, klont das root-owned Bundle in ein privates temporäres Verzeichnis, übergibt Commit, Tree und Manifest explizit an den Lifecycle und führt `5/5` Negativmatrix sowie den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle aus. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
 
 ```json
 {"dormant":true,"install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"5/5","rollback":"PASS"}

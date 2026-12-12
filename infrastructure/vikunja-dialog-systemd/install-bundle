@@ -29,6 +29,7 @@ for path in \
   etc/systemd/system/coop-vikunja-dialog.timer \
   usr/local/libexec/coop-vikunja-dialog/run \
   usr/local/libexec/coop-vikunja-dialog/quarantine \
+  usr/local/libexec/coop-vikunja-dialog/verify-quarantine \
   usr/local/libexec/coop-vikunja-dialog/verify-installation \
   usr/local/libexec/coop-vikunja-dialog/activate \
   usr/local/libexec/coop-vikunja-dialog/rollback \
@@ -60,7 +61,7 @@ rm -rf -- "$release"
 mv "$release.new" "$release"
 install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
 install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
-for helper in run quarantine verify-installation activate rollback migrate-state rollback-state; do
+for helper in run quarantine verify-quarantine verify-installation activate rollback migrate-state rollback-state; do
   install -m 0755 "$src/$helper" "$root/usr/local/libexec/coop-vikunja-dialog/$helper"
 done
 install -m 0644 "$src/expected-release.sha256" "$root/usr/local/share/coop-vikunja-dialog/expected-release.sha256"

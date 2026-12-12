@@ -2,7 +2,7 @@
 set -eu
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 receipt="$root/etc/coop-vikunja-dialog/migration-receipt.json"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 read -r backup digest <<EOF
 $(python3 - "$receipt" <<'PY'
 import json, pathlib, re, sys

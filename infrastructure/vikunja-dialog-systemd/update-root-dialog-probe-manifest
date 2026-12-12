@@ -11,6 +11,7 @@ FILES = {
     "install-bundle": "usr/local/libexec/coop-vikunja-dialog-probe/install-bundle",
     "run": "usr/local/libexec/coop-vikunja-dialog-probe/run",
     "quarantine": "usr/local/libexec/coop-vikunja-dialog-probe/quarantine",
+    "verify-quarantine": "usr/local/libexec/coop-vikunja-dialog-probe/verify-quarantine",
     "verify-installation": "usr/local/libexec/coop-vikunja-dialog-probe/verify-installation",
     "activate": "usr/local/libexec/coop-vikunja-dialog-probe/activate",
     "rollback": "usr/local/libexec/coop-vikunja-dialog-probe/rollback",

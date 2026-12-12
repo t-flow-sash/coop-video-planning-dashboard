@@ -1,0 +1,35 @@
+#!/bin/sh
+# Read-only fail-closed attestation of the dialog quarantine boundary.
+set -eu
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+etc="$root/etc/coop-vikunja-dialog"
+marker="$etc/restore-quarantine"
+armed="$etc/armed"
+test -f "$marker" && test ! -L "$marker" || {
+  echo "dialog quarantine missing or invalid" >&2
+  exit 1
+}
+test "$(cat "$marker")" = quarantined || {
+  echo "dialog quarantine marker invalid" >&2
+  exit 1
+}
+test "$(stat -c %a "$marker")" = 600 || {
+  echo "dialog quarantine mode invalid" >&2
+  exit 1
+}
+if [ "$(id -u)" -eq 0 ]; then
+  test "$(stat -c %u:%g "$marker")" = 0:0 || {
+    echo "dialog quarantine owner invalid" >&2
+    exit 1
+  }
+fi
+test ! -e "$armed" || {
+  echo "dialog remains armed" >&2
+  exit 1
+}
+if [ -z "$root" ]; then
+  test "$(systemctl is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)" = disabled
+  test "$(systemctl is-active coop-vikunja-dialog.timer 2>/dev/null || true)" = inactive
+  test "$(systemctl is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+fi
+printf '%s\n' "dialog quarantine verified"

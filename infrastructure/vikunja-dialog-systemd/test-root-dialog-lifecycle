@@ -15,7 +15,7 @@ printf '{}\n' > "$base/bindings.json"
 printf '{}\n' > "$base/gmail-authorized-user.json"
 chmod 0600 "$base/runtime.env" "$base/bindings.json" "$base/gmail-authorized-user.json"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-installation"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 test ! -e "$base/armed"
 test -f "$base/restore-quarantine"
 state="$root/var/lib/coop-vikunja-dialog/bridge.db"
@@ -41,6 +41,6 @@ with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
     assert db.execute("SELECT value FROM preserved").fetchone() == ("root-lifecycle",)
     assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {"preserved"}
 PY
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 test ! -e "$base/armed"
 printf '%s\n' DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS

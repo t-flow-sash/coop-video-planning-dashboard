@@ -22,11 +22,14 @@ BASE = Path("/usr/local/libexec/coop-vikunja-dialog-probe")
 REQUEST_KEYS = ("commit", "tree", "manifest")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+CALLER_NAME = "gha-coop"
+CALLER_UID = 992
 ARTIFACT_MODES = {
     "gate": 0o555,
     "install-bundle": 0o555,
     "run": 0o555,
     "quarantine": 0o555,
+    "verify-quarantine": 0o555,
     "verify-installation": 0o555,
     "activate": 0o555,
     "rollback": 0o555,
@@ -93,7 +96,7 @@ def _validate_policy(value: Any) -> dict[str, Any]:
         raise ValueError("policy_invalid")
     if isinstance(value["caller_uid"], bool) or not isinstance(value["caller_uid"], int):
         raise ValueError("policy_invalid")
-    if value["caller_uid"] <= 0:
+    if value["caller_uid"] != CALLER_UID:
         raise ValueError("policy_invalid")
     for key in REQUEST_KEYS:
         if not isinstance(value[key], str) or HEX40.fullmatch(value[key]) is None:
@@ -116,7 +119,9 @@ def _attest_artifacts(policy: dict[str, Any]) -> dict[str, bytes]:
     return result
 
 
-def _run_exact_probe(artifacts: dict[str, bytes], commit: str) -> dict[str, Any]:
+def _run_exact_probe(
+    artifacts: dict[str, bytes], commit: str, tree: str, manifest: str
+) -> dict[str, Any]:
     probe_root = Path("/var/lib/coop-vikunja-dialog-probe")
     probe_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="run-", dir=probe_root) as raw:
@@ -186,7 +191,16 @@ def main() -> int:
         if not sudo_uid.isascii() or not sudo_uid.isdecimal():
             raise PermissionError("caller_identity_missing")
         caller = int(sudo_uid)
-        if caller != policy["caller_uid"] or pwd.getpwuid(caller).pw_uid == 0:
+        try:
+            account = pwd.getpwuid(caller)
+        except KeyError as error:
+            raise PermissionError("caller_not_allowlisted") from error
+        if (
+            caller != CALLER_UID
+            or caller != policy["caller_uid"]
+            or account.pw_name != CALLER_NAME
+            or account.pw_uid == 0
+        ):
             raise PermissionError("caller_not_allowlisted")
         if request != {key: policy[key] for key in REQUEST_KEYS}:
             raise PermissionError("requested tuple is not allowlisted")
@@ -197,7 +211,9 @@ def main() -> int:
             if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
                 raise PermissionError("lock_invalid")
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            evidence = _run_exact_probe(artifacts, request["commit"])
+            evidence = _run_exact_probe(
+                artifacts, request["commit"], request["tree"], request["manifest"]
+            )
         finally:
             os.close(descriptor)
         print(json.dumps({**request, **evidence}, sort_keys=True, separators=(",", ":")))

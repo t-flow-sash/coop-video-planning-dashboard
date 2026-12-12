@@ -12,7 +12,7 @@ HOST_GMAIL_VIKUNJA_QUARANTINE="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_QUARANTINE:-/us
 HOST_GMAIL_VIKUNJA_VERIFY="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_VERIFY:-/usr/local/libexec/coop-gmail-vikunja/verify}"
 HOST_DIALOG_CONFIG="${COOP_RESTORE_HOST_DIALOG_CONFIG:-/etc/coop-vikunja-dialog}"
 HOST_DIALOG_QUARANTINE="${COOP_RESTORE_HOST_DIALOG_QUARANTINE:-/usr/local/libexec/coop-vikunja-dialog/quarantine}"
-HOST_DIALOG_VERIFY="${COOP_RESTORE_HOST_DIALOG_VERIFY:-/usr/local/libexec/coop-vikunja-dialog/quarantine}"
+HOST_DIALOG_VERIFY="${COOP_RESTORE_HOST_DIALOG_VERIFY:-/usr/local/libexec/coop-vikunja-dialog/verify-quarantine}"
 for host_path in \
   "$HOST_GMAIL_VIKUNJA_CONFIG" \
   "$HOST_GMAIL_VIKUNJA_QUARANTINE" \
@@ -42,7 +42,7 @@ if [[ -e "$HOST_DIALOG_CONFIG" ]]; then
     exit 6
   }
   "$HOST_DIALOG_QUARANTINE" set
-  "$HOST_DIALOG_VERIFY" verify
+  "$HOST_DIALOG_VERIFY"
 fi
 if [[ -e "$HOST_GMAIL_VIKUNJA_CONFIG" ]]; then
   [[ -x "$HOST_GMAIL_VIKUNJA_QUARANTINE" \

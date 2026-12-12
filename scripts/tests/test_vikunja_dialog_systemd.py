@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import ast
+import os
+import pwd
 import subprocess
 from pathlib import Path
 
@@ -10,6 +13,7 @@ UNIT = (
     ROOT / "infrastructure" / "vikunja-dialog-systemd" / "coop-vikunja-dialog.service"
 )
 INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
+BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
 def test_dialog_unit_stays_dormant_and_sandboxed() -> None:
@@ -87,7 +91,7 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
 
 
 def test_dialog_release_and_root_manifests_are_current() -> None:
-    base = ROOT / "infrastructure" / "vikunja-dialog-systemd"
+    base = BASE
     subprocess.run([str(base / "update-release-manifest")], check=True)
     subprocess.run([str(base / "update-root-dialog-probe-manifest")], check=True)
     root_manifest = (base / "expected-root-dialog-probe.sha256").read_text()
@@ -106,6 +110,144 @@ def test_dialog_release_and_root_manifests_are_current() -> None:
     assert "5/5" in negative.stdout
 
 
+def test_root_probe_sudoers_is_bound_to_real_ci_caller_and_one_command() -> None:
+    sudoers = (BASE / "root-dialog-probe.sudoers").read_text().splitlines()
+    rules = [line for line in sudoers if line and not line.startswith("#")]
+    assert rules == [
+        'gha-coop ALL=(root) NOPASSWD: /usr/local/libexec/coop-vikunja-dialog-probe/gate ""'
+    ]
+    assert "ALL" not in rules[0].split("NOPASSWD:", 1)[1]
+    account = pwd.getpwnam("gha-coop")
+    assert account.pw_uid == 992 and account.pw_uid != 0
+    gate = (BASE / "root-dialog-probe-gate").read_text()
+    parsed = ast.parse(gate)
+    assignments = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in parsed.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"CALLER_NAME", "CALLER_UID"}
+    }
+    assert assignments == {"CALLER_NAME": "gha-coop", "CALLER_UID": 992}
+    assert "account.pw_name != CALLER_NAME" in gate
+    assert "caller != CALLER_UID" in gate
+    assert 'caller != policy["caller_uid"]' in gate
+    completed = subprocess.run(
+        ["visudo", "-c", "-f", str(BASE / "root-dialog-probe.sudoers")],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_root_probe_binds_tree_and_manifest_as_explicit_parameters() -> None:
+    tree = ast.parse((BASE / "root-dialog-probe-gate").read_text())
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_exact_probe"
+    )
+    assert [argument.arg for argument in function.args.args] == [
+        "artifacts",
+        "commit",
+        "tree",
+        "manifest",
+    ]
+    main = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    calls = [
+        node
+        for node in ast.walk(main)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_run_exact_probe"
+    ]
+    assert len(calls) == 1
+    assert [ast.unparse(argument) for argument in calls[0].args] == [
+        "artifacts",
+        "request['commit']",
+        "request['tree']",
+        "request['manifest']",
+    ]
+
+
+def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
+    root_manifest = (BASE / "expected-root-dialog-probe.sha256").read_text()
+    release_manifest = (BASE / "expected-release.sha256").read_text()
+    root_target = "usr/local/libexec/coop-vikunja-dialog-probe/verify-quarantine"
+    release_target = "usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+    assert root_target in root_manifest
+    assert release_target in release_manifest
+    gate = (BASE / "root-dialog-probe-gate").read_text()
+    assert '"verify-quarantine": 0o555' in gate
+    lifecycle = (BASE / "test-root-dialog-lifecycle").read_text()
+    assert lifecycle.count("verify-quarantine") >= 2
+    assert 'quarantine" verify' not in lifecycle
+
+
+def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
+    tmp_path: Path,
+) -> None:
+    committed = subprocess.run(
+        ["git", "show", "HEAD:infrastructure/vikunja-dialog-systemd/verify-quarantine"],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if committed.returncode != 0:
+        pytest.skip(
+            "positive verifier lifecycle activates after this candidate is committed"
+        )
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    manifest = subprocess.run(
+        [
+            "git",
+            "rev-parse",
+            "HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    environment = {**os.environ, "DIALOG_REPOSITORY": str(ROOT)}
+    result = subprocess.run(
+        [
+            str(BASE / "test-root-dialog-lifecycle"),
+            str(tmp_path / "root"),
+            commit,
+            tree,
+            manifest,
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in result.stdout
+    assert not (tmp_path / "root/etc/coop-vikunja-dialog/armed").exists()
+
+
 def test_dialog_quarantine_is_persistent_and_activation_is_separate(
     tmp_path: Path,
 ) -> None:
@@ -113,6 +255,37 @@ def test_dialog_quarantine_is_persistent_and_activation_is_separate(
     root = tmp_path / "root"
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
     subprocess.run([str(base / "quarantine"), "set"], check=True, env=env)
-    subprocess.run([str(base / "quarantine"), "verify"], check=True, env=env)
+    subprocess.run([str(base / "verify-quarantine")], check=True, env=env)
     assert (root / "etc/coop-vikunja-dialog/restore-quarantine").exists()
     assert not (root / "etc/coop-vikunja-dialog/armed").exists()
+
+
+def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
+    marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
+    armed = root / "etc/coop-vikunja-dialog/armed"
+    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    subprocess.run([str(BASE / "verify-quarantine")], check=True, env=env)
+
+    marker.chmod(0o644)
+    mode = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
+    assert mode.returncode != 0
+    marker.chmod(0o600)
+
+    armed.write_text("armed\n")
+    armed_failure = subprocess.run(
+        [str(BASE / "verify-quarantine")], check=False, env=env
+    )
+    assert armed_failure.returncode != 0
+    armed.unlink()
+
+    target = root / "marker-target"
+    target.write_text("quarantined\n")
+    target.chmod(0o600)
+    marker.unlink()
+    marker.symlink_to(target)
+    symlink = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
+    assert symlink.returncode != 0

@@ -114,7 +114,7 @@ jobs:
           infrastructure/vikunja-dialog-systemd/update-release-manifest
           infrastructure/vikunja-dialog-systemd/update-root-dialog-probe-manifest
           python3 infrastructure/vikunja-dialog-systemd/test-negative-dialog-matrix
-          dialog_scripts=(install-bundle run quarantine verify-installation activate rollback migrate-state rollback-state test-root-dialog-lifecycle)
+          dialog_scripts=(install-bundle run quarantine verify-quarantine verify-installation activate rollback migrate-state rollback-state test-root-dialog-lifecycle)
           shellcheck "${dialog_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
           sh -n "${dialog_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
       - name: Attest PostgreSQL service address

@@ -1,2 +1,2 @@
 # Installed as root:root 0440. No arguments or environment-controlled paths.
-github-runner ALL=(root) NOPASSWD: /usr/local/libexec/coop-vikunja-dialog-probe/gate
+gha-coop ALL=(root) NOPASSWD: /usr/local/libexec/coop-vikunja-dialog-probe/gate ""

@@ -4,7 +4,7 @@ root=${DIALOG_INSTALL_ROOT:-${1:-}}
 state="$root/var/lib/coop-vikunja-dialog/bridge.db"
 backup_dir="$root/var/lib/coop-vikunja-dialog/migration-backups"
 etc="$root/etc/coop-vikunja-dialog"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 install -d -m 0700 "$backup_dir"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 sha=$(tr -d '[:space:]' < "$etc/source-sha")

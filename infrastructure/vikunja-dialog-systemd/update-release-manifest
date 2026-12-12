@@ -10,6 +10,7 @@ FILES = {
     "coop-vikunja-dialog.timer": "etc/systemd/system/coop-vikunja-dialog.timer",
     "run": "usr/local/libexec/coop-vikunja-dialog/run",
     "quarantine": "usr/local/libexec/coop-vikunja-dialog/quarantine",
+    "verify-quarantine": "usr/local/libexec/coop-vikunja-dialog/verify-quarantine",
     "verify-installation": "usr/local/libexec/coop-vikunja-dialog/verify-installation",
     "activate": "usr/local/libexec/coop-vikunja-dialog/activate",
     "rollback": "usr/local/libexec/coop-vikunja-dialog/rollback",

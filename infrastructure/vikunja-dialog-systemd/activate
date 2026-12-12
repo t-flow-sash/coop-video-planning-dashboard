@@ -8,7 +8,7 @@ test ${#sha} -eq 40
 case "$generation" in (*[!0-9]*|'0'|'') exit 2;; esac
 base="$root/etc/coop-vikunja-dialog"
 test "$(tr -d '[:space:]' < "$base/source-sha")" = "$sha"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 python3 - "$base" "$sha" <<'PY'
 import json, pathlib, re, sys
 base=pathlib.Path(sys.argv[1]); sha=sys.argv[2]
