@@ -49,7 +49,7 @@ receipt = {
     "schema": 1,
     "source_sha": sys.argv[2],
     "from_version": int(sys.argv[3]),
-    "to_version": 8,
+    "to_version": 9,
     "ceremony_id": result["ceremony_id"],
     "backup": sys.argv[4] or None,
     "backup_sha256": sys.argv[5] or None,

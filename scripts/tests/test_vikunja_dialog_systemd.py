@@ -345,7 +345,7 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
         text=True,
         capture_output=True,
     ).stdout
-    if "SCHEMA_VERSION = 8" not in committed_service:
+    if "SCHEMA_VERSION = 9" not in committed_service:
         pytest.skip(
             "exact-SHA runtime test activates after this release candidate is committed"
         )

@@ -111,6 +111,8 @@ Der Paket-Master hat ausdrücklich **keine** `video_task_id`. Jedes Deliverable 
 
 Nach Relationsänderungen müssen beide Richtungen sichtbar sein: HA-Task zeigt `subtask`, Coop-Task `parenttask`.
 
+Für ein dediziertes Video wird vor der Anlage eine dauerhafte Aktionsmarke gespeichert. Ist die Provider-Antwort verloren oder der Worker abgestürzt, wird die Anlage **nicht** wiederholt und kein ähnlich benannter Task übernommen. Der Worker durchsucht vollständig nach exakt dieser Marke und prüft Projekt, Titel, Termin und Bot-Identität. Kein Treffer bedeutet weiter warten; mehrere oder widersprüchliche Treffer bedeuten `REVIEW`. Bis zur eindeutigen Auflösung keine zweite „Video anlegen“-Anweisung schreiben.
+
 ## 8. Due Date und Kalender
 
 Das Due Date bedeutet den bestätigten Partner-Publikationstermin, nicht den Sendezeitpunkt des Workers. Ein bestehendes Datum beim Cutover ist baseline-only.
@@ -149,6 +151,7 @@ Nichts senden und `REVIEW` setzen bei:
 - neuem Inbound oder Korrektur nach Freigabe;
 - fehlenden Preisen, Rechten, Deliverables oder anderen materiellen Bedingungen;
 - unklarer Paket-/HA-Relation oder Label-/Pagination-Lesefehler;
+- keinem, mehreren oder widersprüchlichen Action-Key-Treffer nach einer unklaren HA-Video-Anlage;
 - Gmail-/Vikunja-Drift, mehreren SENT-Treffern oder unbekanntem Sendestatus.
 
 Die natürliche Rückfrage nennt keine internen IDs, zum Beispiel: „Meinst du den aktuellen Entwurf an Anna im bestehenden Gmail-Thread?“

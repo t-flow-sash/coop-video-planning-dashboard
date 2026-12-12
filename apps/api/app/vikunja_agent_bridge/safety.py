@@ -10,6 +10,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 ACTIVATION_KEYS = {
     "schema",
@@ -38,10 +39,132 @@ RECEIPT_NAMES = (
     "review-b-pass.json",
     "health-receipt.json",
 )
+SHADOW_RECEIPT_KEYS = {
+    "schema",
+    "outcome",
+    "command",
+    "ceremony_id",
+    "source_sha",
+    "baseline_instance_key",
+    "baseline_generation",
+    "mapping_digest",
+    "watermark_digest",
+    "state_digest",
+    "credential_fingerprint",
+    "comments",
+    "inbounds",
+    "bindings",
+    "package_bindings",
+    "mute",
+    "transitions",
+    "send_ready",
+    "approvals",
+    "send_uncertain",
+    "submitted",
+    "writes",
+    "outbox",
+}
+SHADOW_ZERO_FIELDS = (
+    "comments",
+    "inbounds",
+    "bindings",
+    "package_bindings",
+    "mute",
+    "transitions",
+    "send_ready",
+    "approvals",
+    "send_uncertain",
+    "submitted",
+    "writes",
+    "outbox",
+)
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def shadow_receipt_bytes(value: dict[str, object]) -> bytes:
+    """Return the one permitted byte representation for a shadow receipt."""
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def validate_shadow_receipt(raw: bytes) -> dict[str, object]:
+    try:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("shadow_receipt_invalid") from error
+    if not isinstance(value, dict) or set(value) != SHADOW_RECEIPT_KEYS:
+        raise ValueError("shadow_receipt_invalid")
+    if raw != shadow_receipt_bytes(value):
+        raise ValueError("shadow_receipt_noncanonical")
+    if (
+        value["schema"] != 1
+        or value["outcome"] != "shadow"
+        or value["command"] != "shadow"
+        or not CEREMONY.fullmatch(str(value["ceremony_id"]))
+        or not SHA40.fullmatch(str(value["source_sha"]))
+        or not isinstance(value["baseline_instance_key"], str)
+        or not value["baseline_instance_key"]
+        or isinstance(value["baseline_generation"], bool)
+        or not isinstance(value["baseline_generation"], int)
+        or value["baseline_generation"] < 1
+        or not all(
+            HEX64.fullmatch(str(value[key]))
+            for key in (
+                "mapping_digest",
+                "watermark_digest",
+                "state_digest",
+                "credential_fingerprint",
+            )
+        )
+        or any(
+            isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] < 0
+            for key in SHADOW_ZERO_FIELDS
+        )
+    ):
+        raise ValueError("shadow_receipt_invalid")
+    if any(value[key] != 0 for key in SHADOW_ZERO_FIELDS):
+        raise ValueError("shadow_receipt_not_quiescent")
+    return value
+
+
+def validate_shadow_pair(first: bytes, second: bytes) -> tuple[dict[str, object], str]:
+    try:
+        first_value = validate_shadow_receipt(first)
+        second_value = validate_shadow_receipt(second)
+    except ValueError as error:
+        raise ValueError("shadow_receipts_differ") from error
+    if first != second or _sha256(first) != _sha256(second) or first_value != second_value:
+        raise ValueError("shadow_receipts_differ")
+    return first_value, _sha256(first)
+
+
+def _shadow_context(database: Path, activation: dict[str, Any]) -> dict[str, object]:
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        rows = connection.execute(
+            "SELECT state,source_sha,watermarks_json FROM baseline_generation "
+            "WHERE instance_key=? AND generation=?",
+            (activation["baseline_instance_key"], activation["baseline_generation"]),
+        ).fetchall()
+    if len(rows) != 1 or rows[0][0] != "SEALED" or rows[0][1] != activation["source_sha"]:
+        raise ValueError("baseline_not_sealed")
+    try:
+        watermarks = json.loads(str(rows[0][2]))
+    except json.JSONDecodeError as error:
+        raise ValueError("baseline_watermarks_invalid") from error
+    return {
+        "ceremony_id": activation["ceremony_id"],
+        "source_sha": activation["source_sha"],
+        "baseline_instance_key": activation["baseline_instance_key"],
+        "baseline_generation": activation["baseline_generation"],
+        "mapping_digest": activation["binding_digest"],
+        "watermark_digest": _sha256(
+            json.dumps(watermarks, sort_keys=True, separators=(",", ":")).encode()
+        ),
+        "state_digest": activation["state_digest"],
+        "credential_fingerprint": activation["credential_fingerprint"],
+    }
 
 
 def _secure_bytes(
@@ -74,6 +197,7 @@ def receipt_bundle_digest(
     expected_uid: int = 0,
     expected_gid: int = 0,
     expected_mode: int = 0o600,
+    shadow_context: dict[str, object] | None = None,
 ) -> str:
     try:
         directory_fd = os.open(
@@ -91,6 +215,7 @@ def receipt_bundle_digest(
         ):
             raise ValueError("receipt_bundle_invalid")
         hashes: dict[str, str] = {}
+        payloads: dict[str, bytes] = {}
         for name in RECEIPT_NAMES:
             try:
                 descriptor = os.open(
@@ -121,8 +246,19 @@ def receipt_bundle_digest(
                 ):
                     raise ValueError("receipt_bundle_changed")
                 hashes[name] = _sha256(payload)
+                payloads[name] = payload
             finally:
                 os.close(descriptor)
+        try:
+            shadow, _shadow_digest = validate_shadow_pair(
+                payloads["shadow-a.json"], payloads["shadow-b.json"]
+            )
+            if shadow_context is not None and any(
+                shadow.get(key) != expected for key, expected in shadow_context.items()
+            ):
+                raise ValueError("shadow_activation_context_drift")
+        except ValueError as error:
+            raise ValueError("receipt_bundle_invalid") from error
         return _sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode())
     finally:
         os.close(directory_fd)
@@ -138,26 +274,131 @@ def binding_digest(path: Path) -> str:
     return _sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
 
-def credential_fingerprint(environment: dict[str, str] | None = None) -> str:
-    values = environment or os.environ
-    account = values.get("GMAIL_ACCOUNT_SHA256", "")
-    token = values.get("VIKUNJA_TOKEN", "")
-    hermes = values.get("HERMES_API_KEY", "")
-    calendar = values.get("GOOGLE_CALENDAR_ID", "")
-    if not HEX64.fullmatch(account) or not token or not hermes or not calendar:
+def _positive_id(values: dict[str, str], key: str) -> int:
+    raw = values.get(key, "")
+    if not re.fullmatch(r"[1-9][0-9]*", raw):
         raise ValueError("credential_fingerprint_invalid")
-    return _sha256(
-        json.dumps(
-            {
-                "gmail": account,
-                "vikunja": _sha256(token.encode()),
-                "hermes": _sha256(hermes.encode()),
-                "calendar": calendar,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
+    return int(raw)
+
+
+def _runtime_url(values: dict[str, str], key: str) -> str:
+    raw = values.get(key, "")
+    parsed = urlsplit(raw)
+    if (
+        not raw
+        or raw.strip() != raw
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("credential_fingerprint_invalid")
+    return raw.rstrip("/")
+
+
+def _gmail_credential_identity(values: dict[str, str]) -> str:
+    raw_path = values.get("GMAIL_AUTHORIZED_USER_PATH", "")
+    mode_raw = values.get("DIALOG_CREDENTIAL_MODE", values.get("DIALOG_EVIDENCE_MODE", "600"))
+    try:
+        expected_mode = int(mode_raw, 8)
+    except ValueError as error:
+        raise ValueError("credential_fingerprint_invalid") from error
+    if expected_mode not in {0o400, 0o600} or not raw_path:
+        raise ValueError("credential_fingerprint_invalid")
+    try:
+        descriptor = os.open(raw_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        raise ValueError("credential_fingerprint_invalid") from error
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.geteuid()
+            or before.st_gid != os.getegid()
+            or before.st_nlink != 1
+            or stat.S_IMODE(before.st_mode) != expected_mode
+            or not 1 <= before.st_size <= 131_072
+        ):
+            raise ValueError("credential_fingerprint_invalid")
+        payload = b""
+        while chunk := os.read(descriptor, 65536):
+            payload += chunk
+        after = os.fstat(descriptor)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ):
+            raise ValueError("credential_fingerprint_invalid")
+    finally:
+        os.close(descriptor)
+    try:
+        loaded = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("credential_fingerprint_invalid") from error
+    fields = ("client_id", "client_secret", "refresh_token")
+    if not isinstance(loaded, dict) or any(
+        not isinstance(loaded.get(key), str) or not loaded[key] for key in fields
+    ):
+        raise ValueError("credential_fingerprint_invalid")
+    # Bind the complete semantic authorized-user document, not its pathname or
+    # only the three secret-bearing fields.  This also covers authorization
+    # routing such as token_uri/universe_domain while canonical JSON keeps
+    # whitespace and object-key order irrelevant.  Only the digest escapes.
+    try:
+        canonical = json.dumps(
+            loaded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode()
+    except (TypeError, ValueError) as error:
+        raise ValueError("credential_fingerprint_invalid") from error
+    return _sha256(canonical)
+
+
+def credential_fingerprint(environment: dict[str, str] | None = None) -> str:
+    values = dict(os.environ if environment is None else environment)
+    required_strings = (
+        "VIKUNJA_TOKEN",
+        "HERMES_API_KEY",
+        "GOOGLE_CALENDAR_ID",
+        "GMAIL_SOURCE_ID",
     )
+    if any(not values.get(key) or values[key].strip() != values[key] for key in required_strings):
+        raise ValueError("credential_fingerprint_invalid")
+    account = values.get("GMAIL_ACCOUNT_SHA256", "")
+    source_id = values["GMAIL_SOURCE_ID"]
+    if not HEX64.fullmatch(account) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", source_id):
+        raise ValueError("credential_fingerprint_invalid")
+    canonical = {
+        "schema": 2,
+        "actors": {
+            "human_user_id": _positive_id(values, "DIALOG_HUMAN_USER_ID"),
+            "bot_user_id": _positive_id(values, "DIALOG_BOT_USER_ID"),
+        },
+        "gmail": {
+            "account_sha256": account,
+            "authorized_user_credential_sha256": _gmail_credential_identity(values),
+            "source_id": source_id,
+        },
+        "google": {"calendar_id": values["GOOGLE_CALENDAR_ID"]},
+        "hermes": {
+            "api_key_sha256": _sha256(values["HERMES_API_KEY"].encode()),
+            "runs_url": _runtime_url(values, "HERMES_RUNS_URL"),
+        },
+        "vikunja": {
+            "token_sha256": _sha256(values["VIKUNJA_TOKEN"].encode()),
+            "url": _runtime_url(values, "VIKUNJA_URL"),
+            "project_id": _positive_id(values, "VIKUNJA_PROJECT_ID"),
+            "view_id": _positive_id(values, "VIKUNJA_VIEW_ID"),
+            "video_project_id": _positive_id(values, "VIKUNJA_VIDEO_PROJECT_ID"),
+            "video_view_id": _positive_id(values, "VIKUNJA_VIDEO_VIEW_ID"),
+            "video_bucket_id": _positive_id(values, "VIKUNJA_VIDEO_BUCKET_ID"),
+            "mute_label_id": _positive_id(values, "VIKUNJA_MUTE_LABEL_ID"),
+        },
+    }
+    return _sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode())
 
 
 def control_state_digest(database: Path) -> str:
@@ -243,6 +484,7 @@ def register_activation(
         receipt_directory or activation_path.parent,
         expected_uid=activation_owner_uid,
         expected_gid=activation_owner_gid,
+        shadow_context=_shadow_context(database, activation),
     )
     if (
         activation["state_digest"] != observed_state
@@ -342,6 +584,7 @@ class RuntimeGate:
             expected_uid=self.activation_owner_uid,
             expected_gid=self.activation_owner_gid,
             expected_mode=self.evidence_mode,
+            shadow_context=_shadow_context(self.database, value),
         ):
             raise ValueError("receipt_bundle_drift")
         if self.bindings_path is not None and value["binding_digest"] != binding_digest(

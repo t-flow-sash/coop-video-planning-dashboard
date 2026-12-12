@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Protocol
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _execute_script_transactional(connection: sqlite3.Connection, script: str) -> None:
@@ -252,6 +252,21 @@ def migrate(database: Path) -> int:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS video_create_action (
+                action_key TEXT PRIMARY KEY,
+                source_event TEXT NOT NULL UNIQUE,
+                coop_task_id INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                marker TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK(
+                    status IN ('RECORDED','WRITE_UNCERTAIN','VERIFIED','REVIEW')
+                ),
+                video_task_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS video_create_one_open
+            ON video_create_action(coop_task_id) WHERE status != 'VERIFIED';
             CREATE TABLE IF NOT EXISTS state_migration (
                 from_version INTEGER NOT NULL, to_version INTEGER NOT NULL,
                 before_digest TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -561,7 +576,7 @@ def health(
         ).fetchone()
         if baseline is None or int(baseline[0]) != 1:
             raise ValueError("baseline_not_sealed")
-        for table in ("send_intent_v2", "calendar_write", "due_action"):
+        for table in ("send_intent_v2", "calendar_write", "due_action", "video_create_action"):
             status_column = "status"
             unresolved = int(
                 connection.execute(
@@ -670,7 +685,8 @@ def dispatch(argv: list[str]) -> str:
 
         with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
             rows = connection.execute(
-                "SELECT instance_key,generation FROM baseline_generation WHERE state='SEALED'"
+                "SELECT instance_key,generation,watermarks_json FROM baseline_generation "
+                "WHERE state='SEALED'"
             ).fetchall()
         if len(rows) != 1:
             raise ValueError("baseline_not_sealed")
@@ -681,6 +697,11 @@ def dispatch(argv: list[str]) -> str:
                 "ceremony_id": ceremony_id,
                 "state_digest": control_state_digest(database),
                 "binding_digest": binding_digest(Path(os.environ["DIALOG_BINDINGS_PATH"])),
+                "watermark_digest": hashlib.sha256(
+                    json.dumps(
+                        json.loads(str(rows[0][2])), sort_keys=True, separators=(",", ":")
+                    ).encode()
+                ).hexdigest(),
                 "credential_fingerprint": credential_fingerprint(dict(os.environ)),
                 "baseline_instance_key": str(rows[0][0]),
                 "baseline_generation": int(rows[0][1]),
@@ -730,9 +751,41 @@ def dispatch(argv: list[str]) -> str:
         result = runtime.shadow()
         if sqlite_state_digest(database) != shadow_before:
             raise ValueError("shadow_database_mutated")
-        return json.dumps(
-            {"outcome": "shadow", "command": "shadow", **result, "ceremony_id": ceremony_id}
+        from app.vikunja_agent_bridge.safety import (
+            binding_digest,
+            control_state_digest,
+            credential_fingerprint,
+            shadow_receipt_bytes,
+            validate_shadow_receipt,
         )
+
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+            baseline = connection.execute(
+                "SELECT instance_key,generation,source_sha,watermarks_json "
+                "FROM baseline_generation WHERE state='SEALED'"
+            ).fetchall()
+        if len(baseline) != 1 or str(baseline[0][2]) != os.environ["DIALOG_SOURCE_SHA"]:
+            raise ValueError("shadow_baseline_invalid")
+        watermarks = json.loads(str(baseline[0][3]))
+        receipt: dict[str, object] = {
+            "schema": 1,
+            "outcome": "shadow",
+            "command": "shadow",
+            "ceremony_id": ceremony_id,
+            "source_sha": os.environ["DIALOG_SOURCE_SHA"],
+            "baseline_instance_key": str(baseline[0][0]),
+            "baseline_generation": int(baseline[0][1]),
+            "mapping_digest": binding_digest(Path(os.environ["DIALOG_BINDINGS_PATH"])),
+            "watermark_digest": hashlib.sha256(
+                json.dumps(watermarks, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+            "state_digest": control_state_digest(database),
+            "credential_fingerprint": credential_fingerprint(dict(os.environ)),
+            **result,
+        }
+        encoded = shadow_receipt_bytes(receipt)
+        validate_shadow_receipt(encoded)
+        return encoded.decode().removesuffix("\n")
     if command == "baseline":
         receipt = runtime.baseline()
         return json.dumps(

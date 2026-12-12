@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from app.vikunja_agent_bridge.hermes_client import HermesProfileClient
+from app.vikunja_agent_bridge.operations import VideoCreateAction
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 
@@ -228,6 +229,22 @@ class LiveVikunja:
         if not isinstance(created, dict):
             raise ValueError("video_create_failed")
         return created
+
+    def create_video_once(self, action: VideoCreateAction) -> dict[str, object]:
+        assert self.client is not None
+        client: Any = self.client
+        created = client.create_video_once(action)
+        if not isinstance(created, dict):
+            raise ValueError("video_create_failed")
+        return created
+
+    def reconcile_video_create(self, action: VideoCreateAction) -> dict[str, object]:
+        assert self.client is not None
+        client: Any = self.client
+        reconciled = client.reconcile_video_create(action)
+        if not isinstance(reconciled, dict):
+            raise ValueError("video_create_reconciliation_failed")
+        return reconciled
 
     def ensure_video_bucket(self, task_id: int) -> None:
         assert self.client is not None

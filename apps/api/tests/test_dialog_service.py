@@ -50,12 +50,67 @@ def test_explicit_migration_preserves_legacy_db(tmp_path, monkeypatch) -> None:
 def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch) -> None:
     database = tmp_path / "bridge.db"
     _legacy_db(database, 1)
+    migrate(database)
+    bindings = tmp_path / "bindings.json"
+    bindings.write_text("[]")
+    credential = tmp_path / "gmail-authorized-user.json"
+    credential.write_text(
+        json.dumps({"client_id": "client", "client_secret": "secret", "refresh_token": "refresh"})
+    )
+    credential.chmod(0o600)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('local',1,'SEALED',1,?,?,?,1,1,1,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("a" * 64, "b" * 64, "b" * 40),
+        )
     monkeypatch.setenv("DIALOG_STATE_DB", str(database))
     monkeypatch.setenv("DIALOG_SOURCE_SHA", "b" * 40)
+    monkeypatch.setenv("DIALOG_CEREMONY_ID", "ceremony-shadow-0001")
+    monkeypatch.setenv("DIALOG_BINDINGS_PATH", str(bindings))
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", str(credential))
+    monkeypatch.setenv("DIALOG_CREDENTIAL_MODE", "600")
+    for key, value in {
+        "VIKUNJA_URL": "http://127.0.0.1:3456",
+        "HERMES_RUNS_URL": "http://127.0.0.1:8642/p/coop-dialog",
+        "VIKUNJA_PROJECT_ID": "3",
+        "VIKUNJA_VIEW_ID": "16",
+        "VIKUNJA_VIDEO_PROJECT_ID": "2",
+        "VIKUNJA_VIDEO_VIEW_ID": "9",
+        "VIKUNJA_VIDEO_BUCKET_ID": "7",
+        "VIKUNJA_MUTE_LABEL_ID": "4",
+        "DIALOG_HUMAN_USER_ID": "1",
+        "DIALOG_BOT_USER_ID": "2",
+        "GMAIL_SOURCE_ID": "primary",
+        "GMAIL_ACCOUNT_SHA256": "c" * 64,
+        "VIKUNJA_TOKEN": "token",
+        "HERMES_API_KEY": "key",
+        "GOOGLE_CALENDAR_ID": "calendar",
+    }.items():
+        monkeypatch.setenv(key, value)
 
     class ShadowRuntime:
         def shadow(self) -> dict[str, int]:
-            return {"comments": 177, "inbounds": 1, "submitted": 0}
+            return {
+                key: 0
+                for key in (
+                    "comments",
+                    "inbounds",
+                    "bindings",
+                    "package_bindings",
+                    "mute",
+                    "transitions",
+                    "send_ready",
+                    "approvals",
+                    "send_uncertain",
+                    "submitted",
+                    "writes",
+                    "outbox",
+                )
+            }
 
     monkeypatch.setattr(
         "app.vikunja_agent_bridge.cli.build_runtime", lambda _database: ShadowRuntime()
@@ -65,10 +120,11 @@ def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch
 
     assert payload["outcome"] == "shadow"
     assert payload["submitted"] == 0
-    assert payload["comments"] == 177
+    assert payload["comments"] == 0
+    assert payload["baseline_generation"] == 1
 
 
-def test_v4_to_v8_state_migration_preserves_binding_and_allows_package_master(tmp_path) -> None:
+def test_v4_to_v9_state_migration_preserves_binding_and_allows_package_master(tmp_path) -> None:
     database = tmp_path / "bridge.db"
     _legacy_db(database, 3)
     with sqlite3.connect(database) as connection:
@@ -88,7 +144,7 @@ def test_v4_to_v8_state_migration_preserves_binding_and_allows_package_master(tm
 
     assert migrate(database) == 3
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
         assert connection.execute(
             "SELECT coop_task_id,deliverable_key,video_task_id FROM case_binding"
         ).fetchone() == (28, "legacy", 12)
@@ -104,7 +160,7 @@ def test_state_newer_than_runtime_is_rejected_without_mutation(tmp_path) -> None
     database = tmp_path / "bridge.db"
     _legacy_db(database, 1)
     with sqlite3.connect(database) as connection:
-        connection.execute("PRAGMA user_version=9")
+        connection.execute("PRAGMA user_version=10")
     before = database.read_bytes()
     with pytest.raises(ValueError, match="state_schema_newer_than_runtime"):
         migrate(database)

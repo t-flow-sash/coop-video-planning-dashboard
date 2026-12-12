@@ -8,6 +8,7 @@ import pytest
 from app.vikunja_agent_bridge.bindings import CaseBinding
 from app.vikunja_agent_bridge.calendar_transport import CalendarWriter
 from app.vikunja_agent_bridge.intents import DraftStore
+from app.vikunja_agent_bridge.operations import VideoCreateAction, VideoCreateLedger
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 pytestmark = pytest.mark.no_db
@@ -50,7 +51,10 @@ class World:
         self.resolved: list[str] = []
         self.submit_failures = 0
         self.create_lost_ack = False
+        self.create_calls = 0
+        self.video_visibility_delay = 0
         self.relate_lost_ack = False
+        self.relate_noop = False
 
     def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
         return list(self.comments)
@@ -121,10 +125,58 @@ class World:
             raise TimeoutError("create_ack_lost")
         return dict(task)
 
+    def create_video_once(self, action: VideoCreateAction) -> dict[str, object]:
+        self.create_calls += 1
+        task_id = 200 + len(self.tasks)
+        task = {
+            "id": task_id,
+            "project_id": action.project_id,
+            "title": action.title,
+            "due_date": action.due_date,
+            "description": action.marker,
+            "created_by": {"id": action.actor_id},
+            "hex_color": "009e73",
+            "bucket_id": 1,
+            "related_tasks": {},
+        }
+        self.tasks[task_id] = task
+        if self.create_lost_ack:
+            self.create_lost_ack = False
+            raise TimeoutError("create_ack_lost")
+        return dict(task)
+
+    def reconcile_video_create(self, action: VideoCreateAction) -> dict[str, object]:
+        if self.video_visibility_delay:
+            self.video_visibility_delay -= 1
+            raise RuntimeError("video_create_not_visible")
+        related = [
+            task
+            for task in self.tasks.values()
+            if action.marker in str(task.get("description", ""))
+        ]
+        exact = [
+            task
+            for task in related
+            if task.get("project_id") == action.project_id
+            and task.get("title") == action.title
+            and str(task.get("due_date", ""))[:10] == action.due_date
+            and task.get("description") == action.marker
+            and task.get("created_by") == {"id": action.actor_id}
+        ]
+        if len(related) != len(exact):
+            raise RuntimeError("video_create_contradiction")
+        if len(exact) > 1:
+            raise RuntimeError("video_create_ambiguous")
+        if not exact:
+            raise RuntimeError("video_create_not_visible")
+        return dict(exact[0])
+
     def ensure_video_bucket(self, task_id: int) -> None:
         self.tasks[task_id]["bucket_id"] = 7
 
     def relate(self, parent_id: int, child_id: int) -> None:
+        if self.relate_noop:
+            return
         self.tasks[parent_id].setdefault("related_tasks", {}).setdefault("subtask", []).append(
             {"id": child_id}
         )
@@ -428,11 +480,23 @@ def test_shadow_attests_real_ready_binding_outbox_and_zero_writes(tmp_path) -> N
 
     evidence = runtime.shadow()
 
-    assert evidence["bindings"] == 1
-    assert evidence["send_ready"] == 1
-    assert evidence["outbox"] == 0
-    assert evidence["writes"] == 0
-    assert evidence["submitted"] == 0
+    assert all(
+        evidence[field] == 0
+        for field in (
+            "comments",
+            "inbounds",
+            "bindings",
+            "package_bindings",
+            "mute",
+            "transitions",
+            "send_ready",
+            "approvals",
+            "send_uncertain",
+            "outbox",
+            "writes",
+            "submitted",
+        )
+    )
     assert world.written == before
 
 
@@ -548,6 +612,203 @@ def test_dedicated_video_recovers_create_and_relation_lost_ack(tmp_path) -> None
     assert binding.delivery_kind == "dedicated"
     runtime._attest_case(29)
     assert len([task for task in world.tasks.values() if task["project_id"] == 2]) == 2
+
+
+def _video_claim(runtime: DialogRuntime, comment_id: int = 1) -> tuple[VideoCreateAction, str]:
+    action = VideoCreateAction(
+        source_event=f"local:comment:{comment_id}",
+        coop_task_id=29,
+        project_id=2,
+        title="Lost ACK Kooperation",
+        due_date="2027-01-10",
+        actor_id=2,
+    )
+    ledger = VideoCreateLedger(runtime.database)
+    key = ledger.claim(action)
+    assert ledger.begin_create(key)
+    return action, key
+
+
+def test_video_create_eventual_consistency_reconciles_without_second_post(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Lost ACK Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    world.video_visibility_delay = 2
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+
+    runtime.poll()
+    runtime.poll()
+    assert world.create_calls == 1
+    assert (
+        VideoCreateLedger(runtime.database).status(
+            VideoCreateAction(
+                "local:comment:1", 29, 2, "Lost ACK Kooperation", "2027-01-10", 2
+            ).action_key
+        )
+        == "WRITE_UNCERTAIN"
+    )
+    runtime.poll()
+
+    assert world.create_calls == 1
+    assert runtime.bindings.require(29).video_task_id is not None
+
+
+def test_video_create_crash_before_provider_io_never_dispatches_later(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Lost ACK Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    _action, key = _video_claim(runtime)
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+
+    runtime.poll()
+    runtime.poll()
+
+    assert world.create_calls == 0
+    assert VideoCreateLedger(runtime.database).status(key) == "WRITE_UNCERTAIN"
+
+
+def test_video_create_crash_after_ack_reconciles_exact_marker_without_retry(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Lost ACK Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    action, _key = _video_claim(runtime)
+    world.create_video_once(action)
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+
+    runtime.poll()
+
+    assert world.create_calls == 1
+    assert runtime.bindings.require(29).video_task_id is not None
+
+
+def test_video_create_similar_unmarked_title_is_never_fuzzy_adopted(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Lost ACK Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    world.tasks[90] = {
+        "id": 90,
+        "project_id": 2,
+        "title": "Lost ACK Kooperation ähnlich",
+        "due_date": "2027-01-10",
+        "description": "",
+        "created_by": {"id": 2},
+        "hex_color": "009e73",
+        "bucket_id": 7,
+        "related_tasks": {},
+    }
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+
+    runtime.poll()
+
+    assert world.create_calls == 1
+    assert runtime.bindings.require(29).video_task_id != 90
+
+
+def test_verified_video_create_is_reconciled_again_and_drift_becomes_sticky_review(
+    tmp_path,
+) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Lost ACK Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    world.relate_noop = True
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+
+    runtime.poll()
+    action = VideoCreateAction("local:comment:1", 29, 2, "Lost ACK Kooperation", "2027-01-10", 2)
+    ledger = VideoCreateLedger(runtime.database)
+    assert ledger.status(action.action_key) == "VERIFIED"
+    video_id = ledger.task_id(action.action_key)
+    assert video_id is not None
+    world.tasks[video_id]["title"] = "Nach Verifikation verändert"
+    world.relate_noop = False
+
+    with pytest.raises(RuntimeError, match="VIDEO_CREATE_REVIEW"):
+        runtime._handle_intent(world.comments[0])
+
+    assert world.create_calls == 1
+    assert ledger.status(action.action_key) == "REVIEW"
+    with pytest.raises(ValueError, match="binding_missing"):
+        runtime.bindings.require(29)
 
 
 def test_integration_links_existing_video_and_move_bucket_reads_back(tmp_path) -> None:

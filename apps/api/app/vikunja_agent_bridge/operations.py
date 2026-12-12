@@ -138,3 +138,176 @@ class DueActionLedger:
                     "WHERE action_key=?",
                     (action_key,),
                 )
+
+
+@dataclass(frozen=True)
+class VideoCreateAction:
+    """Immutable identity of one dedicated-video provider create."""
+
+    source_event: str
+    coop_task_id: int
+    project_id: int
+    title: str
+    due_date: str
+    actor_id: int
+
+    @property
+    def action_key(self) -> str:
+        return hashlib.sha256(
+            json.dumps(
+                {"schema": 1, **asdict(self)}, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+
+    @property
+    def marker(self) -> str:
+        return f"Dialog-Action-Key: video-create:{self.action_key}"
+
+    def canonical_payload(self) -> str:
+        return json.dumps(
+            {"schema": 1, **asdict(self), "marker": self.marker},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+
+class VideoCreateLedger:
+    """Sticky create claim; WRITE_UNCERTAIN can only reconcile, never retry."""
+
+    def __init__(self, database: str | Path) -> None:
+        self.database = Path(database)
+        with sqlite3.connect(self.database) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS video_create_action (
+                    action_key TEXT PRIMARY KEY,
+                    source_event TEXT NOT NULL UNIQUE,
+                    coop_task_id INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    marker TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL CHECK(
+                        status IN ('RECORDED','WRITE_UNCERTAIN','VERIFIED','REVIEW')
+                    ),
+                    video_task_id INTEGER,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS video_create_one_open
+                ON video_create_action(coop_task_id) WHERE status != 'VERIFIED';
+                """
+            )
+
+    @staticmethod
+    def _validate(action: VideoCreateAction) -> None:
+        if (
+            not action.source_event
+            or action.coop_task_id <= 0
+            or action.project_id <= 0
+            or action.actor_id <= 0
+            or not action.title
+            or action.title.strip() != action.title
+        ):
+            raise ValueError("video_create_action_invalid")
+        try:
+            __import__("datetime").date.fromisoformat(action.due_date)
+        except ValueError as error:
+            raise ValueError("video_create_action_invalid") from error
+
+    def claim(self, action: VideoCreateAction) -> str:
+        self._validate(action)
+        key = action.action_key
+        encoded = action.canonical_payload()
+        with sqlite3.connect(self.database, isolation_level="IMMEDIATE") as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_source = connection.execute(
+                "SELECT action_key,payload_json FROM video_create_action WHERE source_event=?",
+                (action.source_event,),
+            ).fetchone()
+            if existing_source is not None and existing_source != (key, encoded):
+                raise ValueError("video_create_source_conflict")
+            existing_open = connection.execute(
+                "SELECT action_key FROM video_create_action "
+                "WHERE coop_task_id=? AND status!='VERIFIED'",
+                (action.coop_task_id,),
+            ).fetchone()
+            if existing_open is not None and existing_open[0] != key:
+                raise ValueError("video_create_unresolved")
+            existing = connection.execute(
+                "SELECT payload_json,marker FROM video_create_action WHERE action_key=?", (key,)
+            ).fetchone()
+            if existing is not None and existing != (encoded, action.marker):
+                raise ValueError("video_create_binding_conflict")
+            connection.execute(
+                "INSERT OR IGNORE INTO video_create_action("
+                "action_key,source_event,coop_task_id,payload_json,marker,status) "
+                "VALUES (?,?,?,?,?,'RECORDED')",
+                (key, action.source_event, action.coop_task_id, encoded, action.marker),
+            )
+        return key
+
+    def status(self, action_key: str) -> str:
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                "SELECT status FROM video_create_action WHERE action_key=?", (action_key,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(action_key)
+        return str(row[0])
+
+    def marker(self, action_key: str) -> str:
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                "SELECT marker FROM video_create_action WHERE action_key=?", (action_key,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(action_key)
+        return str(row[0])
+
+    def task_id(self, action_key: str) -> int | None:
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                "SELECT status,video_task_id FROM video_create_action WHERE action_key=?",
+                (action_key,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(action_key)
+        if row[0] != "VERIFIED":
+            return None
+        task_id = row[1]
+        if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id <= 0:
+            raise ValueError("video_create_receipt_invalid")
+        return int(task_id)
+
+    def begin_create(self, action_key: str) -> bool:
+        with sqlite3.connect(self.database, isolation_level="IMMEDIATE") as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                "UPDATE video_create_action SET status='WRITE_UNCERTAIN',"
+                "updated_at=CURRENT_TIMESTAMP WHERE action_key=? AND status='RECORDED'",
+                (action_key,),
+            ).rowcount
+        return changed == 1
+
+    def verify(self, action_key: str, video_task_id: int) -> None:
+        if video_task_id <= 0:
+            raise ValueError("video_create_receipt_invalid")
+        with sqlite3.connect(self.database) as connection:
+            changed = connection.execute(
+                "UPDATE video_create_action SET status='VERIFIED',video_task_id=?,"
+                "updated_at=CURRENT_TIMESTAMP WHERE action_key=? "
+                "AND status IN ('WRITE_UNCERTAIN','VERIFIED') "
+                "AND (video_task_id IS NULL OR video_task_id=?)",
+                (video_task_id, action_key, video_task_id),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("video_create_not_claimed")
+
+    def review(self, action_key: str) -> None:
+        with sqlite3.connect(self.database) as connection:
+            changed = connection.execute(
+                "UPDATE video_create_action SET status='REVIEW',updated_at=CURRENT_TIMESTAMP "
+                "WHERE action_key=? AND status IN ('WRITE_UNCERTAIN','VERIFIED','REVIEW')",
+                (action_key,),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("video_create_not_claimed")

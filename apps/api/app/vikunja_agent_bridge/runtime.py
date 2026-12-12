@@ -23,7 +23,12 @@ from app.vikunja_agent_bridge.calendar_transport import CalendarProjection, Cale
 from app.vikunja_agent_bridge.finalizer import PartnerSend, finalize_partner_send
 from app.vikunja_agent_bridge.intents import DraftStore, canonical_payload_hash, interpret
 from app.vikunja_agent_bridge.mailsend import SendLedger
-from app.vikunja_agent_bridge.operations import DueAction, DueActionLedger
+from app.vikunja_agent_bridge.operations import (
+    DueAction,
+    DueActionLedger,
+    VideoCreateAction,
+    VideoCreateLedger,
+)
 
 
 def review_event_key(instance_key: str, task_id: int, comment_id: int, reason: str) -> str:
@@ -103,6 +108,7 @@ class DialogRuntime:
         self.bindings = BindingStore(database)
         DraftStore(database)
         SendLedger(database)
+        VideoCreateLedger(database)
         self.project_id = project_id
         self.video_project_id = video_project_id
         self.human_user_id = human_user_id
@@ -442,23 +448,15 @@ class DialogRuntime:
         before = self._shadow_state()
         comments = self.vikunja.list_project_comments(self.project_id)
         inbound_tasks = {comment.task_id for comment in comments if comment.imported}
-        parsed = 0
         if self.gmail is not None and hasattr(self.gmail, "reply_context"):
             for task_id in inbound_tasks:
                 message_id = self.vikunja.latest_inbound(task_id)
                 if message_id:
                     self.gmail.reply_context(message_id)
-                    parsed += 1
         with self._connect() as connection:
             binding_ids = [
                 int(row[0]) for row in connection.execute("SELECT coop_task_id FROM case_binding")
             ]
-            outbox = int(connection.execute("SELECT count(*) FROM send_intent_v2").fetchone()[0])
-            uncertain = int(
-                connection.execute(
-                    "SELECT count(*) FROM send_intent_v2 WHERE status='SEND_UNCERTAIN'"
-                ).fetchone()[0]
-            )
             tables = self._table_names(connection)
             ready_rows = (
                 connection.execute(
@@ -470,19 +468,14 @@ class DialogRuntime:
                 if {"draft", "draft_binding"} <= tables
                 else []
             )
-        package_bindings = 0
-        muted = 0
-        send_ready = 0
         for task_id in binding_ids:
-            binding = self._attest_case(task_id)
-            package_bindings += int(binding.package_master_id is not None)
-            muted += int(self._muted(task_id))
+            self._attest_case(task_id)
+            self._muted(task_id)
         for row in ready_rows:
             task_id = int(row[0])
             self._attest_case(task_id)
-            if not self._muted(task_id) and self.vikunja.task_bucket(task_id) == 13:
-                send_ready += 1
-        approvals = 0
+            self._muted(task_id)
+            self.vikunja.task_bucket(task_id)
         for comment in comments:
             if comment.actor_id != self.human_user_id or comment.imported:
                 continue
@@ -494,20 +487,22 @@ class DialogRuntime:
             )
             if decision.intent == "approve_send" and decision.executable:
                 self._fresh_partner_send(comment)
-                approvals += 1
         after = self._shadow_state()
         if after != before:
             raise RuntimeError("shadow_state_mutated")
         return {
-            "comments": len(comments),
-            "inbounds": parsed,
-            "bindings": len(binding_ids),
-            "package_bindings": package_bindings,
-            "muted": muted,
-            "send_ready": send_ready,
-            "approvals": approvals,
-            "outbox": outbox,
-            "send_uncertain": uncertain,
+            # Receipt fields are mutation deltas, never live inventory cardinalities.
+            # The latter are bound by mapping/watermark/state digests in service.py.
+            "comments": 0,
+            "inbounds": 0,
+            "bindings": 0,
+            "package_bindings": 0,
+            "mute": 0,
+            "transitions": 0,
+            "send_ready": 0,
+            "approvals": 0,
+            "outbox": 0,
+            "send_uncertain": 0,
             "submitted": len(guards["hermes"].attempted) if guards["hermes"] else 0,
             "writes": sum(len(guard.attempted) for guard in guards.values() if guard),
         }
@@ -1456,18 +1451,75 @@ class DialogRuntime:
                     raise ValueError("binding_kind_conflict")
                 self._attest_case(comment.task_id)
                 return True
-            video = self.tasks.find_video(
-                self._video_query(comment.text) if decision.intent == "integration_link" else title
-            )
-            if video is None and decision.intent == "integration_link":
-                raise ValueError("integration_video_missing")
-            if video is None:
-                try:
-                    video = self.tasks.create_video(title, due)
-                except (TimeoutError, OSError):
-                    video = self.tasks.find_video(title)
-                    if video is None:
-                        raise RuntimeError("VIDEO_CREATE_UNCERTAIN") from None
+            video_action: VideoCreateAction | None = None
+            video_action_key = ""
+            video_ledger: VideoCreateLedger | None = None
+            if decision.intent == "integration_link":
+                video = self.tasks.find_video(self._video_query(comment.text))
+                if video is None:
+                    raise ValueError("integration_video_missing")
+            else:
+                action = VideoCreateAction(
+                    source_event=f"{self.instance_key}:comment:{comment.comment_id}",
+                    coop_task_id=comment.task_id,
+                    project_id=self.video_project_id,
+                    title=title,
+                    due_date=due,
+                    actor_id=self.bot_user_id,
+                )
+                ledger = VideoCreateLedger(self.database)
+                action_key = ledger.claim(action)
+                video_action = action
+                video_action_key = action_key
+                video_ledger = ledger
+                status = ledger.status(action_key)
+                if status == "REVIEW":
+                    raise RuntimeError("VIDEO_CREATE_REVIEW")
+                resolved_id = ledger.task_id(action_key)
+                if resolved_id is not None:
+                    reconcile = getattr(self.tasks, "reconcile_video_create", None)
+                    if not callable(reconcile):
+                        ledger.review(action_key)
+                        raise ValueError("video_create_reconciliation_unavailable")
+                    try:
+                        video = reconcile(action)
+                    except (TimeoutError, OSError, RuntimeError, ValueError) as error:
+                        ledger.review(action_key)
+                        raise RuntimeError("VIDEO_CREATE_REVIEW") from error
+                    if video.get("id") != resolved_id:
+                        ledger.review(action_key)
+                        raise RuntimeError("VIDEO_CREATE_REVIEW")
+                else:
+                    if status == "RECORDED":
+                        if not ledger.begin_create(action_key):
+                            raise RuntimeError("VIDEO_CREATE_CLAIM_LOST")
+                        create_once = getattr(self.tasks, "create_video_once", None)
+                        if not callable(create_once):
+                            raise ValueError("video_create_claim_transport_missing")
+                        # WRITE_UNCERTAIN was durable before provider I/O. Every
+                        # provider outcome, including a lost ACK, now reconciles only.
+                        with contextlib.suppress(TimeoutError, OSError, RuntimeError, ValueError):
+                            create_once(action)
+                    reconcile = getattr(self.tasks, "reconcile_video_create", None)
+                    if not callable(reconcile):
+                        ledger.review(action_key)
+                        raise ValueError("video_create_reconciliation_unavailable")
+                    try:
+                        video = reconcile(action)
+                    except (TimeoutError, OSError, RuntimeError, ValueError) as error:
+                        if "video_create_not_visible" in str(error):
+                            raise RuntimeError("VIDEO_CREATE_UNCERTAIN") from error
+                        ledger.review(action_key)
+                        raise RuntimeError("VIDEO_CREATE_REVIEW") from error
+                    raw_reconciled_id = video.get("id")
+                    if (
+                        isinstance(raw_reconciled_id, bool)
+                        or not isinstance(raw_reconciled_id, int)
+                        or raw_reconciled_id <= 0
+                    ):
+                        ledger.review(action_key)
+                        raise ValueError("video_identity_invalid")
+                    ledger.verify(action_key, raw_reconciled_id)
             video_id = video.get("id")
             if not isinstance(video_id, int) or video_id <= 0:
                 raise ValueError("video_identity_invalid")
@@ -1489,6 +1541,19 @@ class DialogRuntime:
                     live_video, "subtask", comment.task_id
                 ) or not self._has_relation(live_coop, "parenttask", video_id):
                     raise RuntimeError("VIDEO_RELATION_UNCERTAIN")
+            if video_action is not None and video_ledger is not None:
+                reconcile = getattr(self.tasks, "reconcile_video_create", None)
+                if not callable(reconcile):
+                    video_ledger.review(video_action_key)
+                    raise ValueError("video_create_reconciliation_unavailable")
+                try:
+                    final_video = reconcile(video_action)
+                except (TimeoutError, OSError, RuntimeError, ValueError) as error:
+                    video_ledger.review(video_action_key)
+                    raise RuntimeError("VIDEO_CREATE_REVIEW") from error
+                if final_video.get("id") != video_id:
+                    video_ledger.review(video_action_key)
+                    raise RuntimeError("VIDEO_CREATE_REVIEW")
             binding = CaseBinding(
                 comment.task_id,
                 f"task-{comment.task_id}",

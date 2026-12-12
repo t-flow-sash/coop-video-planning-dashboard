@@ -19,6 +19,7 @@ from app.vikunja_agent_bridge.safety import (
     credential_fingerprint,
     receipt_bundle_digest,
     register_activation,
+    shadow_receipt_bytes,
 )
 
 pytestmark = pytest.mark.no_db
@@ -128,10 +129,50 @@ def _activation(
     armed: bool = True,
     killed: bool = False,
 ) -> None:
+    with sqlite3.connect(state) as connection:
+        baseline = connection.execute(
+            "SELECT instance_key,generation,source_sha,watermarks_json "
+            "FROM baseline_generation WHERE state='SEALED'"
+        ).fetchone()
+    assert baseline is not None
+    watermarks = json.loads(str(baseline[3]))
+    shadow = shadow_receipt_bytes(
+        {
+            "schema": 1,
+            "outcome": "shadow",
+            "command": "shadow",
+            "ceremony_id": "ceremony-test-0004",
+            "source_sha": str(baseline[2]),
+            "baseline_instance_key": str(baseline[0]),
+            "baseline_generation": int(baseline[1]),
+            "mapping_digest": binding_digest(bindings),
+            "watermark_digest": hashlib.sha256(
+                json.dumps(watermarks, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+            "state_digest": control_state_digest(state),
+            "credential_fingerprint": credential_fingerprint(environment),
+            "comments": 0,
+            "inbounds": 0,
+            "bindings": 0,
+            "package_bindings": 0,
+            "mute": 0,
+            "transitions": 0,
+            "send_ready": 0,
+            "approvals": 0,
+            "send_uncertain": 0,
+            "submitted": 0,
+            "writes": 0,
+            "outbox": 0,
+        }
+    )
     for name in RECEIPT_NAMES:
         receipt = path.parent / name
         if not receipt.exists():
-            receipt.write_text(json.dumps({"name": name}) + "\n")
+            receipt.write_bytes(
+                shadow
+                if name in {"shadow-a.json", "shadow-b.json"}
+                else (json.dumps({"name": name}) + "\n").encode()
+            )
             receipt.chmod(0o600)
     receipts = receipt_bundle_digest(
         path.parent, expected_uid=os.getuid(), expected_gid=os.getgid()
@@ -159,18 +200,70 @@ def _activation(
     path.chmod(0o600)
 
 
+def _fingerprint_environment(tmp_path: Path) -> dict[str, str]:
+    credential = tmp_path / "gmail-authorized-user.json"
+    credential.write_text(
+        json.dumps({"client_id": "client", "client_secret": "secret", "refresh_token": "refresh"})
+    )
+    credential.chmod(0o600)
+    return {
+        "VIKUNJA_URL": "http://127.0.0.1:3456",
+        "HERMES_RUNS_URL": "http://127.0.0.1:8642/p/coop-dialog",
+        "VIKUNJA_PROJECT_ID": "3",
+        "VIKUNJA_VIEW_ID": "16",
+        "VIKUNJA_VIDEO_PROJECT_ID": "2",
+        "VIKUNJA_VIDEO_VIEW_ID": "9",
+        "VIKUNJA_VIDEO_BUCKET_ID": "7",
+        "VIKUNJA_MUTE_LABEL_ID": "4",
+        "DIALOG_HUMAN_USER_ID": "1",
+        "DIALOG_BOT_USER_ID": "2",
+        "GMAIL_SOURCE_ID": "primary",
+        "GMAIL_ACCOUNT_SHA256": "c" * 64,
+        "VIKUNJA_TOKEN": "token",
+        "HERMES_API_KEY": "key",
+        "GOOGLE_CALENDAR_ID": "calendar",
+        "GMAIL_AUTHORIZED_USER_PATH": str(credential),
+        "DIALOG_CREDENTIAL_MODE": "600",
+    }
+
+
+def _static_shadow_bytes() -> bytes:
+    return shadow_receipt_bytes(
+        {
+            "schema": 1,
+            "outcome": "shadow",
+            "command": "shadow",
+            "ceremony_id": "ceremony-static-0001",
+            "source_sha": "a" * 40,
+            "baseline_instance_key": "local",
+            "baseline_generation": 1,
+            "mapping_digest": "b" * 64,
+            "watermark_digest": "c" * 64,
+            "state_digest": "d" * 64,
+            "credential_fingerprint": "e" * 64,
+            "comments": 0,
+            "inbounds": 0,
+            "bindings": 0,
+            "package_bindings": 0,
+            "mute": 0,
+            "transitions": 0,
+            "send_ready": 0,
+            "approvals": 0,
+            "send_uncertain": 0,
+            "submitted": 0,
+            "writes": 0,
+            "outbox": 0,
+        }
+    )
+
+
 def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
     activation = tmp_path / "activation.json"
     quarantine = tmp_path / "quarantine"
     state = tmp_path / "state.db"
     bindings = tmp_path / "bindings.json"
     bindings.write_text("[]")
-    environment = {
-        "GMAIL_ACCOUNT_SHA256": "c" * 64,
-        "VIKUNJA_TOKEN": "token",
-        "HERMES_API_KEY": "key",
-        "GOOGLE_CALENDAR_ID": "calendar",
-    }
+    environment = _fingerprint_environment(tmp_path)
     from app.vikunja_agent_bridge.service import migrate
 
     migrate(state)
@@ -277,6 +370,172 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
             activation_owner_uid=os.getuid(),
             activation_owner_gid=os.getgid(),
         ).assert_writable("vikunja")
+
+
+def test_registration_rejects_equal_canonical_shadows_from_unrelated_context(
+    tmp_path: Path,
+) -> None:
+    from app.vikunja_agent_bridge.service import migrate
+
+    state = tmp_path / "state.db"
+    bindings = tmp_path / "bindings.json"
+    activation = tmp_path / "activation.json"
+    bindings.write_text("[]")
+    environment = _fingerprint_environment(tmp_path)
+    migrate(state)
+    with sqlite3.connect(state) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('test-instance',1,'SEALED',0,?,?,?,0,0,0,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("d" * 64, binding_digest(bindings), "a" * 40),
+        )
+    _activation(activation, state, bindings, environment)
+    shadow_path = tmp_path / "shadow-a.json"
+    unrelated = json.loads(shadow_path.read_bytes())
+    unrelated["source_sha"] = "f" * 40
+    unrelated_bytes = shadow_receipt_bytes(unrelated)
+    for name in ("shadow-a.json", "shadow-b.json"):
+        path = tmp_path / name
+        path.write_bytes(unrelated_bytes)
+        path.chmod(0o600)
+    activation_value = json.loads(activation.read_bytes())
+    activation_value["receipt_bundle_sha256"] = receipt_bundle_digest(
+        tmp_path, expected_uid=os.getuid(), expected_gid=os.getgid()
+    )
+    activation.write_text(
+        json.dumps(activation_value, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    activation.chmod(0o600)
+
+    with pytest.raises(ValueError, match="receipt_bundle_invalid"):
+        register_activation(
+            state,
+            activation,
+            bindings,
+            expected_source_sha="a" * 40,
+            environment=environment,
+            activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("VIKUNJA_URL", "http://127.0.0.1:3457"),
+        ("HERMES_RUNS_URL", "http://127.0.0.1:8642/p/other"),
+        ("VIKUNJA_PROJECT_ID", "30"),
+        ("VIKUNJA_VIEW_ID", "17"),
+        ("VIKUNJA_VIDEO_PROJECT_ID", "20"),
+        ("VIKUNJA_VIDEO_VIEW_ID", "10"),
+        ("VIKUNJA_VIDEO_BUCKET_ID", "8"),
+        ("VIKUNJA_MUTE_LABEL_ID", "5"),
+        ("DIALOG_HUMAN_USER_ID", "3"),
+        ("DIALOG_BOT_USER_ID", "4"),
+        ("GMAIL_SOURCE_ID", "secondary"),
+        ("GMAIL_ACCOUNT_SHA256", "d" * 64),
+        ("VIKUNJA_TOKEN", "other-token"),
+        ("HERMES_API_KEY", "other-key"),
+        ("GOOGLE_CALENDAR_ID", "other-calendar"),
+    ],
+)
+def test_each_runtime_routing_or_authorization_drift_blocks_registered_activation(
+    tmp_path: Path, field: str, replacement: str
+) -> None:
+    from app.vikunja_agent_bridge.service import migrate
+
+    state = tmp_path / "state.db"
+    bindings = tmp_path / "bindings.json"
+    activation = tmp_path / "activation.json"
+    bindings.write_text("[]")
+    environment = _fingerprint_environment(tmp_path)
+    migrate(state)
+    with sqlite3.connect(state) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('test-instance',1,'SEALED',0,?,?,?,0,0,0,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("d" * 64, binding_digest(bindings), "a" * 40),
+        )
+    _activation(activation, state, bindings, environment)
+    register_activation(
+        state,
+        activation,
+        bindings,
+        expected_source_sha="a" * 40,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
+    )
+    changed = {**environment, field: replacement}
+    with pytest.raises(ValueError, match="activation_binding_drift"):
+        RuntimeGate(
+            state,
+            activation,
+            tmp_path / "quarantine",
+            "a" * 40,
+            bindings_path=bindings,
+            environment=changed,
+            activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
+        ).assert_armed()
+
+
+@pytest.mark.parametrize(
+    "credential_field", ["client_id", "client_secret", "refresh_token", "token_uri", "account"]
+)
+def test_gmail_authorized_user_identity_drift_blocks_registered_activation(
+    tmp_path: Path, credential_field: str
+) -> None:
+    from app.vikunja_agent_bridge.service import migrate
+
+    state = tmp_path / "state.db"
+    bindings = tmp_path / "bindings.json"
+    activation = tmp_path / "activation.json"
+    bindings.write_text("[]")
+    environment = _fingerprint_environment(tmp_path)
+    migrate(state)
+    with sqlite3.connect(state) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('test-instance',1,'SEALED',0,?,?,?,0,0,0,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("d" * 64, binding_digest(bindings), "a" * 40),
+        )
+    _activation(activation, state, bindings, environment)
+    register_activation(
+        state,
+        activation,
+        bindings,
+        expected_source_sha="a" * 40,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
+    )
+    changed_credential = tmp_path / "changed-gmail-authorized-user.json"
+    credential = {"client_id": "client", "client_secret": "secret", "refresh_token": "refresh"}
+    credential[credential_field] = "changed"
+    changed_credential.write_text(json.dumps(credential))
+    changed_credential.chmod(0o600)
+    changed = {**environment, "GMAIL_AUTHORIZED_USER_PATH": str(changed_credential)}
+    with pytest.raises(ValueError, match="activation_binding_drift"):
+        RuntimeGate(
+            state,
+            activation,
+            tmp_path / "quarantine",
+            "a" * 40,
+            bindings_path=bindings,
+            environment=changed,
+            activation_owner_uid=os.getuid(),
+            activation_owner_gid=os.getgid(),
+        ).assert_armed()
 
 
 def test_due_action_is_claimed_before_any_leg_and_uncertain_never_retries(tmp_path: Path) -> None:
@@ -550,7 +809,9 @@ def test_receipt_bundle_rejects_filesystem_drift(tmp_path: Path, drift: str) -> 
     receipt_dir.chmod(0o700)
     for name in RECEIPT_NAMES:
         path = receipt_dir / name
-        path.write_text(name)
+        path.write_bytes(
+            _static_shadow_bytes() if name in {"shadow-a.json", "shadow-b.json"} else name.encode()
+        )
         path.chmod(0o600)
     original = receipt_bundle_digest(
         receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid()

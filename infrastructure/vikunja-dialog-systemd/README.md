@@ -4,6 +4,8 @@
 
 Produktivkonfiguration liegt root-owned `0600` in `/etc/coop-vikunja-dialog/runtime.env`; die attestierte Paket-/Deliverable-Inventarliste liegt ebenso in `bindings.json`, das Gmail-Authorized-User-Credential getrennt in `gmail-authorized-user.json`. systemd reicht alle drei ausschließlich per `LoadCredential` an den Runner weiter; der Gmail-Pfad ist nicht über `runtime.env` überschreibbar. Das Binding enthält keine Secrets. Paket-Master haben keine `video_task_id`; Deliverables benötigen die konkrete Video-ID sowie die attestierte Relationsrichtung.
 
+Activation und Runtime verwenden denselben versionierten kanonischen Fingerprint über sämtliche Vikunja-/Hermes-Routen, Projekt-/View-/Bucket-/Label-IDs, Human-/Bot-Pins, Gmail-Source/Account, Kalender und gehashte Provider-Credentials einschließlich des vollständigen semantischen Authorized-User-JSON. Die beiden Shadow-Receipts sind ein exaktes kanonisches Schema mit ausschließlich Null-Mutationszählern und müssen an Ceremony, SHA, Baseline, Mapping, Watermarks, State und Credential-Fingerprint sowie byte- und digestgleich gebunden sein. Schema 9 ergänzt den durablen Video-Create-Claim: Nach `WRITE_UNCERTAIN` ist nur vollständig paginierte exakte Action-Key-Reconciliation zulässig, nie Retry oder Fuzzy-Adoption.
+
 Root-owned Exact-SHA-Evidence:
 
 - `expected-release.sha256`: alle installierten statischen Bundle-Bytes;

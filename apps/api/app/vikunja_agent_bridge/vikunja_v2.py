@@ -14,7 +14,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from app.vikunja_agent_bridge.operations import VideoCreateAction
 
 
 class VikunjaError(RuntimeError):
@@ -296,6 +299,76 @@ class VikunjaV2Client:
         if len(matches) > 1:
             return "ambiguous"
         return matches[0] if matches else None
+
+    @staticmethod
+    def _video_create_candidate_exact(
+        task: dict[str, object], action: VideoCreateAction, *, expected_id: int
+    ) -> bool:
+        creator = task.get("created_by")
+        return bool(
+            task.get("id") == expected_id
+            and task.get("project_id") == action.project_id
+            and task.get("title") == action.title
+            and str(task.get("due_date", ""))[:10] == action.due_date
+            and task.get("description") == action.marker
+            and isinstance(creator, dict)
+            and creator.get("id") == action.actor_id
+        )
+
+    def create_video_once(self, action: VideoCreateAction) -> dict[str, object]:
+        """Dispatch one claimed create. Callers must already be WRITE_UNCERTAIN."""
+        self._before_write("create_task")
+        status, payload = self._http.request(
+            "POST",
+            f"{self.base_url}/api/v2/projects/{action.project_id}/tasks",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "title": action.title,
+                    "due_date": action.due_date,
+                    "description": action.marker,
+                    "hex_color": "009e73",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode(),
+        )
+        if status not in {200, 201}:
+            raise VikunjaError("video_create_uncertain")
+        task_id = payload.get("id")
+        if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id <= 0:
+            raise VikunjaError("video_create_uncertain")
+        return payload
+
+    def reconcile_video_create(self, action: VideoCreateAction) -> dict[str, object]:
+        """Resolve a sticky create only from the complete exact marker candidate set."""
+        exact: list[dict[str, object]] = []
+        contradictions = 0
+        for listed in self.list_project_tasks(action.project_id):
+            description = listed.get("description")
+            marker_related = (
+                isinstance(description, str) and action.marker in description.splitlines()
+            )
+            if not marker_related:
+                continue
+            raw_id = listed.get("id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+                contradictions += 1
+                continue
+            observed = self.get_task(raw_id)
+            list_exact = self._video_create_candidate_exact(listed, action, expected_id=raw_id)
+            read_exact = self._video_create_candidate_exact(observed, action, expected_id=raw_id)
+            if list_exact and read_exact:
+                exact.append(observed)
+            else:
+                contradictions += 1
+        if contradictions:
+            raise VikunjaError("video_create_contradiction")
+        if len(exact) > 1:
+            raise VikunjaError("video_create_ambiguous")
+        if not exact:
+            raise VikunjaError("video_create_not_visible")
+        return exact[0]
 
     def create_video(
         self, title: str, due: str, *, project_id: int | None = None
