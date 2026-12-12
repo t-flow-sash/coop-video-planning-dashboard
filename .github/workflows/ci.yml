@@ -101,31 +101,13 @@ jobs:
           test -n "$POSTGRES_SERVICE_ID"
           [[ "$POSTGRES_HOST_PORT" =~ ^[0-9]+$ ]]
           (( POSTGRES_HOST_PORT >= 1024 && POSTGRES_HOST_PORT <= 65535 ))
-          test "$(docker inspect --format '{{.State.Status}}' "$POSTGRES_SERVICE_ID")" = running
-          test "$(docker inspect --format '{{.State.Health.Status}}' "$POSTGRES_SERVICE_ID")" = healthy
-          binding="$(docker inspect --format '{{json (index .NetworkSettings.Ports "55437/tcp")}}' "$POSTGRES_SERVICE_ID")"
-          service_ips="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$POSTGRES_SERVICE_ID")"
-          service_ip="$(python3 - "$binding" "$service_ips" "$POSTGRES_HOST_PORT" <<'PY'
-          import ipaddress
-          import json
-          import sys
-
-          binding = json.loads(sys.argv[1])
-          if binding != [{"HostIp": "127.0.0.1", "HostPort": sys.argv[3]}]:
-              raise SystemExit("PostgreSQL service port binding is not exact")
-          addresses = [value for value in sys.argv[2].splitlines() if value]
-          if len(addresses) != 1:
-              raise SystemExit("PostgreSQL service must have exactly one container address")
-          address = ipaddress.ip_address(addresses[0])
-          if not address.is_private or address.is_loopback:
-              raise SystemExit("PostgreSQL service address must be private and non-loopback")
-          print(address)
-          PY
-          )"
+          python3 scripts/ci_postgres_harness.py attest-docker \
+            --service-id "$POSTGRES_SERVICE_ID" \
+            --host-port "$POSTGRES_HOST_PORT" \
+            --internal-port 55437 \
+            --alias postgres \
+            --github-env "$GITHUB_ENV"
           {
-            printf 'TEST_DATABASE_EXPECTED_CLIENT_PORT=%s\n' "$POSTGRES_HOST_PORT"
-            printf 'TEST_DATABASE_EXPECTED_SERVER_ADDRESS=%s\n' "$service_ip"
-            printf 'TEST_DATABASE_EXPECTED_SERVER_PORT=55437\n'
             for variable in DATABASE_URL COLLECTOR_DATABASE_URL SEMANTIC_DATABASE_URL GMAIL_VIKUNJA_DATABASE_URL; do
               value="${!variable}"
               [[ "$value" == *"@127.0.0.1:55437/"* ]]
@@ -174,7 +156,7 @@ jobs:
       # The install lifecycle test builds a temporary git bundle repository and
       # requires `git` in the runner image.
       - run: git --version
-      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_due_confirmation_gitops scripts.tests.test_due_confirmation_systemd scripts.tests.test_root_systemd_probe_gate scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release scripts.tests.test_gmail_vikunja_gitops scripts.tests.test_gmail_vikunja_systemd scripts.tests.test_gmail_vikunja_systemd_lifecycle
+      - run: uv run --with pyyaml==6.0.3 -- python3 -m unittest scripts.tests.test_gitops_static scripts.tests.test_ci_postgres_harness scripts.tests.test_due_confirmation_gitops scripts.tests.test_due_confirmation_systemd scripts.tests.test_root_systemd_probe_gate scripts.tests.test_operational_scripts scripts.tests.test_collector_isolation_static scripts.tests.test_gmail_egress_proxy scripts.tests.test_gmail_full_pilot scripts.tests.test_semantic_release scripts.tests.test_gmail_vikunja_gitops scripts.tests.test_gmail_vikunja_systemd scripts.tests.test_gmail_vikunja_systemd_lifecycle
       - name: Validate local due-confirmation deployment scripts
         run: |
           infrastructure/due-confirmation-systemd/update-release-manifest --check
@@ -221,20 +203,26 @@ jobs:
           trap cleanup_images EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
-          docker run -d --name "$api_container" --network host --read-only --tmpfs /tmp \
-            -e DATABASE_URL="$DATABASE_URL" coop-api:ci >/dev/null
+          api_database_url="${DATABASE_URL/@127.0.0.1:$TEST_DATABASE_EXPECTED_CLIENT_PORT/@$CI_POSTGRES_NETWORK_ALIAS:$CI_POSTGRES_INTERNAL_PORT}"
+          docker run -d --name "$api_container" \
+            --network "$CI_POSTGRES_NETWORK_ID" -p "127.0.0.1::8000" \
+            --read-only --tmpfs /tmp -e DATABASE_URL="$api_database_url" coop-api:ci >/dev/null
           docker run -d --name "$web_container" -p "127.0.0.1::3000" --read-only \
             --tmpfs /tmp --tmpfs /app/apps/web/.next/cache coop-web:ci >/dev/null
+          api_endpoint="$(docker port "$api_container" 8000/tcp)"
           web_endpoint="$(docker port "$web_container" 3000/tcp)"
+          [[ "$api_endpoint" == 127.0.0.1:* ]]
           [[ "$web_endpoint" == 127.0.0.1:* ]]
+          api_port="${api_endpoint##*:}"
           web_port="${web_endpoint##*:}"
+          [[ "$api_port" =~ ^[0-9]+$ ]]
           [[ "$web_port" =~ ^[0-9]+$ ]]
           for container in "$api_container" "$web_container"; do
             [[ "$(docker exec "$container" id -u)" -ne 0 ]]
           done
           ready=false
           for _ in {1..30}; do
-            if curl -fsS http://127.0.0.1:8000/api/v1/health/live >/dev/null \
+            if curl -fsS "http://127.0.0.1:${api_port}/api/v1/health/live" >/dev/null \
               && curl -fsS "http://127.0.0.1:${web_port}/" >/dev/null; then
               ready=true
               break
@@ -249,23 +237,39 @@ jobs:
       - name: Prove migrations from production API image
         env:
           POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+          POSTGRES_HOST_PORT: ${{ job.services.postgres.ports['55437'] }}
         run: |
           set -Eeuo pipefail
           image_database='coop_image_migration_test'
-          image_database_url="postgresql+psycopg://coop:coop@127.0.0.1:55437/$image_database"
-          image_collector_url="postgresql+psycopg://coop_evidence_collector:collector-ci-only@127.0.0.1:55437/$image_database"
-          image_semantic_url="postgresql+psycopg://coop_semantic_writer:semantic-ci-only@127.0.0.1:55437/$image_database"
-          image_gmail_vikunja_url="postgresql+psycopg://gmail_vikunja_writer:vikunja-ci-only@127.0.0.1:55437/$image_database"
+          image_database_url="postgresql+psycopg://coop:coop@${CI_POSTGRES_NETWORK_ALIAS}:${CI_POSTGRES_INTERNAL_PORT}/$image_database"
+          image_collector_url="postgresql+psycopg://coop_evidence_collector:collector-ci-only@${CI_POSTGRES_NETWORK_ALIAS}:${CI_POSTGRES_INTERNAL_PORT}/$image_database"
+          image_semantic_url="postgresql+psycopg://coop_semantic_writer:semantic-ci-only@${CI_POSTGRES_NETWORK_ALIAS}:${CI_POSTGRES_INTERNAL_PORT}/$image_database"
+          image_gmail_vikunja_url="postgresql+psycopg://gmail_vikunja_writer:vikunja-ci-only@${CI_POSTGRES_NETWORK_ALIAS}:${CI_POSTGRES_INTERNAL_PORT}/$image_database"
           test -n "$POSTGRES_SERVICE_ID"
+          python3 scripts/ci_postgres_harness.py attest-docker \
+            --service-id "$POSTGRES_SERVICE_ID" \
+            --host-port "$POSTGRES_HOST_PORT" \
+            --internal-port "$CI_POSTGRES_INTERNAL_PORT" \
+            --alias "$CI_POSTGRES_NETWORK_ALIAS" \
+            --expected-network-id "$CI_POSTGRES_NETWORK_ID" \
+            --expected-network-name "$CI_POSTGRES_NETWORK_NAME" \
+            --expected-service-ip "$CI_POSTGRES_SERVICE_IP" \
+            --require-prior-attestation
           docker exec "$POSTGRES_SERVICE_ID" psql -v ON_ERROR_STOP=1 -U coop -d postgres \
             -c "DROP DATABASE IF EXISTS $image_database"
           docker exec "$POSTGRES_SERVICE_ID" psql -v ON_ERROR_STOP=1 -U coop -d postgres \
             -c "CREATE DATABASE $image_database"
-          image_run=(docker run --rm --network host --read-only --tmpfs /tmp \
+          image_run=(docker run --rm --network "$CI_POSTGRES_NETWORK_ID" --read-only --tmpfs /tmp \
             -e DATABASE_URL="$image_database_url" \
             -e COLLECTOR_DATABASE_URL="$image_collector_url" \
             -e SEMANTIC_DATABASE_URL="$image_semantic_url" \
-            -e GMAIL_VIKUNJA_DATABASE_URL="$image_gmail_vikunja_url" coop-api:ci)
+            -e GMAIL_VIKUNJA_DATABASE_URL="$image_gmail_vikunja_url" \
+            -e CI_POSTGRES_NETWORK_ALIAS="$CI_POSTGRES_NETWORK_ALIAS" \
+            -e CI_POSTGRES_SERVICE_IP="$CI_POSTGRES_SERVICE_IP" \
+            -e CI_POSTGRES_INTERNAL_PORT="$CI_POSTGRES_INTERNAL_PORT" \
+            -e CI_POSTGRES_DATABASE="$image_database" \
+            -e CI_POSTGRES_USER=coop coop-api:ci)
+          "${image_run[@]}" python - verify-connection < scripts/ci_postgres_harness.py
           "${image_run[@]}" python -m app.database_access provision
           "${image_run[@]}" alembic upgrade head
           "${image_run[@]}" python -m app.database_access reconcile
