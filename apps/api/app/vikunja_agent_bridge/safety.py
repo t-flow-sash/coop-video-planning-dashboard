@@ -164,10 +164,6 @@ def control_state_digest(database: Path) -> str:
     """Digest immutable release control state, excluding run-time ledgers."""
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        bindings = connection.execute(
-            "SELECT coop_task_id,deliverable_key,video_task_id,package_master_id,"
-            "delivery_kind,attestation FROM case_binding ORDER BY coop_task_id"
-        ).fetchall()
         baselines = connection.execute(
             "SELECT instance_key,generation,state,cutoff,inventory_digest,"
             "binding_inventory_digest,source_sha,denominator,task_denominator,"
@@ -175,9 +171,7 @@ def control_state_digest(database: Path) -> str:
             "approvals_at_seal,outbox_at_seal FROM baseline_generation "
             "ORDER BY instance_key,generation"
         ).fetchall()
-    return _sha256(
-        json.dumps((version, bindings, baselines), default=str, separators=(",", ":")).encode()
-    )
+    return _sha256(json.dumps((version, baselines), default=str, separators=(",", ":")).encode())
 
 
 def parse_activation(raw: bytes) -> dict[str, Any]:

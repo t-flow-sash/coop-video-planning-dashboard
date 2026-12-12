@@ -9,7 +9,7 @@ d9bc2d54e2e5516f4161808aa805fc307a47de25dce0967289e4c8b35da024bd  usr/local/libe
 c42e0c8c8c0c9b79488210b9cccfbc7d79c20fa2a823c72917ed8063d4ed4fac  usr/local/libexec/coop-vikunja-dialog-probe/gate
 a654f57db2cfd217589e5069748dec376fc3e2da153d2f6b685a04bbc5bac6c1  usr/local/libexec/coop-vikunja-dialog-probe/install-bundle
 9c76c194d91360ff9ce1d515a7b1fa8e89ca21da85bb82fb9478e3180a1828b0  usr/local/libexec/coop-vikunja-dialog-probe/migrate-state
-27b0fbc924555f746aaae75a89875df6e2dd9f7f8509c2aeeb493a458a31f4d9  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
+7958f927af3520641cff5788b62dbefb728c7cc4b1c240e1513e23610e08cf2a  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
 97f4132fbb39c394ed91cca94421ebad0aa82f78b16e9c39c3e72868b0ee9c07  usr/local/libexec/coop-vikunja-dialog-probe/quarantine
 247d119847bcf9325858a1a0017bb5f9754e2d0c28c2e8567184a8790da419c4  usr/local/libexec/coop-vikunja-dialog-probe/release-tree
 2dbf0051759c6b19e2a726af54bd43e254a91a1e2eba5b62d2566aa82bfe2faa  usr/local/libexec/coop-vikunja-dialog-probe/rollback
@@ -68,7 +68,7 @@ cc8605310b67da59df695420e8ebf8f5e534edf4a52b3ea02c3ccb7562ec6d40  usr/local/libe
 8700a8ac52c59fb8557d37f57acb7ba0f3ddbafa3856c961bd3c83818d6f6e05  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/models.py
 148ec5b59150506ad3fd36bc528164ea00d3025406fbd688732d1fcd967721d5  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/operations.py
 06792dbf9e933f6cd3c78fd277b55ba7bee43f21015d10b7c1dc97d088242aa9  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/runtime.py
-e8b8994a79663f0d3b6e9b0e61477f69396975f81d8730ffd11d1264f5b0be41  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/safety.py
+cfcb5486fe80b13c51dfd39e94e2b697bf8a8eb0533fdce7f3eee8afe0570b8f  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/safety.py
 b0c8b0d8fd65c51b0a43973b9094066a8f31326a0324c499f38447f657471622  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/sendgate.py
 fd9d249029c6ccfaae701c131e4b1fb332fb1382beb6548a998f5da4a5ac52cf  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/service.py
 0556f5db6fcaffde86fbefeb080dbbc6d8a3dc4796ec580b96fdd6be048d9917  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/vikunja_v2.py

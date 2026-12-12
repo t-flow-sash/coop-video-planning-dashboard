@@ -76,6 +76,18 @@ def test_draft_body_is_rehashed_on_every_read(tmp_path: Path) -> None:
         store.current(9)
 
 
+def test_runtime_topology_addition_does_not_invalidate_activation_control_digest(
+    tmp_path: Path,
+) -> None:
+    from app.vikunja_agent_bridge.service import migrate
+
+    database = tmp_path / "state.db"
+    migrate(database)
+    before = control_state_digest(database)
+    BindingStore(database).register(CaseBinding(28, "runtime-added", 12))
+    assert control_state_digest(database) == before
+
+
 def test_package_master_has_no_video_and_deliverable_is_exact(tmp_path: Path) -> None:
     store = BindingStore(tmp_path / "state.db")
     master = CaseBinding(10, "package-acme", None, None, "package_master")

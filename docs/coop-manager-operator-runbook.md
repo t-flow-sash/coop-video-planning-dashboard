@@ -81,7 +81,7 @@ Beispiel ohne reale IDs:
 [{"coop_task_id":123,"deliverable_key":"paket-a:youtube","video_task_id":456,"package_master_id":120,"delivery_kind":"dedicated"}]
 ```
 
-Der Import ist immutable: dieselbe Coop-ID darf später nicht still auf ein anderes Deliverable, Video oder Paket zeigen. Änderungen benötigen einen expliziten Datenmigrations- und Review-Schritt.
+Der Import ist immutable: dieselbe Coop-ID darf später nicht still auf ein anderes Deliverable, Video oder Paket zeigen. Änderungen benötigen einen expliziten Datenmigrations- und Review-Schritt. Zur Laufzeit autorisiert angelegte zusätzliche Bindings sind append-only und bleiben über Neustarts erhalten; der statische Credential-Inhalt muss weiterhin exakt zu allen darin gepinnten Zeilen passen. Solche Laufzeit-Bindings gehören bewusst nicht zum unveränderlichen Activation-Control-Digest, werden aber bei jedem Health-Lauf vollständig auf Attestation, eindeutige Master-Topologie, Projekte und Live-Relationen geprüft. So kann eine freigegebene Bedienaktion die Topologie erweitern, ohne den nächsten Lauf allein durch ihre eigene Persistenz zu sperren.
 
 Nach sicherer Bereitstellung der drei Dateien:
 
