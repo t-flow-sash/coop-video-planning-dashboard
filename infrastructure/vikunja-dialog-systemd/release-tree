@@ -1,0 +1,351 @@
+#!/usr/bin/python3 -IB
+"""Safely stage and atomically publish an immutable dialog release tree."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+RUNTIME_PREFIX = "runtime/apps/api/app/"
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
+
+
+def failpoint(name: str) -> None:
+    if os.environ.get("DIALOG_INSTALL_FAIL_AT") == name:
+        print(f"fault injection: {name}", file=sys.stderr)
+        raise SystemExit(97)
+
+
+def read_fd(descriptor: int) -> bytes:
+    chunks: list[bytes] = []
+    while chunk := os.read(descriptor, 65536):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def open_beneath(root_fd: int, relative: str, *, directory: bool = False) -> int:
+    parts = Path(relative).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("unsafe_relative_path")
+    current = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(
+                part,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY,
+                dir_fd=current,
+            )
+            os.close(current)
+            current = child
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        if directory:
+            flags |= os.O_DIRECTORY
+        return os.open(parts[-1], flags, dir_fd=current)
+    finally:
+        os.close(current)
+
+
+def secure_manifest(bundle_fd: int) -> dict[str, dict[str, Any]]:
+    descriptor = open_beneath(bundle_fd, "private-bundle.json")
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o444
+        ):
+            raise PermissionError("private_manifest_metadata_invalid")
+        value: Any = json.loads(read_fd(descriptor).decode("utf-8"))
+    finally:
+        os.close(descriptor)
+    if (
+        not isinstance(value, dict)
+        or value.get("schema") != 1
+        or not isinstance(value.get("artifacts"), dict)
+    ):
+        raise ValueError("private_manifest_invalid")
+    runtime = {
+        key: item
+        for key, item in value["artifacts"].items()
+        if isinstance(key, str) and key.startswith(RUNTIME_PREFIX)
+    }
+    if not runtime:
+        raise ValueError("runtime_inventory_empty")
+    return dict(sorted(runtime.items()))
+
+
+def ensure_directory(root_fd: int, relative: str) -> None:
+    current = os.dup(root_fd)
+    try:
+        for part in Path(relative).parts:
+            if part in {"", ".", ".."}:
+                raise ValueError("unsafe_stage_path")
+            try:
+                os.mkdir(part, 0o700, dir_fd=current)
+            except FileExistsError:
+                pass
+            child = os.open(
+                part,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY,
+                dir_fd=current,
+            )
+            metadata = os.fstat(child)
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+                os.close(child)
+                raise PermissionError("stage_directory_invalid")
+            os.close(current)
+            current = child
+    finally:
+        os.close(current)
+
+
+def write_exclusive(root_fd: int, relative: str, payload: bytes) -> None:
+    parent = Path(relative).parent.as_posix()
+    if parent != ".":
+        ensure_directory(root_fd, parent)
+    parts = Path(relative).parts
+    parent_fd = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(
+                part,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY,
+                dir_fd=parent_fd,
+            )
+            os.close(parent_fd)
+            parent_fd = child
+        descriptor = os.open(
+            parts[-1],
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        try:
+            offset = 0
+            while offset < len(payload):
+                offset += os.write(descriptor, payload[offset:])
+            failpoint("during-copy")
+            os.fsync(descriptor)
+            failpoint("during-fsync")
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(parent_fd)
+
+
+def inventory(root: Path) -> dict[str, tuple[str, int]]:
+    result: dict[str, tuple[str, int]] = {}
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise PermissionError("stage_symlink")
+        if path.is_file():
+            result[relative] = (
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                stat.S_IMODE(path.stat().st_mode),
+            )
+        elif not path.is_dir():
+            raise PermissionError("stage_special_entry")
+    return result
+
+
+def validate_existing(root: Path) -> None:
+    if root.is_symlink() or not root.is_dir():
+        raise PermissionError("existing_release_invalid")
+    entries = inventory(root)
+    if not entries:
+        raise PermissionError("existing_release_empty")
+    for path in (
+        root,
+        *(candidate for candidate in root.rglob("*") if candidate.is_dir()),
+    ):
+        if stat.S_IMODE(path.stat().st_mode) != 0o555:
+            raise PermissionError("existing_release_directory_mode_invalid")
+    if any(mode != 0o444 for _digest, mode in entries.values()):
+        raise PermissionError("existing_release_file_mode_invalid")
+
+
+def stage(bundle: Path, destination: Path) -> None:
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError("stage_exists")
+    if destination.parent.is_symlink() or not destination.parent.is_dir():
+        raise PermissionError("stage_parent_invalid")
+    destination.mkdir(mode=0o700)
+    bundle_fd = os.open(
+        bundle, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+    )
+    stage_fd = os.open(
+        destination, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+    )
+    expected: dict[str, str] = {}
+    try:
+        runtime = secure_manifest(bundle_fd)
+        for key, item in runtime.items():
+            if not isinstance(item, dict) or item.get("mode") != "0444":
+                raise ValueError("runtime_manifest_invalid")
+            source = open_beneath(bundle_fd, key)
+            try:
+                metadata = os.fstat(source)
+                payload = read_fd(source)
+            finally:
+                os.close(source)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or stat.S_IMODE(metadata.st_mode) != 0o444
+                or hashlib.sha256(payload).hexdigest() != item.get("sha256")
+            ):
+                raise PermissionError("runtime_source_invalid")
+            relative = f"apps/api/app/{key[len(RUNTIME_PREFIX) :]}"
+            write_exclusive(stage_fd, relative, payload)
+            expected[relative] = hashlib.sha256(payload).hexdigest()
+        checksum = "".join(
+            f"{digest}  {relative.removeprefix('apps/api/')}\n"
+            for relative, digest in sorted(expected.items())
+        ).encode()
+        write_exclusive(stage_fd, "apps/api/runtime.sha256", checksum)
+        expected["apps/api/runtime.sha256"] = hashlib.sha256(checksum).hexdigest()
+    finally:
+        os.close(stage_fd)
+        os.close(bundle_fd)
+
+    actual = inventory(destination)
+    if set(actual) != set(expected) or any(
+        actual[path][0] != digest for path, digest in expected.items()
+    ):
+        raise PermissionError("staged_runtime_inventory_invalid")
+    files = sorted(path for path in destination.rglob("*") if path.is_file())
+    for index, path in enumerate(files):
+        path.chmod(0o444)
+        if index == 0:
+            failpoint("during-chmod")
+    directories = [
+        destination,
+        *(path for path in destination.rglob("*") if path.is_dir()),
+    ]
+    for path in sorted(directories, key=lambda value: len(value.parts), reverse=True):
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+        )
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        path.chmod(0o555)
+    final = inventory(destination)
+    if set(final) != set(expected) or any(
+        final[path] != (digest, 0o444) for path, digest in expected.items()
+    ):
+        raise PermissionError("immutable_runtime_inventory_invalid")
+
+
+def rename_exchange(left: Path, right: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.renameat2(
+        ctypes.c_int(AT_FDCWD),
+        ctypes.c_char_p(os.fsencode(left)),
+        ctypes.c_int(AT_FDCWD),
+        ctypes.c_char_p(os.fsencode(right)),
+        ctypes.c_uint(RENAME_EXCHANGE),
+    )
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def fsync_parent(path: Path) -> None:
+    descriptor = os.open(
+        path.parent, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+    )
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def publish(stage_path: Path, target: Path, kind: str) -> None:
+    if stage_path.is_symlink() or not stage_path.is_dir():
+        raise PermissionError("stage_invalid")
+    if kind == "exchange":
+        if target.is_symlink() or not target.is_dir():
+            raise PermissionError("release_target_invalid")
+        rename_exchange(stage_path, target)
+    elif kind == "create":
+        if target.exists() or target.is_symlink():
+            raise FileExistsError("release_target_collision")
+        os.rename(stage_path, target)
+    else:
+        raise ValueError("publish_kind_invalid")
+    fsync_parent(target)
+    failpoint("during-publish")
+
+
+def make_removable(root: Path) -> None:
+    if root.is_symlink():
+        raise PermissionError("refuse_symlink_cleanup")
+    for path in sorted(
+        (candidate for candidate in root.rglob("*") if candidate.is_dir()),
+        key=lambda value: len(value.parts),
+    ):
+        if path.is_symlink():
+            raise PermissionError("refuse_symlink_cleanup")
+        path.chmod(0o700)
+    root.chmod(0o700)
+
+
+def remove_staging(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir():
+        raise PermissionError("staging_cleanup_target_invalid")
+    make_removable(path)
+    shutil.rmtree(path)
+    fsync_parent(path)
+
+
+def rollback_publish(stage_path: Path, target: Path, kind: str) -> None:
+    if kind == "exchange" and target.is_dir() and stage_path.is_dir():
+        rename_exchange(target, stage_path)
+        fsync_parent(target)
+        remove_staging(stage_path)
+    elif kind == "create" and target.is_dir() and not stage_path.exists():
+        os.rename(target, stage_path)
+        fsync_parent(target)
+        remove_staging(stage_path)
+    elif stage_path.exists():
+        remove_staging(stage_path)
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) < 3:
+            raise ValueError("usage_invalid")
+        command = sys.argv[1]
+        if command == "stage" and len(sys.argv) == 4:
+            stage(Path(sys.argv[2]), Path(sys.argv[3]))
+        elif command == "validate-existing" and len(sys.argv) == 3:
+            validate_existing(Path(sys.argv[2]))
+        elif command == "publish" and len(sys.argv) == 5:
+            publish(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+        elif command == "rollback-publish" and len(sys.argv) == 5:
+            rollback_publish(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+        elif command == "remove-staging" and len(sys.argv) == 3:
+            remove_staging(Path(sys.argv[2]))
+        else:
+            raise ValueError("usage_invalid")
+        return 0
+    except SystemExit:
+        raise
+    except (OSError, ValueError, PermissionError, json.JSONDecodeError) as error:
+        print(f"release-tree: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

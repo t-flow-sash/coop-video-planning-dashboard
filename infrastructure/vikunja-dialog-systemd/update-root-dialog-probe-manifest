@@ -1,0 +1,31 @@
+#!/usr/bin/python3 -EsB
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+
+from root_probe_contract import BASE, private_manifest, root_manifest_entries
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--write", action="store_true")
+args = parser.parse_args()
+
+private_target = BASE / "private-bundle.json"
+private_rendered = private_manifest()
+root_rendered = "".join(
+    f"{hashlib.sha256(payload).hexdigest()}  {target}\n"
+    for target, payload in root_manifest_entries().items()
+)
+root_target = BASE / "expected-root-dialog-probe.sha256"
+
+if args.write:
+    private_target.write_bytes(private_rendered)
+    root_target.write_text(root_rendered, encoding="utf-8")
+elif (
+    not private_target.exists()
+    or private_target.read_bytes() != private_rendered
+    or not root_target.exists()
+    or root_target.read_text(encoding="utf-8") != root_rendered
+):
+    raise SystemExit("root dialog probe manifest stale")

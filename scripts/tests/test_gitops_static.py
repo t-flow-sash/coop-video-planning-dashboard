@@ -1236,7 +1236,9 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("-p 3000:3000", workflow)
         self.assertIn('-p "127.0.0.1::3000"', workflow)
+        self.assertIn('-p "127.0.0.1::8000"', workflow)
         self.assertIn("docker port", workflow)
+        self.assertIn("http://127.0.0.1:${api_port}/api/v1/health/live", workflow)
         self.assertIn("http://127.0.0.1:${web_port}/", workflow)
 
     def test_ci_runs_migrations_from_built_production_image(self) -> None:
@@ -1245,9 +1247,27 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
         self.assertIn("coop_image_migration_test", workflow)
         self.assertIn('-e COLLECTOR_DATABASE_URL="$image_collector_url"', workflow)
         self.assertIn(
-            '-e GMAIL_VIKUNJA_DATABASE_URL="$image_gmail_vikunja_url" coop-api:ci)',
+            '-e GMAIL_VIKUNJA_DATABASE_URL="$image_gmail_vikunja_url"',
             workflow,
         )
+        self.assertNotIn("--network host", workflow)
+        self.assertIn('ports: ["127.0.0.1::55437"]', workflow)
+        self.assertIn('--network "$CI_POSTGRES_NETWORK_ID" --read-only', workflow)
+        self.assertIn(
+            "@${CI_POSTGRES_NETWORK_ALIAS}:${CI_POSTGRES_INTERNAL_PORT}/$image_database",
+            workflow,
+        )
+        self.assertNotIn("@127.0.0.1:55437/$image_database", workflow)
+        self.assertIn("--require-prior-attestation", workflow)
+        self.assertIn('--expected-network-id "$CI_POSTGRES_NETWORK_ID"', workflow)
+        self.assertIn('--expected-service-ip "$CI_POSTGRES_SERVICE_IP"', workflow)
+        self.assertIn(
+            '"${image_run[@]}" python - verify-connection '
+            "< scripts/ci_postgres_harness.py",
+            workflow,
+        )
+        self.assertIn('-e CI_POSTGRES_DATABASE="$image_database"', workflow)
+        self.assertIn("-e CI_POSTGRES_USER=coop coop-api:ci)", workflow)
         self.assertIn(
             '"${image_run[@]}" python -m app.database_access provision', workflow
         )

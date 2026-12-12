@@ -1,0 +1,169 @@
+#!/usr/bin/python3 -IB
+"""Pure negative request matrix for the dialog root gate."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import stat
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+
+def inventory() -> tuple[tuple[str, str, int], ...]:
+    result: list[tuple[str, str, int]] = []
+    for path in sorted((root, *root.rglob("*"))):
+        relative = "." if path == root else path.relative_to(root).as_posix()
+        metadata = path.lstat()
+        if path.is_symlink():
+            raise SystemExit(f"private bundle symlink during matrix: {relative}")
+        if path.is_dir():
+            result.append((relative, "directory", stat.S_IMODE(metadata.st_mode)))
+            continue
+        if not path.is_file():
+            raise SystemExit(f"private bundle special entry during matrix: {relative}")
+        lowered = relative.lower()
+        if (
+            "__pycache__" in relative.split("/")
+            or lowered.endswith((".pyc", ".pyo", ".tmp", ".log", ".coverage"))
+            or "/.cache/" in f"/{lowered}/"
+        ):
+            raise SystemExit(
+                f"private bundle transient entry during matrix: {relative}"
+            )
+        result.append(
+            (
+                relative,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                stat.S_IMODE(metadata.st_mode),
+            )
+        )
+    return tuple(result)
+
+
+before_import = inventory()
+gate_path = root / "gate"
+if not gate_path.exists():
+    gate_path = root / "root-dialog-probe-gate"
+loader = importlib.machinery.SourceFileLoader("dialog_gate", str(gate_path))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+if spec is None:
+    raise SystemExit("gate import failed")
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+if inventory() != before_import:
+    raise SystemExit("private bundle changed during gate import")
+valid = (
+    b"commit="
+    + b"a" * 40
+    + b"\ntree="
+    + b"b" * 40
+    + b"\nroot_manifest="
+    + b"c" * 40
+    + b"\nrelease_manifest="
+    + b"d" * 40
+    + b"\n"
+)
+assert module.parse_request(valid)["tree"] == "b" * 40
+cases = [
+    valid.rstrip(b"\n"),
+    valid + b"extra=x\n",
+    valid.replace(b"commit=", b"repo="),
+    valid.replace(b"a" * 40, b"A" * 40),
+    valid.replace(b"tree=", b"tree=../../"),
+    valid.replace(b"root_manifest=" + b"c" * 40 + b"\n", b""),
+    valid.replace(b"release_manifest=" + b"d" * 40 + b"\n", b""),
+    valid.replace(b"root_manifest=", b"release_manifest=", 1).replace(
+        b"release_manifest=" + b"d" * 40,
+        b"root_manifest=" + b"d" * 40,
+        1,
+    ),
+    valid.replace(b"root_manifest=", b"manifest="),
+    valid.replace(b"release_manifest=", b"root_manifest="),
+]
+passed = 0
+for value in cases:
+    try:
+        module.parse_request(value)
+    except ValueError:
+        passed += 1
+verifier_path = root / "verify-quarantine"
+verifier_loader = importlib.machinery.SourceFileLoader(
+    "dialog_quarantine", str(verifier_path)
+)
+verifier_spec = importlib.util.spec_from_loader(verifier_loader.name, verifier_loader)
+if verifier_spec is None:
+    raise SystemExit("quarantine verifier import failed")
+verifier = importlib.util.module_from_spec(verifier_spec)
+verifier_loader.exec_module(verifier)
+absent = {
+    "LoadState": "not-found",
+    "ActiveState": "inactive",
+    "SubState": "dead",
+    "FragmentPath": "",
+    "UnitFileState": "",
+    "Transient": "no",
+}
+installed = {
+    "coop-vikunja-dialog.timer": {
+        "LoadState": "loaded",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "FragmentPath": "/etc/systemd/system/coop-vikunja-dialog.timer",
+        "UnitFileState": "disabled",
+        "Transient": "no",
+    },
+    "coop-vikunja-dialog.service": {
+        "LoadState": "loaded",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "FragmentPath": "/etc/systemd/system/coop-vikunja-dialog.service",
+        "UnitFileState": "static",
+        "Transient": "no",
+    },
+}
+for changed in verifier.UNITS:
+    mixed = {unit: dict(absent) for unit in verifier.UNITS}
+    mixed[changed] = installed[changed]
+    try:
+        verifier.validate_unit_pair(mixed)
+    except ValueError:
+        passed += 1
+if (
+    verifier.validate_unit_pair({unit: dict(absent) for unit in verifier.UNITS})
+    != "absent"
+):
+    raise SystemExit("complete absent unit pair rejected")
+if (
+    verifier.validate_unit_pair(
+        {unit: dict(installed[unit]) for unit in verifier.UNITS}
+    )
+    != "installed_dormant"
+):
+    raise SystemExit("complete installed dormant unit pair rejected")
+invalid_values = {
+    "LoadState": "masked",
+    "ActiveState": "active",
+    "SubState": "running",
+    "FragmentPath": "/tmp/untrusted.service",
+    "UnitFileState": "enabled",
+    "Transient": "yes",
+}
+for unit in verifier.UNITS:
+    for property_name, invalid_value in invalid_values.items():
+        broken = {name: dict(installed[name]) for name in verifier.UNITS}
+        broken[unit][property_name] = invalid_value
+        try:
+            verifier.validate_unit_pair(broken)
+        except ValueError:
+            passed += 1
+expected = len(cases) + len(verifier.UNITS) + len(verifier.UNITS) * len(invalid_values)
+if passed != expected:
+    raise SystemExit(f"negative matrix failed: {passed}/{expected}")
+if inventory() != before_import:
+    raise SystemExit("private bundle changed during negative matrix")
+print(f"DIALOG_ROOT_NEGATIVE_MATRIX_PASS {passed}/{expected}")

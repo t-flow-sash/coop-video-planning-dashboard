@@ -1,0 +1,425 @@
+#!/usr/bin/python3 -IB
+"""Root-owned exact-SHA lifecycle gate for the dialog bundle."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+POLICY = Path("/etc/coop-vikunja-dialog-probe/policy.json")
+LOCK = Path("/run/lock/coop-vikunja-dialog-probe.lock")
+EVIDENCE = Path("/var/lib/coop-vikunja-dialog-probe/last-evidence.json")
+BASE = Path("/usr/local/libexec/coop-vikunja-dialog-probe")
+REQUEST_KEYS = ("commit", "tree", "root_manifest", "release_manifest")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+CALLER_NAME = "gha-coop"
+CALLER_UID = 992
+ARTIFACT_MODES = {"private-bundle.json": 0o444}
+HERMETIC_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONNOUSERSITE": "1",
+}
+
+
+def _read_stdin() -> bytes:
+    value = os.read(0, 257)
+    if len(value) > 256 or os.read(0, 1):
+        raise ValueError("request_too_large")
+    return value
+
+
+def parse_request(raw: bytes) -> dict[str, str]:
+    if b"\x00" in raw:
+        raise ValueError("request_shape_invalid")
+    try:
+        lines = raw.decode("ascii").splitlines(keepends=True)
+    except UnicodeDecodeError as error:
+        raise ValueError("request_shape_invalid") from error
+    if len(lines) != len(REQUEST_KEYS) or any(
+        not line.endswith("\n") for line in lines
+    ):
+        raise ValueError("request_shape_invalid")
+    result: dict[str, str] = {}
+    for key, line in zip(REQUEST_KEYS, lines, strict=True):
+        prefix = f"{key}="
+        value = line[len(prefix) : -1] if line.startswith(prefix) else ""
+        if HEX40.fullmatch(value) is None:
+            raise ValueError("request_shape_invalid")
+        result[key] = value
+    return result
+
+
+def _read_root_file(path: Path, mode: int, maximum: int = 16_777_216) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != 0
+            or metadata.st_gid != 0
+            or stat.S_IMODE(metadata.st_mode) != mode
+            or metadata.st_size > maximum
+        ):
+            raise PermissionError(f"artifact metadata invalid: {path.name}")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _artifact_modes(raw: bytes) -> dict[str, int]:
+    value: Any = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema", "artifacts"}
+        or value.get("schema") != 1
+        or not isinstance(value.get("artifacts"), dict)
+    ):
+        raise ValueError("private_bundle_manifest_invalid")
+    modes = dict(ARTIFACT_MODES)
+    for name, item in value["artifacts"].items():
+        if (
+            not isinstance(name, str)
+            or re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", name) is None
+            or name.startswith(".")
+            or "/." in name
+            or not isinstance(item, dict)
+            or set(item) != {"source", "uid", "gid", "mode", "sha256"}
+            or item["uid"] != 0
+            or item["gid"] != 0
+            or item["mode"] not in {"0444", "0555"}
+            or not isinstance(item["sha256"], str)
+            or HEX64.fullmatch(item["sha256"]) is None
+        ):
+            raise ValueError("private_bundle_manifest_invalid")
+        modes[name] = int(item["mode"], 8)
+    required = {"README.md", "BEDIENUNG.md", "ROOT-README.md", "verify-private-bundle"}
+    if not required.issubset(modes) or not any(
+        name.startswith("runtime/apps/api/app/") for name in modes
+    ):
+        raise ValueError("private_bundle_manifest_incomplete")
+    return modes
+
+
+def _validate_policy(value: Any, artifact_modes: dict[str, int]) -> dict[str, Any]:
+    expected = {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}
+    if (
+        not isinstance(value, dict)
+        or set(value) != expected
+        or value.get("schema") != 2
+    ):
+        raise ValueError("policy_invalid")
+    if isinstance(value["caller_uid"], bool) or not isinstance(
+        value["caller_uid"], int
+    ):
+        raise ValueError("policy_invalid")  # noqa: TRY004
+    if value["caller_uid"] != CALLER_UID:
+        raise ValueError("policy_invalid")
+    for key in REQUEST_KEYS:
+        if not isinstance(value[key], str) or HEX40.fullmatch(value[key]) is None:
+            raise ValueError("policy_invalid")
+    artifacts = value["artifacts"]
+    if not isinstance(artifacts, dict) or set(artifacts) != set(artifact_modes):
+        raise ValueError("policy_invalid")
+    if any(
+        not isinstance(item, str) or HEX64.fullmatch(item) is None
+        for item in artifacts.values()
+    ):
+        raise ValueError("policy_invalid")
+    return value
+
+
+def _attest_artifacts(
+    policy: dict[str, Any], artifact_modes: dict[str, int]
+) -> dict[str, bytes]:
+    result: dict[str, bytes] = {}
+    for name, mode in artifact_modes.items():
+        parent = BASE
+        for component in Path(name).parts[:-1]:
+            parent /= component
+            metadata = os.lstat(parent)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != 0
+                or metadata.st_gid != 0
+                or stat.S_IMODE(metadata.st_mode) & 0o022
+            ):
+                raise PermissionError(f"artifact parent invalid: {name}")
+        payload = _read_root_file(BASE / name, mode)
+        if hashlib.sha256(payload).hexdigest() != policy["artifacts"][name]:
+            raise PermissionError(f"artifact hash mismatch: {name}")
+        result[name] = payload
+    return result
+
+
+def _run_exact_probe(
+    artifacts: dict[str, bytes],
+    artifact_modes: dict[str, int],
+    *,
+    commit: str,
+    tree: str,
+    root_manifest: str,
+    release_manifest: str,
+) -> dict[str, Any]:
+    probe_root = Path("/var/lib/coop-vikunja-dialog-probe")
+    probe_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=probe_root) as raw:
+        sandbox = Path(raw)
+        bundle_dir = sandbox / "bundle"
+        bundle_dir.mkdir(mode=0o700)
+        for name, payload in artifacts.items():
+            target = bundle_dir / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            target.chmod(artifact_modes[name])
+        directories = [
+            bundle_dir,
+            *(path for path in bundle_dir.rglob("*") if path.is_dir()),
+        ]
+        for directory in sorted(
+            directories, key=lambda path: len(path.parts), reverse=True
+        ):
+            directory.chmod(0o555)
+        verified = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "verify-private-bundle"),
+                str(bundle_dir),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=HERMETIC_ENV,
+        )
+        if verified.stdout.strip() != "private dialog bundle verified":
+            raise RuntimeError("private_bundle_evidence_invalid")
+        release_payload = artifacts["expected-release.sha256"]
+        release_blob = hashlib.sha1(
+            b"blob " + str(len(release_payload)).encode() + b"\0" + release_payload
+        ).hexdigest()
+        if release_blob != release_manifest:
+            raise RuntimeError("release_manifest_identity_invalid")
+        preinstall = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", str(bundle_dir / "verify-quarantine")],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=HERMETIC_ENV,
+        )
+        prefix = "dialog quarantine verified unit_pair="
+        preinstall_output = preinstall.stdout.strip()
+        if not preinstall_output.startswith(prefix) or preinstall_output.removeprefix(
+            prefix
+        ) not in {
+            "absent",
+            "installed_dormant",
+        }:
+            raise RuntimeError("preinstall_quarantine_evidence_invalid")
+        unit_pair = preinstall_output.removeprefix(prefix)
+        negative = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "test-negative-dialog-matrix"),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=HERMETIC_ENV,
+        )
+        if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 24/24" not in negative.stdout:
+            raise RuntimeError("negative_matrix_invalid")
+        reverified = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "verify-private-bundle"),
+                str(bundle_dir),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=HERMETIC_ENV,
+        )
+        if reverified.stdout.strip() != "private dialog bundle verified":
+            raise RuntimeError("post_matrix_bundle_evidence_invalid")
+        install_root = sandbox / "install-root"
+        result = subprocess.run(
+            [
+                str(bundle_dir / "test-root-dialog-lifecycle"),
+                "--install-root",
+                str(install_root),
+                "--commit",
+                commit,
+                "--tree",
+                tree,
+                "--root-manifest",
+                root_manifest,
+                "--release-manifest",
+                release_manifest,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env={
+                **HERMETIC_ENV,
+                "DIALOG_EXPECTED_COMMIT": commit,
+                "DIALOG_EXPECTED_TREE": tree,
+                "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+                "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+            },
+        )
+        if (
+            "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS"
+            not in result.stdout
+        ):
+            raise RuntimeError("lifecycle_evidence_invalid")
+        final_verified = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "verify-private-bundle"),
+                str(bundle_dir),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=HERMETIC_ENV,
+        )
+        if final_verified.stdout.strip() != "private dialog bundle verified":
+            raise RuntimeError("post_lifecycle_bundle_evidence_invalid")
+        return {
+            "lifecycle": "PASS",
+            "preinstall_quarantine": "PASS",
+            "negative_matrix": "24/24",
+            "install": "PASS",
+            "migration": "PASS",
+            "rollback": "PASS",
+            "dormant": True,
+            "unit_pair": unit_pair,
+        }
+
+
+def _persist_evidence(value: dict[str, object]) -> None:
+    EVIDENCE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = EVIDENCE.parent.stat()
+    if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o700:
+        raise PermissionError("evidence_directory_invalid")
+    temporary = EVIDENCE.with_name(f".{EVIDENCE.name}.{os.getpid()}")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        payload = (
+            json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode()
+        os.write(descriptor, payload)
+        os.fchmod(descriptor, 0o600)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, EVIDENCE)
+    directory = os.open(EVIDENCE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) != 1 or os.geteuid() != 0 or os.getuid() != 0:
+            raise PermissionError("root_execution_required")
+        request = parse_request(_read_stdin())
+        private_manifest = _read_root_file(
+            BASE / "private-bundle.json", 0o444, 4_194_304
+        )
+        artifact_modes = _artifact_modes(private_manifest)
+        policy = _validate_policy(
+            json.loads(_read_root_file(POLICY, 0o444, 4_194_304).decode("ascii")),
+            artifact_modes,
+        )
+        sudo_uid = os.environ.get("SUDO_UID", "")
+        if not sudo_uid.isascii() or not sudo_uid.isdecimal():
+            raise PermissionError("caller_identity_missing")
+        caller = int(sudo_uid)
+        try:
+            account = pwd.getpwuid(caller)
+        except KeyError as error:
+            raise PermissionError("caller_not_allowlisted") from error
+        if (
+            caller != CALLER_UID
+            or caller != policy["caller_uid"]
+            or account.pw_name != CALLER_NAME
+            or account.pw_uid == 0
+        ):
+            raise PermissionError("caller_not_allowlisted")
+        if request != {key: policy[key] for key in REQUEST_KEYS}:
+            raise PermissionError("requested tuple is not allowlisted")
+        artifacts = _attest_artifacts(policy, artifact_modes)
+        if artifacts["private-bundle.json"] != private_manifest:
+            raise PermissionError("private_bundle_manifest_changed")
+        descriptor = os.open(
+            LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            metadata = os.fstat(descriptor)
+            if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
+                raise PermissionError("lock_invalid")
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            evidence = _run_exact_probe(
+                artifacts,
+                artifact_modes,
+                commit=request["commit"],
+                tree=request["tree"],
+                root_manifest=request["root_manifest"],
+                release_manifest=request["release_manifest"],
+            )
+        finally:
+            os.close(descriptor)
+        result = {**request, **evidence}
+        _persist_evidence(result)
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    except (
+        OSError,
+        ValueError,
+        PermissionError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as error:
+        print(f"root-dialog-probe-gate: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

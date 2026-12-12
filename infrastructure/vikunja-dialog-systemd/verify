@@ -1,0 +1,4 @@
+#!/bin/sh
+# Compatibility wrapper. The only verifier is verify-installation.
+set -eu
+exec "$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/verify-installation" "$@"

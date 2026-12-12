@@ -61,6 +61,33 @@ class RestoreScriptTests(unittest.TestCase):
             temp = Path(directory)
             state_file = temp / "state.json"
             log_file = temp / "kubectl.jsonl"
+            # Persistent self-hosted runners may have the real dormant writer
+            # installed. Model and attest that boundary inside this fixture;
+            # never inspect or mutate unrelated host state.
+            host_config = temp / "host-gmail-vikunja"
+            host_config.mkdir()
+            host_quarantine = temp / "host-quarantine"
+            host_verify = temp / "host-verify"
+            dialog_config = temp / "host-dialog"
+            dialog_config.mkdir()
+            dialog_quarantine = temp / "dialog-quarantine"
+            dialog_verify = temp / "dialog-verify"
+            log_file.touch()
+            for helper, operation in (
+                (dialog_quarantine, "dialog-quarantine"),
+                (dialog_verify, "dialog-verify"),
+                (host_quarantine, "host-quarantine"),
+                (host_verify, "host-verify"),
+            ):
+                helper.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "with Path(os.environ['MOCK_LOG']).open('a') as stream:\n"
+                    f"    stream.write(json.dumps(['{operation}', *sys.argv[1:]]) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                helper.chmod(0o755)
             suspended = {
                 **{item: item == initially_suspended for item in self.flux_objects},
                 "cronjob/postgres-backup": False,
@@ -405,6 +432,12 @@ class RestoreScriptTests(unittest.TestCase):
                     "PATH": f"{temp}:{env['PATH']}",
                     "MOCK_STATE": str(state_file),
                     "MOCK_LOG": str(log_file),
+                    "COOP_RESTORE_HOST_GMAIL_VIKUNJA_CONFIG": str(host_config),
+                    "COOP_RESTORE_HOST_GMAIL_VIKUNJA_QUARANTINE": str(host_quarantine),
+                    "COOP_RESTORE_HOST_GMAIL_VIKUNJA_VERIFY": str(host_verify),
+                    "COOP_RESTORE_HOST_DIALOG_CONFIG": str(dialog_config),
+                    "COOP_RESTORE_HOST_DIALOG_QUARANTINE": str(dialog_quarantine),
+                    "COOP_RESTORE_HOST_DIALOG_VERIFY": str(dialog_verify),
                     "MOCK_ACTIVE_WRITER": "1" if active_writer else "0",
                     "MOCK_PENDING_WRITER": "1" if pending_writer else "0",
                     "MOCK_FAIL_EXEC": "1" if fail_exec else "0",
@@ -457,6 +490,25 @@ class RestoreScriptTests(unittest.TestCase):
     @staticmethod
     def operation(call: list[str]) -> str:
         return " ".join(call)
+
+    def test_host_writer_quarantine_is_fixture_isolated_and_precedes_cluster_writes(
+        self,
+    ) -> None:
+        result, calls, _ = self.run_restore(active_writer=True)
+        rendered = [self.operation(call) for call in calls]
+
+        quarantine = rendered.index("host-quarantine set")
+        verify = rendered.index("host-verify disarmed")
+        dialog_set = rendered.index("dialog-quarantine set")
+        dialog_verify = rendered.index("dialog-verify")
+        first_cluster_write = next(
+            index for index, call in enumerate(rendered) if " patch " in f" {call} "
+        )
+        self.assertLess(dialog_set, dialog_verify)
+        self.assertLess(dialog_verify, quarantine)
+        self.assertLess(quarantine, verify)
+        self.assertLess(verify, first_cluster_write)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_suspends_and_verifies_every_flux_writer_boundary_before_active_check(self) -> None:
         result, calls, _ = self.run_restore(active_writer=True)

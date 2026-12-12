@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+receipt="$root/etc/coop-vikunja-dialog/migration-receipt.json"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+if [ -z "$root" ]; then
+  if systemctl is-active --quiet coop-vikunja-dialog.service; then exit 1; fi
+  if systemctl is-active --quiet coop-vikunja-dialog.timer; then exit 1; fi
+fi
+/usr/bin/python3 -I -B - "$receipt" "$root/var/lib/coop-vikunja-dialog" "${DIALOG_ROLLBACK_FAIL_AT:-}" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sqlite3
+import stat
+import sys
+
+receipt_path=pathlib.Path(sys.argv[1])
+state_dir=pathlib.Path(sys.argv[2])
+fault=sys.argv[3]
+value=json.loads(receipt_path.read_text())
+backup=value.get("backup"); digest=value.get("backup_sha256"); expected=value.get("from_version")
+if not isinstance(backup,str) or not re.fullmatch(r"bridge-[0-9]{8}T[0-9]{6}Z\.db",backup):
+    raise SystemExit("rollback backup unavailable")
+if not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+    raise SystemExit("rollback digest invalid")
+if isinstance(expected,bool) or not isinstance(expected,int) or expected < 0:
+    raise SystemExit("rollback version invalid")
+source=state_dir/"migration-backups"/backup
+target=state_dir/"bridge.db"
+temporary=state_dir/"bridge.db.restore"
+source_meta=source.lstat()
+if not stat.S_ISREG(source_meta.st_mode) or source.is_symlink():
+    raise SystemExit("rollback backup metadata invalid")
+if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+    raise SystemExit("rollback digest mismatch")
+with sqlite3.connect(f"file:{source}?mode=ro",uri=True) as db:
+    if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise SystemExit("rollback backup integrity invalid")
+    if int(db.execute("PRAGMA user_version").fetchone()[0]) != expected:
+        raise SystemExit("rollback backup version mismatch")
+if temporary.exists() or temporary.is_symlink():
+    temporary.unlink()
+lock=None
+try:
+    for suffix in ("-wal","-shm"):
+        sidecar=pathlib.Path(str(target)+suffix)
+        if sidecar.is_symlink():
+            raise SystemExit("state sidecar symlink rejected")
+        if sidecar.exists() and not stat.S_ISREG(sidecar.lstat().st_mode):
+            raise SystemExit("state sidecar metadata invalid")
+    if target.exists():
+        if target.is_symlink() or not stat.S_ISREG(target.lstat().st_mode):
+            raise SystemExit("state database metadata invalid")
+        lock=sqlite3.connect(target,timeout=0,isolation_level=None)
+        lock.execute("PRAGMA busy_timeout=0")
+        lock.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        lock.execute("BEGIN EXCLUSIVE")
+    source_db=sqlite3.connect(f"file:{source}?mode=ro",uri=True)
+    restored=sqlite3.connect(temporary)
+    try:
+        source_db.backup(restored)
+        if restored.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise SystemExit("restored database integrity invalid")
+        if int(restored.execute("PRAGMA user_version").fetchone()[0]) != expected:
+            raise SystemExit("restored database version mismatch")
+        restored.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        restored.close(); source_db.close()
+    os.chmod(temporary,0o600)
+    descriptor=os.open(temporary,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
+    try: os.fsync(descriptor)
+    finally: os.close(descriptor)
+    if fault == "before-replace":
+        raise SystemExit("rollback fault injection")
+    for suffix in ("-wal","-shm"):
+        sidecar=pathlib.Path(str(target)+suffix)
+        if sidecar.is_symlink():
+            raise SystemExit("state sidecar symlink rejected")
+        if sidecar.exists():
+            if not stat.S_ISREG(sidecar.lstat().st_mode):
+                raise SystemExit("state sidecar metadata invalid")
+            sidecar.unlink()
+    os.replace(temporary,target)
+    directory=os.open(state_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
+    try: os.fsync(directory)
+    finally: os.close(directory)
+finally:
+    if lock is not None:
+        try: lock.rollback()
+        finally: lock.close()
+    if temporary.exists(): temporary.unlink()
+with sqlite3.connect(f"file:{target}?mode=ro",uri=True) as verified:
+    if verified.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise SystemExit("rollback readback integrity invalid")
+    if int(verified.execute("PRAGMA user_version").fetchone()[0]) != expected:
+        raise SystemExit("rollback readback version mismatch")
+if stat.S_IMODE(target.stat().st_mode) != 0o600:
+    raise SystemExit("rollback state mode invalid")
+PY
+echo "state rollback restored and integrity-verified; worker remains quarantined"

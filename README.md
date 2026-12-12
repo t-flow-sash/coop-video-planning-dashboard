@@ -56,6 +56,16 @@ aktiviert keinen Scheduler. Der separate Gmail-Delta-Scheduler ist im aktuellen
 GitOps-Aktivierungskandidaten bewaffnet und deklarativ aktiv, jedoch ohne Merge oder
 Live-Aktivierung noch nicht produktiv. Siehe [`docs/gmail-import-operations.md`](docs/gmail-import-operations.md).
 
+## Coop Manager in Vikunja
+
+Für den Vikunja-zentrierten Kooperationen-Ablauf:
+
+- [Verständliche Bedienung und Use Cases](docs/coop-manager-bedienung.md)
+- [Operator-Runbook für Baseline, Shadow, Aktivierung, Kill-Switch und Rollback](docs/coop-manager-operator-runbook.md)
+- [Discord-Control-Plane-Cutover (separat freizugeben)](docs/discord-coop-cutover-runbook.md)
+
+Vikunja ist die Arbeits-, Entscheidungs- und Freigabeoberfläche; Gmail bleibt Evidence und Transport. Die systemd-/Container-Artefakte sind standardmäßig dormant und dürfen erst nach grünem Exact-SHA-CI und unabhängiger Abnahme produktiv aktiviert werden.
+
 ## Statusmodell
 
 `NEW → QUALIFYING → NEGOTIATING → CONFIRMED → IN_PRODUCTION → REVIEW → SCHEDULED → PUBLISHED → COMPLETED` mit den in der Architektur dokumentierten Rückschritten und Abbruchpfaden. `COMPLETED`, `DECLINED` und `CANCELLED` sind terminal; alle anderen Status gelten als offen. Terminale Datensätze werden nur mit „Abgeschlossene einblenden“ sichtbar.

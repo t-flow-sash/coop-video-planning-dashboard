@@ -1,0 +1,15 @@
+[Unit]
+Description=Coop Vikunja dialog worker timer
+Documentation=file:/usr/local/share/doc/coop-vikunja-dialog/README.md
+ConditionPathExists=/etc/coop-vikunja-dialog/armed
+ConditionPathExists=!/etc/coop-vikunja-dialog/restore-quarantine
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=false
+Unit=coop-vikunja-dialog.service
+
+[Install]
+WantedBy=timers.target
