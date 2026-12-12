@@ -201,21 +201,42 @@ def test_shadow_digest_covers_schema_and_index_mutation(tmp_path) -> None:
 
 
 class ActorEvidence:
-    def __init__(self, bot: int, actors: set[int]) -> None:
-        self.bot = bot
-        self.actors = actors
+    def __init__(self, current: dict[str, object], owner: object) -> None:
+        self.current = current
+        self.owner = owner
+        self.calls: list[object] = []
 
     def current_user(self) -> dict[str, object]:
-        return {"id": self.bot, "is_admin": False}
+        self.calls.append("current_user")
+        return self.current
 
-    def project_actor_ids(self, project_id: int) -> set[int]:
+    def project_owner_id(self, project_id: int) -> object:
         assert project_id == 3
-        return self.actors
+        self.calls.append(("project_owner_id", project_id))
+        return self.owner
 
 
 def test_actor_preflight_requires_bot_token_and_current_human_evidence() -> None:
-    actor_preflight(ActorEvidence(2, {1, 2}), human=1, bot=2, project_id=3)
-    with pytest.raises(ValueError, match="bot_identity_mismatch"):
-        actor_preflight(ActorEvidence(1, {1, 2}), human=1, bot=2, project_id=3)
-    with pytest.raises(ValueError, match="human_identity_missing"):
-        actor_preflight(ActorEvidence(2, {2}), human=1, bot=2, project_id=3)
+    evidence = ActorEvidence({"id": 2, "is_admin": False}, 1)
+    actor_preflight(evidence, human=1, bot=2, project_id=3)
+    assert evidence.calls == ["current_user", ("project_owner_id", 3)]
+
+
+@pytest.mark.parametrize(
+    ("current", "owner", "human", "bot", "reason"),
+    [
+        ({"id": 1, "is_admin": False}, 1, 1, 2, "bot_identity_mismatch"),
+        ({"id": 2, "is_admin": True}, 1, 1, 2, "bot_identity_mismatch"),
+        ({"id": 2}, 1, 1, 2, "bot_identity_mismatch"),
+        ({"id": True, "is_admin": False}, 1, 1, 2, "bot_identity_mismatch"),
+        ({"id": 2, "is_admin": False}, None, 1, 2, "human_identity_mismatch"),
+        ({"id": 2, "is_admin": False}, True, 1, 2, "human_identity_mismatch"),
+        ({"id": 2, "is_admin": False}, 2, 1, 2, "human_identity_mismatch"),
+        ({"id": 2, "is_admin": False}, 1, 2, 2, "actor_pins_invalid"),
+    ],
+)
+def test_actor_preflight_rejects_malformed_missing_admin_or_duplicate_pins(
+    current: dict[str, object], owner: object, human: int, bot: int, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=reason):
+        actor_preflight(ActorEvidence(current, owner), human=human, bot=bot, project_id=3)

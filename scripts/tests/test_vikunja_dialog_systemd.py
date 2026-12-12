@@ -784,6 +784,21 @@ def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
         assert "verify-quarantine" in (BASE / script).read_text(), script
 
 
+def test_operator_scripts_normalize_live_root_and_supply_state_database() -> None:
+    run = (BASE / "run").read_text()
+    verify = (BASE / "verify-installation").read_text()
+    migrate = (BASE / "migrate-state").read_text()
+
+    assert 'case "$prefix" in (/) prefix=;; esac' in run
+    assert (
+        'export DIALOG_STATE_DB="${DIALOG_STATE_DB:-$prefix/var/lib/coop-vikunja-dialog/bridge.db}"'
+        in run
+    )
+    assert 'case "$root" in (/) root=;; esac' in verify
+    assert '(cd "${root:-/}"' in verify
+    assert 'case "$root" in (/) root=;; esac' in migrate
+
+
 def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
     tmp_path: Path,
 ) -> None:

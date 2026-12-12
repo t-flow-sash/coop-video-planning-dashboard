@@ -3,6 +3,7 @@ set -eu
 unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
+case "$root" in (/) root=;; esac
 state="$root/var/lib/coop-vikunja-dialog/bridge.db"
 backup_dir="$root/var/lib/coop-vikunja-dialog/migration-backups"
 etc="$root/etc/coop-vikunja-dialog"

@@ -245,9 +245,6 @@ class VikunjaV2Client:
     def list_project_tasks(self, project_id: int) -> list[dict[str, object]]:
         return self._paginate(f"/projects/{project_id}/tasks", per_page=100)
 
-    def list_project_members(self, project_id: int) -> list[dict[str, object]]:
-        return self._paginate(f"/projects/{project_id}/users", per_page=100)
-
     def list_labels(self) -> list[dict[str, object]]:
         payload = self._get("/labels?page=1&per_page=100")
         items = payload.get("items")
@@ -459,11 +456,12 @@ class VikunjaV2Client:
             raise VikunjaError("vikunja_identity_failed")
         return payload
 
-    def project_actor_ids(self, project_id: int) -> set[int]:
-        actors: set[int] = set()
-        for member in self.list_project_members(project_id):
-            actor = member.get("id")
-            if not isinstance(actor, int) or isinstance(actor, bool) or actor <= 0:
-                raise VikunjaError("vikunja_pagination_invalid")
-            actors.add(actor)
-        return actors
+    def project_owner_id(self, project_id: int) -> int:
+        # The project read proves access without requiring share-management
+        # permission from the least-privilege automation token.
+        project = self._get(f"/projects/{project_id}")
+        owner = project.get("owner")
+        owner_id = owner.get("id") if isinstance(owner, dict) else None
+        if not isinstance(owner_id, int) or isinstance(owner_id, bool) or owner_id <= 0:
+            raise VikunjaError("vikunja_identity_failed")
+        return owner_id
