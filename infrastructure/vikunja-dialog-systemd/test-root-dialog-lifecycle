@@ -1,5 +1,11 @@
 #!/bin/sh
 set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+hermetic_python() {
+  env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -I -B "$@"
+}
 if [ "$#" -ne 10 ] || [ "$1" != "--install-root" ] || [ "$3" != "--commit" ] \
   || [ "$5" != "--tree" ] || [ "$7" != "--root-manifest" ] \
   || [ "$9" != "--release-manifest" ]; then
@@ -20,14 +26,17 @@ test "${DIALOG_EXPECTED_COMMIT:-}" = "$sha"
 test "${DIALOG_EXPECTED_TREE:-}" = "$tree"
 test "${DIALOG_EXPECTED_ROOT_MANIFEST:-}" = "$root_manifest"
 test "${DIALOG_EXPECTED_RELEASE_MANIFEST:-}" = "$release_manifest"
-"$here/verify-private-bundle" "$here" >/dev/null
-python3 - "$here/expected-release.sha256" "$release_manifest" <<'PY'
+verify_bundle() { hermetic_python "$here/verify-private-bundle" "$here" >/dev/null; }
+verify_bundle
+hermetic_python - "$here/expected-release.sha256" "$release_manifest" <<'PY'
 import hashlib, pathlib, sys
 payload=pathlib.Path(sys.argv[1]).read_bytes()
 actual=hashlib.sha1(b"blob " + str(len(payload)).encode() + b"\0" + payload).hexdigest()
 assert actual == sys.argv[2]
 PY
+verify_bundle
 "$here/install-bundle" "$root" "$sha"
+verify_bundle
 base="$root/etc/coop-vikunja-dialog"
 : > "$base/runtime.env"
 printf '{}\n' > "$base/bindings.json"
@@ -38,7 +47,7 @@ DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-
 test ! -e "$base/armed"
 test -f "$base/restore-quarantine"
 state="$root/var/lib/coop-vikunja-dialog/bridge.db"
-python3 - "$state" <<'PY'
+hermetic_python - "$state" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute("CREATE TABLE preserved(value TEXT NOT NULL)")
@@ -47,16 +56,18 @@ with sqlite3.connect(sys.argv[1]) as db:
 PY
 chmod 0644 "$base/restore-quarantine"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/migrate-state" >/dev/null
+verify_bundle
 test "$(stat -c '%a' "$base/restore-quarantine")" = 600
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-python3 - "$state" <<'PY'
+hermetic_python - "$state" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
     assert db.execute("PRAGMA user_version").fetchone() == (8,)
     assert db.execute("SELECT value FROM preserved").fetchone() == ("root-lifecycle",)
 PY
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/rollback-state" >/dev/null
-python3 - "$state" <<'PY'
+verify_bundle
+hermetic_python - "$state" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
     assert db.execute("PRAGMA user_version").fetchone() == (4,)
@@ -64,5 +75,6 @@ with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
     assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {"preserved"}
 PY
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+verify_bundle
 test ! -e "$base/armed"
 printf '%s\n' DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS

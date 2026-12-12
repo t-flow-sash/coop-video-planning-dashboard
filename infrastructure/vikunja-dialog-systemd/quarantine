@@ -1,6 +1,8 @@
 #!/bin/sh
 # Mutating quarantine setter. Verification is a separate attested helper.
 set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 command=${1:-}
 root=${DIALOG_INSTALL_ROOT:-${2:-}}
 etc="$root/etc/coop-vikunja-dialog"
@@ -13,7 +15,7 @@ case "$command" in
     fi
     rm -f -- "$armed"
     install -d -m 0755 "$etc"
-    python3 - "$etc" <<'PY'
+    /usr/bin/python3 -I -B - "$etc" <<'PY'
 import os
 import stat
 import sys

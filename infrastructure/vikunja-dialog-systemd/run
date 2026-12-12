@@ -1,6 +1,8 @@
 #!/bin/sh
 # Exact-release entrypoint. Runtime gates remain mandatory outside systemd.
 set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 command=${1:-health}
 prefix=${DIALOG_INSTALL_ROOT:-}
 base="$prefix/etc/coop-vikunja-dialog"
@@ -55,4 +57,5 @@ case "$command" in
     export DIALOG_BINDINGS_PATH="$bindings" GMAIL_AUTHORIZED_USER_PATH="$gmail_credential"
     ;;
 esac
-exec /usr/bin/python3 -m app.vikunja_agent_bridge.service "$command"
+cd "$release"
+exec /usr/bin/python3 -E -s -B -m app.vikunja_agent_bridge.service "$command"

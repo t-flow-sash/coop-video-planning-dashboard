@@ -7,7 +7,9 @@ import importlib.util
 import json
 import os
 import pwd
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -254,7 +256,7 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
     assert "restore-quarantine" not in text or "install-bundle" in text
 
 
-def test_dialog_release_and_root_manifests_are_current() -> None:
+def test_dialog_release_and_root_manifests_are_current(tmp_path: Path) -> None:
     base = BASE
     subprocess.run([str(base / "update-release-manifest")], check=True)
     subprocess.run([str(base / "update-root-dialog-probe-manifest")], check=True)
@@ -266,8 +268,9 @@ def test_dialog_release_and_root_manifests_are_current() -> None:
     assert "_artifact_modes(private_manifest)" in gate
     assert "caller_uid" in gate and "SUDO_UID" in gate
     assert "requested tuple is not allowlisted" in gate
+    bundle = _build_private_root_probe_bundle(tmp_path / "manifest-matrix-bundle")
     negative = subprocess.run(
-        [str(base / "test-negative-dialog-matrix")],
+        [str(bundle / "test-negative-dialog-matrix")],
         check=True,
         text=True,
         capture_output=True,
@@ -284,6 +287,63 @@ def _build_private_root_probe_bundle(destination: Path) -> Path:
         capture_output=True,
     )
     return destination
+
+
+def _private_bundle_snapshot(bundle: Path) -> tuple[tuple[str, str, int], ...]:
+    snapshot: list[tuple[str, str, int]] = []
+    forbidden_suffixes = (".pyc", ".pyo", ".tmp", ".log", ".coverage")
+    for path in sorted((bundle, *bundle.rglob("*"))):
+        relative = "." if path == bundle else path.relative_to(bundle).as_posix()
+        metadata = path.lstat()
+        assert not path.is_symlink(), relative
+        if path.is_dir():
+            assert stat.S_IMODE(metadata.st_mode) & 0o222 == 0, relative
+            snapshot.append((relative, "directory", stat.S_IMODE(metadata.st_mode)))
+            continue
+        assert path.is_file(), relative
+        lowered = relative.lower()
+        assert "__pycache__" not in relative.split("/"), relative
+        assert not lowered.endswith(forbidden_suffixes), relative
+        assert "/.cache/" not in f"/{lowered}/", relative
+        snapshot.append(
+            (
+                relative,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                stat.S_IMODE(metadata.st_mode),
+            )
+        )
+    return tuple(snapshot)
+
+
+def _malicious_python_env(bundle: Path, poison: Path) -> dict[str, str]:
+    poison.mkdir(mode=0o700)
+    (poison / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(bundle / 'sitecustomize-imported.log')!r}).write_text('imported')\n"
+    )
+    user_site = (
+        poison
+        / "user-base"
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    user_site.mkdir(parents=True)
+    (user_site / "usercustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(bundle / 'usercustomize-imported.log')!r}).write_text('imported')\n"
+    )
+    return {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PYTHONDONTWRITEBYTECODE": "0",
+        "PYTHONPYCACHEPREFIX": str(bundle / "attacker-cache"),
+        "PYTHONPATH": str(poison),
+        "PYTHONHOME": str(poison / "fake-home"),
+        "PYTHONUSERBASE": str(poison / "user-base"),
+        "PYTHONNOUSERSITE": "0",
+    }
 
 
 def _object_id(spec: str) -> str:
@@ -364,6 +424,62 @@ def test_private_root_probe_bundle_is_complete_and_checkout_independent(
     ).read_bytes() == (bundle / "BEDIENUNG.md").read_bytes()
 
 
+def test_private_bundle_authoritative_sequence_is_immutable_under_malicious_python_env(
+    tmp_path: Path,
+) -> None:
+    bundle = _build_private_root_probe_bundle(tmp_path / "authoritative-bundle")
+    expected = _private_bundle_snapshot(bundle)
+    env = _malicious_python_env(bundle, tmp_path / "python-poison")
+    commit = _object_id("HEAD")
+    tree = _object_id("HEAD^{tree}")
+    root_manifest = _object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
+    )
+    release_manifest = _git_blob_id(bundle / "expected-release.sha256")
+
+    commands = (
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+        [str(bundle / "test-negative-dialog-matrix")],
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(tmp_path / "authoritative-install-root"),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
+        ],
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+    )
+    lifecycle_env = {
+        **env,
+        "DIALOG_EXPECTED_COMMIT": commit,
+        "DIALOG_EXPECTED_TREE": tree,
+        "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+        "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+    }
+    for index, command in enumerate(commands):
+        completed = subprocess.run(
+            command,
+            cwd=tmp_path,
+            check=False,
+            text=True,
+            capture_output=True,
+            env=lifecycle_env if index == 3 else env,
+        )
+        assert completed.returncode == 0, (command, completed.stdout, completed.stderr)
+        assert _private_bundle_snapshot(bundle) == expected
+
+    assert not (bundle / "sitecustomize-imported.log").exists()
+    assert not (bundle / "usercustomize-imported.log").exists()
+    assert not (bundle / "attacker-cache").exists()
+
+
 @pytest.mark.parametrize(
     ("kind", "relative"),
     (
@@ -379,6 +495,11 @@ def test_private_root_probe_bundle_rejects_artifact_drift_before_install(
         tmp_path / f"{kind}-{mutation}" / "bundle"
     )
     target = bundle / relative
+    # The production bundle is read-only. Tests make only their isolated fixture
+    # writable before introducing the deliberate contract violation.
+    bundle.chmod(0o700)
+    target.parent.chmod(0o700)
+    target.chmod(0o644)
     if mutation == "missing":
         target.unlink()
     elif mutation == "extra":
@@ -500,7 +621,8 @@ def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
     private_manifest = json.loads((BASE / "private-bundle.json").read_text())
     assert private_manifest["artifacts"]["verify-quarantine"]["mode"] == "0555"
     assert "artifact_modes" in gate
-    assert '[str(bundle_dir / "verify-quarantine")]' in gate
+    assert 'str(bundle_dir / "verify-quarantine")' in gate
+    assert '["/usr/bin/python3", "-I", "-B"' in gate
     assert '"preinstall_quarantine": "PASS"' in gate
     lifecycle = (BASE / "test-root-dialog-lifecycle").read_text()
     assert lifecycle.count("verify-quarantine") >= 2

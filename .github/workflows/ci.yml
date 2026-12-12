@@ -141,11 +141,40 @@ jobs:
           uv run --project apps/api pytest -q apps/api/tests/test_dialog_*.py apps/api/tests/test_vikunja_dialog_worker.py scripts/tests/test_vikunja_dialog_systemd.py
           infrastructure/vikunja-dialog-systemd/update-release-manifest
           infrastructure/vikunja-dialog-systemd/update-root-dialog-probe-manifest
-          python3 infrastructure/vikunja-dialog-systemd/test-negative-dialog-matrix
+          dialog_bundle_parent=$(mktemp -d "$RUNNER_TEMP/dialog-private-bundle.XXXXXX")
+          dialog_bundle="$dialog_bundle_parent/bundle"
+          infrastructure/vikunja-dialog-systemd/build-root-dialog-probe-bundle "$dialog_bundle"
+          dialog_commit=$(git rev-parse HEAD)
+          dialog_tree=$(git rev-parse 'HEAD^{tree}')
+          dialog_root_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')
+          dialog_release_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256')
+          dialog_env=(env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1)
+          "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"
+          "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/test-negative-dialog-matrix"
+          "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"
+          "${dialog_env[@]}" \
+            DIALOG_EXPECTED_COMMIT="$dialog_commit" \
+            DIALOG_EXPECTED_TREE="$dialog_tree" \
+            DIALOG_EXPECTED_ROOT_MANIFEST="$dialog_root_manifest" \
+            DIALOG_EXPECTED_RELEASE_MANIFEST="$dialog_release_manifest" \
+            "$dialog_bundle/test-root-dialog-lifecycle" \
+            --install-root "$dialog_bundle_parent/install-root" \
+            --commit "$dialog_commit" --tree "$dialog_tree" \
+            --root-manifest "$dialog_root_manifest" --release-manifest "$dialog_release_manifest"
+          "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"
           dialog_shell_scripts=(install-bundle run quarantine verify-installation activate rollback migrate-state rollback-state test-root-dialog-lifecycle)
           shellcheck "${dialog_shell_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
           sh -n "${dialog_shell_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
-          python3 -m py_compile infrastructure/vikunja-dialog-systemd/verify-quarantine
+          /usr/bin/python3 -I -B - <<'PY'
+          from pathlib import Path
+          for source in (
+              "infrastructure/vikunja-dialog-systemd/root-dialog-probe-gate",
+              "infrastructure/vikunja-dialog-systemd/verify-quarantine",
+              "infrastructure/vikunja-dialog-systemd/verify-private-bundle",
+              "infrastructure/vikunja-dialog-systemd/test-negative-dialog-matrix",
+          ):
+              compile(Path(source).read_bytes(), source, "exec")
+          PY
       - run: cd apps/api && uv run pytest
       - run: uv run --project apps/api alembic check
       - run: pnpm format:check

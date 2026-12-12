@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IB
 """Root-owned exact-SHA lifecycle gate for the dialog bundle."""
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 import os
 import pwd
 import re
-
 import stat
 import subprocess
 import sys
@@ -25,6 +24,13 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 CALLER_NAME = "gha-coop"
 CALLER_UID = 992
 ARTIFACT_MODES = {"private-bundle.json": 0o444}
+HERMETIC_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONNOUSERSITE": "1",
+}
 
 
 def _read_stdin() -> bytes:
@@ -114,7 +120,7 @@ def _validate_policy(value: Any, artifact_modes: dict[str, int]) -> dict[str, An
     if not isinstance(value, dict) or set(value) != expected or value.get("schema") != 2:
         raise ValueError("policy_invalid")
     if isinstance(value["caller_uid"], bool) or not isinstance(value["caller_uid"], int):
-        raise ValueError("policy_invalid")
+        raise ValueError("policy_invalid")  # noqa: TRY004
     if value["caller_uid"] != CALLER_UID:
         raise ValueError("policy_invalid")
     for key in REQUEST_KEYS:
@@ -171,13 +177,24 @@ def _run_exact_probe(
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             target.write_bytes(payload)
             target.chmod(artifact_modes[name])
+        directories = [bundle_dir, *(path for path in bundle_dir.rglob("*") if path.is_dir())]
+        for directory in sorted(
+            directories, key=lambda path: len(path.parts), reverse=True
+        ):
+            directory.chmod(0o555)
         verified = subprocess.run(
-            [str(bundle_dir / "verify-private-bundle"), str(bundle_dir)],
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "verify-private-bundle"),
+                str(bundle_dir),
+            ],
             check=True,
             capture_output=True,
             text=True,
             timeout=30,
-            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+            env=HERMETIC_ENV,
         )
         if verified.stdout.strip() != "private dialog bundle verified":
             raise RuntimeError("private_bundle_evidence_invalid")
@@ -188,25 +205,46 @@ def _run_exact_probe(
         if release_blob != release_manifest:
             raise RuntimeError("release_manifest_identity_invalid")
         preinstall = subprocess.run(
-            [str(bundle_dir / "verify-quarantine")],
+            ["/usr/bin/python3", "-I", "-B", str(bundle_dir / "verify-quarantine")],
             check=True,
             capture_output=True,
             text=True,
             timeout=10,
-            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+            env=HERMETIC_ENV,
         )
         if preinstall.stdout.strip() != "dialog quarantine verified":
             raise RuntimeError("preinstall_quarantine_evidence_invalid")
         negative = subprocess.run(
-            ["/usr/bin/python3", "-I", str(bundle_dir / "test-negative-dialog-matrix")],
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "test-negative-dialog-matrix"),
+            ],
             check=True,
             capture_output=True,
             text=True,
             timeout=20,
-            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+            env=HERMETIC_ENV,
         )
         if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 10/10" not in negative.stdout:
             raise RuntimeError("negative_matrix_invalid")
+        reverified = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "verify-private-bundle"),
+                str(bundle_dir),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=HERMETIC_ENV,
+        )
+        if reverified.stdout.strip() != "private dialog bundle verified":
+            raise RuntimeError("post_matrix_bundle_evidence_invalid")
         install_root = sandbox / "install-root"
         result = subprocess.run(
             [
@@ -227,9 +265,7 @@ def _run_exact_probe(
             text=True,
             timeout=90,
             env={
-                "PATH": "/usr/bin:/bin",
-                "LANG": "C",
-                "LC_ALL": "C",
+                **HERMETIC_ENV,
                 "DIALOG_EXPECTED_COMMIT": commit,
                 "DIALOG_EXPECTED_TREE": tree,
                 "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
@@ -238,6 +274,22 @@ def _run_exact_probe(
         )
         if "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" not in result.stdout:
             raise RuntimeError("lifecycle_evidence_invalid")
+        final_verified = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(bundle_dir / "verify-private-bundle"),
+                str(bundle_dir),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=HERMETIC_ENV,
+        )
+        if final_verified.stdout.strip() != "private dialog bundle verified":
+            raise RuntimeError("post_lifecycle_bundle_evidence_invalid")
         return {
             "lifecycle": "PASS",
             "preinstall_quarantine": "PASS",

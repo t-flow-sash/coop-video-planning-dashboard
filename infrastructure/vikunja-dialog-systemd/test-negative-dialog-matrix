@@ -1,12 +1,48 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IB
 """Pure negative request matrix for the dialog root gate."""
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
+import os
+import stat
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+
+def inventory() -> tuple[tuple[str, str, int], ...]:
+    result: list[tuple[str, str, int]] = []
+    for path in sorted((root, *root.rglob("*"))):
+        relative = "." if path == root else path.relative_to(root).as_posix()
+        metadata = path.lstat()
+        if path.is_symlink():
+            raise SystemExit(f"private bundle symlink during matrix: {relative}")
+        if path.is_dir():
+            result.append((relative, "directory", stat.S_IMODE(metadata.st_mode)))
+            continue
+        if not path.is_file():
+            raise SystemExit(f"private bundle special entry during matrix: {relative}")
+        lowered = relative.lower()
+        if (
+            "__pycache__" in relative.split("/")
+            or lowered.endswith((".pyc", ".pyo", ".tmp", ".log", ".coverage"))
+            or "/.cache/" in f"/{lowered}/"
+        ):
+            raise SystemExit(f"private bundle transient entry during matrix: {relative}")
+        result.append(
+            (
+                relative,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                stat.S_IMODE(metadata.st_mode),
+            )
+        )
+    return tuple(result)
+
+
+before_import = inventory()
 gate_path = root / "gate"
 if not gate_path.exists():
     gate_path = root / "root-dialog-probe-gate"
@@ -16,6 +52,8 @@ if spec is None:
     raise SystemExit("gate import failed")
 module = importlib.util.module_from_spec(spec)
 loader.exec_module(module)
+if inventory() != before_import:
+    raise SystemExit("private bundle changed during gate import")
 valid = (
     b"commit="
     + b"a" * 40
@@ -52,4 +90,6 @@ for value in cases:
         passed += 1
 if passed != len(cases):
     raise SystemExit(f"negative matrix failed: {passed}/{len(cases)}")
+if inventory() != before_import:
+    raise SystemExit("private bundle changed during negative matrix")
 print(f"DIALOG_ROOT_NEGATIVE_MATRIX_PASS {passed}/{len(cases)}")

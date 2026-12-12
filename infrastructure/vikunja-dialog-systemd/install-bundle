@@ -1,13 +1,17 @@
 #!/bin/sh
 # Transactionally install exact dialog bytes; leave worker dormant/quarantined.
 set -eu
+hermetic_python() {
+  env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -I -B "$@"
+}
 root=${1:-}
 sha=${2:-}
 if [ -z "$root" ] || [ -z "$sha" ]; then echo "usage: install-bundle <root> <sha>" >&2; exit 2; fi
 case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
 test ${#sha} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-"$src/verify-private-bundle" "$src" >/dev/null
+hermetic_python "$src/verify-private-bundle" "$src" >/dev/null
 state_root="$root/var/lib/coop-vikunja-dialog"
 stage="$state_root/.install-$sha-$$"
 backup="$state_root/.install-backup-$$"
@@ -71,7 +75,7 @@ if [ -n "$existing" ]; then
 fi
 failpoint after-backup
 cp -R -- "$src/runtime/apps/api/app/." "$stage/apps/api/app/"
-python3 - "$stage/apps/api" <<'PY'
+hermetic_python - "$stage/apps/api" <<'PY'
 import hashlib, pathlib, sys
 root=pathlib.Path(sys.argv[1])
 lines=[]

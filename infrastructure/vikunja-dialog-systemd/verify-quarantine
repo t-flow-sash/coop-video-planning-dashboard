@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IB
 """Read-only fail-closed attestation of the dialog quarantine boundary."""
 from __future__ import annotations
 

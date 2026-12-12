@@ -22,7 +22,9 @@ infrastructure/vikunja-dialog-systemd/build-root-dialog-probe-bundle /root/priva
 /root/private-dialog-bundle/verify-private-bundle /root/private-dialog-bundle
 ```
 
-`private-bundle.json` muss dabei bytegleich mit dem committed Manifest sein. Jeder Eintrag enthält kanonischen Bundle-Namen, Repository-Quellpfad, `uid=0`, `gid=0`, Modus und SHA-256. Die Builder-Ausgabe enthält weder `.git` noch `repository.bundle`.
+`private-bundle.json` muss dabei bytegleich mit dem committed Manifest sein. Jeder Eintrag enthält kanonischen Bundle-Namen, Repository-Quellpfad, `uid=0`, `gid=0`, Modus und SHA-256. Die Builder-Ausgabe enthält weder `.git` noch `repository.bundle`. Nach dem Aufbau sind das Bundle-Verzeichnis und sämtliche Unterverzeichnisse `0555`; die Verifikation weist schreibbare Bundle-Verzeichnisse fail-closed zurück.
+
+Jede Python-Ausführung in Gate, Bundle-Verifikation, Negativmatrix, Installer und Lifecycle verwendet `-B` sowie `PYTHONDONTWRITEBYTECODE=1`. `PYTHONPYCACHEPREFIX`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE` und User-Site-Einflüsse werden vor der Ausführung entfernt beziehungsweise durch das feste minimale Gate-Environment ersetzt. Die autoritative Reihenfolge lautet `verify` → `matrix` → `verify` → `lifecycle` → `verify`. Matrix und Lifecycle prüfen zusätzlich nach ihren Import-, Installations-, Migrations- und Rollback-Schritten das exakte Bundle-Inventar. Jede Änderung an Bytes oder Modi sowie jedes `__pycache__`, `.pyc`, temporäre, Cache-, Coverage- oder Logartefakt blockiert; nachträgliches Löschen solcher Evidence ist nicht zulässig.
 
 ## Root-owned Dateien
 

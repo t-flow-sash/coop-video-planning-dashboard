@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 sha=${2:-}
 generation=${3:-}
@@ -15,7 +17,7 @@ case "$ceremony" in (*[!A-Za-z0-9_.:-]*|'') exit 2;; esac
 test ${#ceremony} -ge 16 && test ${#ceremony} -le 120
 context=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
   "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-context)
-python3 - "$base" "$sha" "$generation" "$ceremony" "$context" <<'PY'
+/usr/bin/python3 -I -B - "$base" "$sha" "$generation" "$ceremony" "$context" <<'PY'
 import hashlib, json, os, pathlib, re, sys
 base=pathlib.Path(sys.argv[1]); sha=sys.argv[2]; generation=int(sys.argv[3]); ceremony=sys.argv[4]
 context=json.loads(sys.argv[5])

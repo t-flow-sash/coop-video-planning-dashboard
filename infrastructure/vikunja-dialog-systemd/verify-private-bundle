@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IB
 """Fail-closed verifier for a private dialog root-probe bundle."""
 from __future__ import annotations
 
@@ -73,6 +73,8 @@ def parse_manifest(raw: bytes) -> dict[str, dict[str, object]]:
 def validate(root: Path) -> None:
     if root.is_symlink() or not root.is_dir():
         raise PermissionError("private_bundle_root_invalid")
+    if stat.S_IMODE(root.stat().st_mode) & 0o222:
+        raise PermissionError("private_bundle_root_writable")
     owner = os.geteuid()
     manifest_raw = secure_read(
         root / "private-bundle.json", mode=0o444, owner=owner, maximum=4_194_304
@@ -85,7 +87,10 @@ def validate(root: Path) -> None:
             raise PermissionError(f"private_bundle_symlink:{relative}")
         if path.is_file():
             actual.add(relative)
-        elif not path.is_dir():
+        elif path.is_dir():
+            if stat.S_IMODE(path.stat().st_mode) & 0o222:
+                raise PermissionError(f"private_bundle_directory_writable:{relative}")
+        else:
             raise PermissionError(f"private_bundle_entry_invalid:{relative}")
     expected = {"private-bundle.json", *artifacts}
     if actual != expected:
