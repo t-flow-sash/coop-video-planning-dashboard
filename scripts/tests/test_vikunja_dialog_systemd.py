@@ -791,7 +791,7 @@ def test_operator_scripts_normalize_live_root_and_supply_state_database() -> Non
 
     assert 'case "$prefix" in (/) prefix=;; esac' in run
     assert (
-        "export DIALOG_STATE_DB=${DIALOG_STATE_DB:-$prefix/var/lib/coop-vikunja-dialog/bridge.db}"
+        'export DIALOG_STATE_DB="${DIALOG_STATE_DB:-$prefix/var/lib/coop-vikunja-dialog/bridge.db}"'
         in run
     )
     assert 'case "$root" in (/) root=;; esac' in verify

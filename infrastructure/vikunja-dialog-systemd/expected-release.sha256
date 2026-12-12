@@ -1,6 +1,6 @@
 7026def2a0cef734e6b5b7cb876d6f1b36e368d1f721ce346ffd5de9c417ce11  etc/systemd/system/coop-vikunja-dialog.service
 0e0817bde281ed87c2363ecf04b651f9272f2b2e782453a48d5ce07e0d85d2bf  etc/systemd/system/coop-vikunja-dialog.timer
-2c66ea28c510c82718f1d1f4b596d342ab5f2a7116645906b8764f6f2ae3a6de  usr/local/libexec/coop-vikunja-dialog/run
+2d3960b324de63242a5ba712a0a6e2e5402c0dc2199e59b54e911302ced27d0f  usr/local/libexec/coop-vikunja-dialog/run
 97f4132fbb39c394ed91cca94421ebad0aa82f78b16e9c39c3e72868b0ee9c07  usr/local/libexec/coop-vikunja-dialog/quarantine
 778520bcf58814aad637395b12215fad7bdba69247beab242de067f59c303465  usr/local/libexec/coop-vikunja-dialog/verify-quarantine
 c78fa84491ca257c7a654978d5b07484cb95342a5877b45f435ce9285ac0b191  usr/local/libexec/coop-vikunja-dialog/verify-installation
