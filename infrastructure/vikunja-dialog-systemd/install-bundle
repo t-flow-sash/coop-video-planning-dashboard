@@ -1,0 +1,137 @@
+#!/bin/sh
+# Transactionally install exact dialog bytes; leave worker dormant/quarantined.
+set -eu
+hermetic_python() {
+  env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -I -B "$@"
+}
+root=${1:-}
+sha=${2:-}
+if [ -z "$root" ] || [ -z "$sha" ]; then echo "usage: install-bundle <root> <sha>" >&2; exit 2; fi
+case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
+test ${#sha} -eq 40
+src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+hermetic_python "$src/verify-private-bundle" "$src" >/dev/null
+release_parent="$root/opt/coop-vikunja-dialog/releases"
+release_target="$release_parent/$sha"
+for component in "$root" "$root/opt" "$root/opt/coop-vikunja-dialog" "$release_parent"; do
+  if [ -L "$component" ] || { [ -e "$component" ] && [ ! -d "$component" ]; }; then
+    echo release_parent_collision >&2
+    exit 1
+  fi
+done
+if [ -L "$release_target" ] || { [ -e "$release_target" ] && [ ! -d "$release_target" ]; }; then
+  echo release_target_collision >&2
+  exit 1
+fi
+if [ -d "$release_target" ]; then
+  publish_kind=exchange
+  hermetic_python "$src/release-tree" validate-existing "$release_target"
+else
+  publish_kind=create
+fi
+state_root="$root/var/lib/coop-vikunja-dialog"
+stage="$release_parent/.install-$sha-$$"
+backup="$state_root/.install-backup-$$"
+controlled="
+etc/systemd/system/coop-vikunja-dialog.service
+etc/systemd/system/coop-vikunja-dialog.timer
+etc/coop-vikunja-dialog
+usr/local/libexec/coop-vikunja-dialog
+usr/local/share/coop-vikunja-dialog
+usr/local/share/doc/coop-vikunja-dialog
+"
+parents="
+etc/systemd/system
+etc
+usr/local/libexec
+usr/local/share/doc
+usr/local/share
+usr/local
+usr
+opt/coop-vikunja-dialog/releases
+opt/coop-vikunja-dialog
+opt
+var/lib/coop-vikunja-dialog
+var/lib
+var
+"
+publish_attempted=0
+cleanup_stage() {
+  if [ -e "$stage" ] || [ -L "$stage" ]; then
+    hermetic_python "$src/release-tree" remove-staging "$stage"
+  fi
+}
+cleanup() {
+  cleanup_stage
+  rm -rf -- "$backup"
+}
+rollback() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  if [ "$status" -ne 0 ] && [ -d "$backup" ]; then
+    if [ "$publish_attempted" -eq 1 ]; then
+      hermetic_python "$src/release-tree" rollback-publish \
+        "$stage" "$release_target" "$publish_kind" || status=1
+    else
+      cleanup_stage || status=1
+    fi
+    printf '%s' "$controlled" | while IFS= read -r path; do
+      [ -n "$path" ] && rm -rf -- "$root/${path:?}"
+    done
+    if [ -f "$backup/existing.tar" ]; then
+      (cd "$root" && tar -xf "$backup/existing.tar")
+    fi
+    rm -rf -- "$backup"
+    printf '%s' "$parents" | while IFS= read -r path; do
+      [ -n "$path" ] && rmdir "$root/$path" 2>/dev/null || true
+    done
+  fi
+  cleanup
+  exit "$status"
+}
+failpoint() { [ "${DIALOG_INSTALL_FAIL_AT:-}" != "$1" ] || { echo "fault injection: $1" >&2; exit 97; }; }
+trap rollback EXIT HUP INT TERM
+install -d -m 0700 "$state_root" "$backup"
+install -d -m 0755 "$release_parent"
+existing=
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  if [ -e "$root/$path" ] || [ -L "$root/$path" ]; then existing="$existing $path"; fi
+done <<EOF
+$controlled
+EOF
+if [ -n "$existing" ]; then
+  # shellcheck disable=SC2086
+  (cd "$root" && tar -cf "$backup/existing.tar" $existing)
+fi
+failpoint after-backup
+hermetic_python "$src/release-tree" stage "$src" "$stage"
+publish_attempted=1
+hermetic_python "$src/release-tree" publish "$stage" "$release_target" "$publish_kind"
+failpoint after-release
+install -d -m 0755 "$root/etc/systemd/system" "$root/etc/coop-vikunja-dialog" \
+  "$root/usr/local/libexec/coop-vikunja-dialog" "$root/usr/local/share/coop-vikunja-dialog" \
+  "$root/usr/local/share/doc/coop-vikunja-dialog"
+install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
+install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
+failpoint after-units
+for helper in run quarantine verify-quarantine verify-installation activate rollback migrate-state rollback-state; do
+  install -m 0755 "$src/$helper" "$root/usr/local/libexec/coop-vikunja-dialog/$helper"
+done
+install -m 0644 "$src/expected-release.sha256" "$root/usr/local/share/coop-vikunja-dialog/expected-release.sha256"
+install -m 0644 "$src/README.md" "$root/usr/local/share/doc/coop-vikunja-dialog/README.md"
+install -m 0644 "$src/BEDIENUNG.md" "$root/usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md"
+failpoint after-helpers-and-docs
+printf '%s\n' "$sha" > "$root/etc/coop-vikunja-dialog/source-sha"
+chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha"
+rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
+  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
+failpoint before-quarantine
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+(cd "$root" && sha256sum -c usr/local/share/coop-vikunja-dialog/expected-release.sha256)
+failpoint after-verification
+trap - EXIT HUP INT TERM
+cleanup
+printf 'installed dormant %s\n' "$sha"

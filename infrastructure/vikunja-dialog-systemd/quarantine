@@ -1,0 +1,55 @@
+#!/bin/sh
+# Mutating quarantine setter. Verification is a separate attested helper.
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+command=${1:-}
+root=${DIALOG_INSTALL_ROOT:-${2:-}}
+etc="$root/etc/coop-vikunja-dialog"
+armed="$etc/armed"
+case "$command" in
+  set)
+    if [ -z "$root" ]; then
+      systemctl disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
+      systemctl stop coop-vikunja-dialog.service >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$armed"
+    install -d -m 0755 "$etc"
+    /usr/bin/python3 -I -B - "$etc" <<'PY'
+import os
+import stat
+import sys
+
+payload = b"quarantined\n"
+directory = os.open(
+    sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+)
+try:
+    descriptor = os.open(
+        "restore-quarantine",
+        os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or metadata.st_gid != os.getegid()
+        ):
+            raise PermissionError("quarantine marker metadata invalid")
+        os.fchmod(descriptor, 0o600)
+        os.ftruncate(descriptor, 0)
+        if os.write(descriptor, payload) != len(payload):
+            raise OSError("short quarantine marker write")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
+    ;;
+  *) echo "usage: quarantine set" >&2; exit 2 ;;
+esac

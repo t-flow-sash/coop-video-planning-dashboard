@@ -1,0 +1,34 @@
+#!/usr/bin/python3 -EsB
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+
+FILES = {
+    "coop-vikunja-dialog.service": "etc/systemd/system/coop-vikunja-dialog.service",
+    "coop-vikunja-dialog.timer": "etc/systemd/system/coop-vikunja-dialog.timer",
+    "run": "usr/local/libexec/coop-vikunja-dialog/run",
+    "quarantine": "usr/local/libexec/coop-vikunja-dialog/quarantine",
+    "verify-quarantine": "usr/local/libexec/coop-vikunja-dialog/verify-quarantine",
+    "verify-installation": "usr/local/libexec/coop-vikunja-dialog/verify-installation",
+    "activate": "usr/local/libexec/coop-vikunja-dialog/activate",
+    "rollback": "usr/local/libexec/coop-vikunja-dialog/rollback",
+    "migrate-state": "usr/local/libexec/coop-vikunja-dialog/migrate-state",
+    "rollback-state": "usr/local/libexec/coop-vikunja-dialog/rollback-state",
+    "README.md": "usr/local/share/doc/coop-vikunja-dialog/README.md",
+    "../../docs/coop-manager-bedienung.md": "usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md",
+}
+root = Path(__file__).resolve().parent
+rendered = "".join(
+    f"{hashlib.sha256((root / source).read_bytes()).hexdigest()}  {target}\n"
+    for source, target in FILES.items()
+)
+parser = argparse.ArgumentParser()
+parser.add_argument("--write", action="store_true")
+args = parser.parse_args()
+target = root / "expected-release.sha256"
+if args.write:
+    target.write_text(rendered, encoding="utf-8")
+elif not target.exists() or target.read_text(encoding="utf-8") != rendered:
+    raise SystemExit("dialog release manifest stale")

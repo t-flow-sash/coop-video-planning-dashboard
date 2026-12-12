@@ -1,0 +1,175 @@
+#!/usr/bin/python3 -IB
+"""Read-only fail-closed attestation of the dialog quarantine boundary."""
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+SYSTEMCTL = "/usr/bin/systemctl"
+PROPERTIES = (
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "FragmentPath",
+    "UnitFileState",
+    "Transient",
+)
+UNITS = (
+    "coop-vikunja-dialog.timer",
+    "coop-vikunja-dialog.service",
+)
+
+
+def parse_systemctl_show(payload: str) -> dict[str, str]:
+    if not isinstance(payload, str) or len(payload) > 4096 or "\x00" in payload:
+        raise ValueError("systemctl_output_invalid")
+    values: dict[str, str] = {}
+    for line in payload.splitlines():
+        if "=" not in line:
+            raise ValueError("systemctl_output_invalid")
+        key, value = line.split("=", 1)
+        if key in values:
+            raise ValueError("systemctl_output_invalid")
+        values[key] = value
+    if set(values) != set(PROPERTIES):
+        raise ValueError("systemctl_output_invalid")
+    return values
+
+
+def validate_unit_state(unit: str, values: dict[str, str]) -> str:
+    absent = {
+        "LoadState": "not-found",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "FragmentPath": "",
+        "UnitFileState": "",
+        "Transient": "no",
+    }
+    installed_by_unit = {
+        "coop-vikunja-dialog.timer": {
+            "LoadState": "loaded",
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "FragmentPath": "/etc/systemd/system/coop-vikunja-dialog.timer",
+            "UnitFileState": "disabled",
+            "Transient": "no",
+        },
+        "coop-vikunja-dialog.service": {
+            "LoadState": "loaded",
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "FragmentPath": "/etc/systemd/system/coop-vikunja-dialog.service",
+            "UnitFileState": "static",
+            "Transient": "no",
+        },
+    }
+    installed = installed_by_unit.get(unit)
+    if installed is None or values not in (absent, installed):
+        raise ValueError(f"systemd_state_invalid:{unit}")
+    return "absent" if values == absent else "installed_dormant"
+
+
+def validate_unit_pair(states: dict[str, dict[str, str]]) -> str:
+    if set(states) != set(UNITS):
+        raise ValueError("systemd_unit_pair_invalid")
+    classified = {unit: validate_unit_state(unit, states[unit]) for unit in UNITS}
+    if len(set(classified.values())) != 1:
+        raise ValueError("systemd_unit_pair_mixed")
+    return classified[UNITS[0]]
+
+
+def query_unit_state(
+    unit: str,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, str]:
+    try:
+        completed = runner(
+            [
+                SYSTEMCTL,
+                "show",
+                unit,
+                "--property=" + ",".join(PROPERTIES),
+                "--no-pager",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("systemctl_command_failed") from error
+    if completed.returncode != 0 or completed.stderr or not isinstance(completed.stdout, str):
+        raise RuntimeError("systemctl_command_failed")
+    return parse_systemctl_show(completed.stdout)
+
+
+def verify_systemd_dormant() -> str:
+    first = {unit: query_unit_state(unit) for unit in UNITS}
+    second = {unit: query_unit_state(unit) for unit in UNITS}
+    if first != second:
+        raise ValueError("systemd_unit_pair_unstable")
+    return validate_unit_pair(first)
+
+
+def verify_marker(root: Path) -> None:
+    base = root / "etc/coop-vikunja-dialog"
+    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        descriptor = os.open(
+            "restore-quarantine",
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=directory,
+        )
+        try:
+            metadata = os.fstat(descriptor)
+            payload = b""
+            while chunk := os.read(descriptor, 65536):
+                payload += chunk
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+                or payload != b"quarantined\n"
+            ):
+                raise PermissionError("dialog_quarantine_marker_invalid")
+            if os.geteuid() == 0 and (metadata.st_uid != 0 or metadata.st_gid != 0):
+                raise PermissionError("dialog_quarantine_owner_invalid")
+        finally:
+            os.close(descriptor)
+        try:
+            os.lstat("armed", dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        else:
+            raise PermissionError("dialog_remains_armed")
+    finally:
+        os.close(directory)
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) != 1:
+            raise ValueError("verify_quarantine_takes_no_arguments")
+        install_root = os.environ.get("DIALOG_INSTALL_ROOT", "")
+        if install_root and not install_root.startswith("/"):
+            raise ValueError("install_root_invalid")
+        root = Path(install_root or "/")
+        verify_marker(root)
+        pair = "sandbox_not_attested"
+        if install_root in ("", "/"):
+            pair = verify_systemd_dormant()
+        print(f"dialog quarantine verified unit_pair={pair}")
+        return 0
+    except (OSError, ValueError, PermissionError, RuntimeError) as error:
+        print(f"verify-quarantine: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

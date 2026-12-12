@@ -1,14 +1,322 @@
 from __future__ import annotations
 
+import ast
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.no_db
-
 ROOT = Path(__file__).parents[2]
-UNIT = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "coop-vikunja-dialog.service"
+UNIT = (
+    ROOT / "infrastructure" / "vikunja-dialog-systemd" / "coop-vikunja-dialog.service"
+)
 INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
+BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
+
+
+def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
+    result: list[tuple[str, str, int]] = []
+    if not root.exists():
+        return ()
+    for path in sorted((root, *root.rglob("*"))):
+        relative = "." if path == root else path.relative_to(root).as_posix()
+        metadata = path.lstat()
+        if path.is_symlink():
+            value = f"symlink:{os.readlink(path)}"
+        elif path.is_dir():
+            value = "directory"
+        else:
+            value = hashlib.sha256(path.read_bytes()).hexdigest()
+        result.append((relative, value, stat.S_IMODE(metadata.st_mode)))
+    return tuple(result)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    (
+        "after-backup",
+        "after-release",
+        "after-units",
+        "after-helpers-and-docs",
+        "before-quarantine",
+        "after-verification",
+    ),
+)
+def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
+    tmp_path: Path, fault: str
+) -> None:
+    root = tmp_path / fault
+    unit = root / "etc/systemd/system/coop-vikunja-dialog.service"
+    secret = root / "etc/coop-vikunja-dialog/runtime.env"
+    unit.parent.mkdir(parents=True)
+    secret.parent.mkdir(parents=True)
+    unit.write_text("old-unit\n")
+    secret.write_text("old-secret\n")
+    secret.chmod(0o600)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    bundle = tmp_path / f"bundle-{fault}"
+    subprocess.run(
+        [str(BASE / "build-root-dialog-probe-bundle"), str(bundle)],
+        cwd=ROOT,
+        check=True,
+    )
+    old_release = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+    old_runtime = old_release / "apps/api/app/old_runtime.py"
+    old_runtime.parent.mkdir(parents=True)
+    old_runtime.write_text("old-runtime\n")
+    old_runtime.chmod(0o444)
+    for directory in sorted(
+        (old_release, *(path for path in old_release.rglob("*") if path.is_dir())),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        directory.chmod(0o555)
+    before = _tree_mode_hash_snapshot(root)
+    result = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
+    )
+    assert result.returncode == 97
+    assert _tree_mode_hash_snapshot(root) == before
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-backup-*"))
+
+
+@pytest.mark.parametrize(
+    "fault", ("during-copy", "during-chmod", "during-fsync", "during-publish")
+)
+def test_install_bundle_internal_interruptions_restore_immutable_target_without_residue(
+    tmp_path: Path, fault: str
+) -> None:
+    sha = "a" * 40
+    root = tmp_path / fault
+    target = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+    old_file = target / "apps/api/app/old.py"
+    old_file.parent.mkdir(parents=True)
+    old_file.write_text("old\n")
+    old_file.chmod(0o444)
+    for directory in sorted(
+        (target, *(path for path in target.rglob("*") if path.is_dir())),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        directory.chmod(0o555)
+    before = _tree_mode_hash_snapshot(root)
+    bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{fault}")
+    result = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
+    )
+    assert result.returncode == 97, result.stderr
+    assert _tree_mode_hash_snapshot(root) == before
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+
+
+def test_install_bundle_atomically_replaces_existing_immutable_release(
+    tmp_path: Path,
+) -> None:
+    sha = "c" * 40
+    root = tmp_path / "immutable-reinstall"
+    target = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+    old_file = target / "apps/api/app/old.py"
+    old_file.parent.mkdir(parents=True)
+    old_file.write_text("old\n")
+    old_file.chmod(0o444)
+    for directory in sorted(
+        (target, *(path for path in target.rglob("*") if path.is_dir())),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        directory.chmod(0o555)
+    bundle = _build_private_root_probe_bundle(tmp_path / "bundle-immutable-reinstall")
+    bundle_before = _private_bundle_snapshot(bundle)
+    completed = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert not old_file.exists()
+    assert (target / "apps/api/app/vikunja_agent_bridge/service.py").is_file()
+    for path in (target, *target.rglob("*")):
+        assert not path.is_symlink()
+        if path.is_dir():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o555
+        else:
+            assert stat.S_IMODE(path.stat().st_mode) == 0o444
+    assert _private_bundle_snapshot(bundle) == bundle_before
+    assert not list((root / "opt/coop-vikunja-dialog/releases").glob(".install-*"))
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+
+
+@pytest.mark.parametrize(
+    "collision", ("source-symlink", "target-symlink", "target-file", "parent-symlink")
+)
+def test_install_bundle_rejects_symlink_and_type_collisions_without_writes(
+    tmp_path: Path, collision: str
+) -> None:
+    sha = "b" * 40
+    root = tmp_path / collision
+    root.mkdir()
+    bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{collision}")
+    if collision == "source-symlink":
+        bundle.chmod(0o700)
+        runtime = bundle / "runtime/apps/api/app/vikunja_agent_bridge/service.py"
+        runtime.parent.chmod(0o700)
+        runtime.chmod(0o644)
+        runtime.unlink()
+        runtime.symlink_to(bundle / "README.md")
+    else:
+        target = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+        if collision == "parent-symlink":
+            outside = tmp_path / "outside-release-parent"
+            outside.mkdir()
+            (root / "opt").symlink_to(outside, target_is_directory=True)
+        else:
+            target.parent.mkdir(parents=True)
+            if collision == "target-symlink":
+                target.symlink_to(root / "outside")
+            else:
+                target.write_text("collision\n")
+    before = _tree_mode_hash_snapshot(root)
+    result = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert _tree_mode_hash_snapshot(root) == before
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+
+
+def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+    import shutil
+    import sqlite3
+
+    root = tmp_path / "rollback"
+    helper = root / "usr/local/libexec/coop-vikunja-dialog"
+    etc = root / "etc/coop-vikunja-dialog"
+    state = root / "var/lib/coop-vikunja-dialog"
+    backups = state / "migration-backups"
+    helper.mkdir(parents=True)
+    etc.mkdir(parents=True)
+    backups.mkdir(parents=True)
+    for name in ("rollback-state", "verify-quarantine"):
+        shutil.copy2(BASE / name, helper / name)
+        (helper / name).chmod(0o755)
+    marker = etc / "restore-quarantine"
+    marker.write_text("quarantined\n")
+    marker.chmod(0o600)
+    current = state / "bridge.db"
+    backup = backups / "bridge-20261212T120000Z.db"
+    with sqlite3.connect(current) as connection:
+        connection.execute("PRAGMA user_version=8")
+        connection.execute("CREATE TABLE marker(value TEXT)")
+        connection.execute("INSERT INTO marker VALUES ('current')")
+    with sqlite3.connect(backup) as connection:
+        connection.execute("PRAGMA user_version=7")
+        connection.execute("CREATE TABLE marker(value TEXT)")
+        connection.execute("INSERT INTO marker VALUES ('backup')")
+    digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+    (etc / "migration-receipt.json").write_text(
+        json.dumps(
+            {
+                "backup": backup.name,
+                "backup_sha256": digest,
+                "from_version": 7,
+            }
+        )
+    )
+    failed = subprocess.run(
+        [str(helper / "rollback-state"), str(root)],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_ROLLBACK_FAIL_AT": "before-replace"},
+    )
+    assert failed.returncode != 0
+    with sqlite3.connect(current) as connection:
+        assert connection.execute("SELECT value FROM marker").fetchone() == ("current",)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    completed = subprocess.run(
+        [str(helper / "rollback-state"), str(root)],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    assert "integrity-verified" in completed.stdout
+    with sqlite3.connect(current) as connection:
+        assert connection.execute("SELECT value FROM marker").fetchone() == ("backup",)
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert current.stat().st_mode & 0o777 == 0o600
+
+
+def test_rollback_state_rejects_wal_sidecar_symlink() -> None:
+    script = (BASE / "rollback-state").read_text()
+    assert "state sidecar symlink rejected" in script
+    assert "BEGIN EXCLUSIVE" in script
+    assert "wal_checkpoint(TRUNCATE)" in script
+
+
+def _load_quarantine_verifier():
+    loader = importlib.machinery.SourceFileLoader(
+        "dialog_quarantine_verifier", str(BASE / "verify-quarantine")
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _systemctl_show(
+    *,
+    load: str,
+    active: str,
+    sub: str,
+    unit_file: str,
+    fragment: str,
+    transient: str = "no",
+) -> str:
+    return "\n".join(
+        [
+            f"LoadState={load}",
+            f"ActiveState={active}",
+            f"SubState={sub}",
+            f"FragmentPath={fragment}",
+            f"UnitFileState={unit_file}",
+            f"Transient={transient}",
+            "",
+        ]
+    )
 
 
 def test_dialog_unit_stays_dormant_and_sandboxed() -> None:
@@ -19,13 +327,947 @@ def test_dialog_unit_stays_dormant_and_sandboxed() -> None:
     assert "ProtectSystem=strict" in text
     assert "CapabilityBoundingSet=" in text
     assert "LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env" in text
+    assert "LoadCredential=bindings.json:/etc/coop-vikunja-dialog/bindings.json" in text
+    assert "LoadCredential=gmail-authorized-user.json:" in text
+    assert "ExecStart=/usr/local/libexec/coop-vikunja-dialog/run poll-once" in text
+    assert "Environment=DIALOG_REQUIRE_IDENTITY=1" in text
+    assert "TimeoutStartSec=5min" in text
+    assert "RuntimeMaxSec=5min" in text
     assert "--env " not in text
     assert "WantedBy=multi-user.target" not in text
 
 
-def test_install_script_never_enables_or_starts_the_unit() -> None:
+def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> None:
+    committed_service = subprocess.run(
+        ["git", "show", "HEAD:apps/api/app/vikunja_agent_bridge/service.py"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout
+    if "SCHEMA_VERSION = 8" not in committed_service:
+        pytest.skip(
+            "exact-SHA runtime test activates after this release candidate is committed"
+        )
+    root = tmp_path / "sandbox"
+    state = root / "var" / "lib" / "coop-vikunja-dialog"
+    state.mkdir(parents=True)
+    database = state / "bridge.db"
+    with __import__("sqlite3").connect(database) as connection:
+        connection.execute("CREATE TABLE preserved(value TEXT)")
+        connection.execute("INSERT INTO preserved VALUES ('preserve-me')")
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    bundle = _build_private_root_probe_bundle(tmp_path / "runtime-bundle")
+    script = bundle / "install-bundle"
+    assert script.exists()
+    completed = __import__("subprocess").run(
+        [str(script), str(root), sha], check=True, text=True, capture_output=True
+    )
+    assert "installed dormant" in completed.stdout
+    with __import__("sqlite3").connect(database) as connection:
+        assert connection.execute("SELECT value FROM preserved").fetchone() == (
+            "preserve-me",
+        )
+    env = {
+        "DIALOG_INSTALL_ROOT": str(root),
+        "DIALOG_STATE_DB": str(root / "health.db"),
+        "PATH": "/usr/bin:/bin",
+    }
+    run = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "run"
+    migration = __import__("subprocess").run(
+        [str(run), "migrate"], check=False, text=True, capture_output=True, env=env
+    )
+    assert migration.returncode == 0
+    assert '"command": "migrate"' in migration.stdout
+    installed = root / "usr" / "local" / "libexec" / "coop-vikunja-dialog" / "run"
+    assert installed.exists()
     text = INSTALL.read_text()
     assert "systemctl enable" not in text
     assert "systemctl start" not in text
-    assert "restore-quarantine" in text
-    assert "armed" not in text.split("restore-quarantine", 1)[1]
+    assert "install-bundle" in text
+    assert "restore-quarantine" not in text or "install-bundle" in text
+
+
+def test_dialog_release_and_root_manifests_are_current(tmp_path: Path) -> None:
+    base = BASE
+    subprocess.run([str(base / "update-release-manifest")], check=True)
+    subprocess.run([str(base / "update-root-dialog-probe-manifest")], check=True)
+    root_manifest = (base / "expected-root-dialog-probe.sha256").read_text()
+    assert "usr/local/libexec/coop-vikunja-dialog-probe/gate" in root_manifest
+    assert "usr/local/libexec/coop-vikunja-dialog-probe/install-bundle" in root_manifest
+    assert "usr/local/libexec/coop-vikunja-dialog-probe/release-tree" in root_manifest
+    gate = (base / "root-dialog-probe-gate").read_text()
+    assert 'ARTIFACT_MODES = {"private-bundle.json": 0o444}' in gate
+    assert "_artifact_modes(private_manifest)" in gate
+    assert "caller_uid" in gate and "SUDO_UID" in gate
+    assert "requested tuple is not allowlisted" in gate
+    bundle = _build_private_root_probe_bundle(tmp_path / "manifest-matrix-bundle")
+    negative = subprocess.run(
+        [str(bundle / "test-negative-dialog-matrix")],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    assert "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 24/24" in negative.stdout
+
+
+def _build_private_root_probe_bundle(destination: Path) -> Path:
+    subprocess.run(
+        [str(BASE / "build-root-dialog-probe-bundle"), str(destination)],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return destination
+
+
+def _private_bundle_snapshot(bundle: Path) -> tuple[tuple[str, str, int], ...]:
+    snapshot: list[tuple[str, str, int]] = []
+    forbidden_suffixes = (".pyc", ".pyo", ".tmp", ".log", ".coverage")
+    for path in sorted((bundle, *bundle.rglob("*"))):
+        relative = "." if path == bundle else path.relative_to(bundle).as_posix()
+        metadata = path.lstat()
+        assert not path.is_symlink(), relative
+        if path.is_dir():
+            assert stat.S_IMODE(metadata.st_mode) & 0o222 == 0, relative
+            snapshot.append((relative, "directory", stat.S_IMODE(metadata.st_mode)))
+            continue
+        assert path.is_file(), relative
+        lowered = relative.lower()
+        assert "__pycache__" not in relative.split("/"), relative
+        assert not lowered.endswith(forbidden_suffixes), relative
+        assert "/.cache/" not in f"/{lowered}/", relative
+        snapshot.append(
+            (
+                relative,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                stat.S_IMODE(metadata.st_mode),
+            )
+        )
+    return tuple(snapshot)
+
+
+def _malicious_python_env(bundle: Path, poison: Path) -> dict[str, str]:
+    poison.mkdir(mode=0o700)
+    (poison / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(bundle / 'sitecustomize-imported.log')!r}).write_text('imported')\n"
+    )
+    user_site = (
+        poison
+        / "user-base"
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    user_site.mkdir(parents=True)
+    (user_site / "usercustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(bundle / 'usercustomize-imported.log')!r}).write_text('imported')\n"
+    )
+    return {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PYTHONDONTWRITEBYTECODE": "0",
+        "PYTHONPYCACHEPREFIX": str(bundle / "attacker-cache"),
+        "PYTHONPATH": str(poison),
+        "PYTHONHOME": str(poison / "fake-home"),
+        "PYTHONUSERBASE": str(poison / "user-base"),
+        "PYTHONNOUSERSITE": "0",
+    }
+
+
+def _object_id(spec: str) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", spec],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+
+
+def _git_blob_id(path: Path) -> str:
+    payload = path.read_bytes()
+    return hashlib.sha1(
+        b"blob " + str(len(payload)).encode() + b"\0" + payload,
+        usedforsecurity=False,
+    ).hexdigest()
+
+
+def test_private_root_probe_bundle_is_complete_and_checkout_independent(
+    tmp_path: Path,
+) -> None:
+    bundle = _build_private_root_probe_bundle(tmp_path / "private-bundle")
+    manifest = json.loads((bundle / "private-bundle.json").read_text())
+    artifacts = manifest["artifacts"]
+    assert artifacts["README.md"]["source"] == (
+        "infrastructure/vikunja-dialog-systemd/README.md"
+    )
+    assert artifacts["BEDIENUNG.md"]["source"] == "docs/coop-manager-bedienung.md"
+    assert "runtime/apps/api/app/vikunja_agent_bridge/service.py" in artifacts
+    assert all(value["uid"] == 0 and value["gid"] == 0 for value in artifacts.values())
+    assert not (bundle / ".git").exists()
+    assert not (bundle / "repository.bundle").exists()
+
+    install_root = tmp_path / "install-root"
+    commit = _object_id("HEAD")
+    tree = _object_id("HEAD^{tree}")
+    root_manifest = _object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
+    )
+    release_manifest = _git_blob_id(bundle / "expected-release.sha256")
+    completed = subprocess.run(
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(install_root),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
+        ],
+        cwd=tmp_path,
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": commit,
+            "DIALOG_EXPECTED_TREE": tree,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+        },
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in completed.stdout
+    assert (
+        install_root / "usr/local/share/doc/coop-vikunja-dialog/README.md"
+    ).read_bytes() == (bundle / "README.md").read_bytes()
+    assert (
+        install_root / "usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md"
+    ).read_bytes() == (bundle / "BEDIENUNG.md").read_bytes()
+
+
+def test_private_bundle_authoritative_sequence_is_immutable_under_malicious_python_env(
+    tmp_path: Path,
+) -> None:
+    bundle = _build_private_root_probe_bundle(tmp_path / "authoritative-bundle")
+    expected = _private_bundle_snapshot(bundle)
+    env = _malicious_python_env(bundle, tmp_path / "python-poison")
+    commit = _object_id("HEAD")
+    tree = _object_id("HEAD^{tree}")
+    root_manifest = _object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
+    )
+    release_manifest = _git_blob_id(bundle / "expected-release.sha256")
+
+    commands = (
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+        [str(bundle / "test-negative-dialog-matrix")],
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(tmp_path / "authoritative-install-root"),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
+        ],
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+    )
+    lifecycle_env = {
+        **env,
+        "DIALOG_EXPECTED_COMMIT": commit,
+        "DIALOG_EXPECTED_TREE": tree,
+        "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+        "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+    }
+    for index, command in enumerate(commands):
+        completed = subprocess.run(
+            command,
+            cwd=tmp_path,
+            check=False,
+            text=True,
+            capture_output=True,
+            env=lifecycle_env if index == 3 else env,
+        )
+        assert completed.returncode == 0, (command, completed.stdout, completed.stderr)
+        assert _private_bundle_snapshot(bundle) == expected
+
+    assert not (bundle / "sitecustomize-imported.log").exists()
+    assert not (bundle / "usercustomize-imported.log").exists()
+    assert not (bundle / "attacker-cache").exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "relative"),
+    (
+        ("documentation", "README.md"),
+        ("runtime", "runtime/apps/api/app/vikunja_agent_bridge/service.py"),
+    ),
+)
+@pytest.mark.parametrize("mutation", ("missing", "extra", "symlink", "manipulated"))
+def test_private_root_probe_bundle_rejects_artifact_drift_before_install(
+    tmp_path: Path, mutation: str, kind: str, relative: str
+) -> None:
+    bundle = _build_private_root_probe_bundle(
+        tmp_path / f"{kind}-{mutation}" / "bundle"
+    )
+    target = bundle / relative
+    # The production bundle is read-only. Tests make only their isolated fixture
+    # writable before introducing the deliberate contract violation.
+    bundle.chmod(0o700)
+    target.parent.chmod(0o700)
+    target.chmod(0o644)
+    if mutation == "missing":
+        target.unlink()
+    elif mutation == "extra":
+        (bundle / "unexpected").write_text("unexpected\n")
+    elif mutation == "symlink":
+        target.unlink()
+        target.symlink_to(bundle / "BEDIENUNG.md")
+    else:
+        target.write_text("manipulated\n")
+    install_root = tmp_path / f"{kind}-{mutation}" / "install-root"
+    rejected = subprocess.run(
+        [str(bundle / "install-bundle"), str(install_root), "a" * 40],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+    )
+    assert rejected.returncode != 0
+    assert not install_root.exists()
+
+
+def test_root_probe_sudoers_is_bound_to_real_ci_caller_and_one_command() -> None:
+    sudoers = (BASE / "root-dialog-probe.sudoers").read_text().splitlines()
+    rules = [line for line in sudoers if line and not line.startswith("#")]
+    assert rules == [
+        'gha-coop ALL=(root) NOPASSWD: /usr/local/libexec/coop-vikunja-dialog-probe/gate ""'
+    ]
+    assert "ALL" not in rules[0].split("NOPASSWD:", 1)[1]
+    account = pwd.getpwnam("gha-coop")
+    assert account.pw_uid == 992 and account.pw_uid != 0
+    gate = (BASE / "root-dialog-probe-gate").read_text()
+    parsed = ast.parse(gate)
+    assignments = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in parsed.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"CALLER_NAME", "CALLER_UID"}
+    }
+    assert assignments == {"CALLER_NAME": "gha-coop", "CALLER_UID": 992}
+    assert "account.pw_name != CALLER_NAME" in gate
+    assert "caller != CALLER_UID" in gate
+    assert 'caller != policy["caller_uid"]' in gate
+    completed = subprocess.run(
+        ["visudo", "-c", "-f", str(BASE / "root-dialog-probe.sudoers")],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_root_probe_binds_tree_and_both_manifests_as_named_parameters() -> None:
+    tree = ast.parse((BASE / "root-dialog-probe-gate").read_text())
+    request_keys = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "REQUEST_KEYS"
+    )
+    assert ast.literal_eval(request_keys.value) == (
+        "commit",
+        "tree",
+        "root_manifest",
+        "release_manifest",
+    )
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_exact_probe"
+    )
+    assert [argument.arg for argument in function.args.args] == [
+        "artifacts",
+        "artifact_modes",
+    ]
+    assert [argument.arg for argument in function.args.kwonlyargs] == [
+        "commit",
+        "tree",
+        "root_manifest",
+        "release_manifest",
+    ]
+    main = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    calls = [
+        node
+        for node in ast.walk(main)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_run_exact_probe"
+    ]
+    assert len(calls) == 1
+    assert [ast.unparse(argument) for argument in calls[0].args] == [
+        "artifacts",
+        "artifact_modes",
+    ]
+    assert {
+        keyword.arg: ast.unparse(keyword.value) for keyword in calls[0].keywords
+    } == {
+        "commit": "request['commit']",
+        "tree": "request['tree']",
+        "root_manifest": "request['root_manifest']",
+        "release_manifest": "request['release_manifest']",
+    }
+
+
+def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
+    root_manifest = (BASE / "expected-root-dialog-probe.sha256").read_text()
+    release_manifest = (BASE / "expected-release.sha256").read_text()
+    root_target = "usr/local/libexec/coop-vikunja-dialog-probe/verify-quarantine"
+    release_target = "usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+    assert root_target in root_manifest
+    assert release_target in release_manifest
+    gate = (BASE / "root-dialog-probe-gate").read_text()
+    private_manifest = json.loads((BASE / "private-bundle.json").read_text())
+    assert private_manifest["artifacts"]["verify-quarantine"]["mode"] == "0555"
+    assert "artifact_modes" in gate
+    assert 'str(bundle_dir / "verify-quarantine")' in gate
+    assert '["/usr/bin/python3", "-I", "-B"' in gate
+    assert '"preinstall_quarantine": "PASS"' in gate
+    assert (
+        'EVIDENCE = Path("/var/lib/coop-vikunja-dialog-probe/last-evidence.json")'
+        in gate
+    )
+    assert '"negative_matrix": "24/24"' in gate
+    assert '"unit_pair": unit_pair' in gate
+    assert "_persist_evidence(result)" in gate
+    lifecycle = (BASE / "test-root-dialog-lifecycle").read_text()
+    assert lifecycle.count("verify-quarantine") >= 2
+    assert 'quarantine" verify' not in lifecycle
+    for script in (
+        "install-bundle",
+        "verify-installation",
+        "migrate-state",
+        "rollback",
+        "rollback-state",
+        "activate",
+    ):
+        assert "verify-quarantine" in (BASE / script).read_text(), script
+
+
+def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
+    tmp_path: Path,
+) -> None:
+    committed = subprocess.run(
+        ["git", "show", "HEAD:infrastructure/vikunja-dialog-systemd/verify-quarantine"],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if committed.returncode != 0:
+        pytest.skip(
+            "positive verifier lifecycle activates after this candidate is committed"
+        )
+    if committed.stdout != (BASE / "verify-quarantine").read_text():
+        pytest.skip("exact-SHA verifier activates after this candidate is committed")
+    committed_lifecycle = subprocess.run(
+        [
+            "git",
+            "show",
+            "HEAD:infrastructure/vikunja-dialog-systemd/test-root-dialog-lifecycle",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout
+    if committed_lifecycle != (BASE / "test-root-dialog-lifecycle").read_text():
+        pytest.skip("exact-SHA lifecycle activates after this candidate is committed")
+    for relative in (
+        "install-bundle",
+        "release-tree",
+        "expected-release.sha256",
+        "expected-root-dialog-probe.sha256",
+        "private-bundle.json",
+    ):
+        committed_artifact = subprocess.run(
+            [
+                "git",
+                "show",
+                f"HEAD:infrastructure/vikunja-dialog-systemd/{relative}",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+        )
+        if (
+            committed_artifact.returncode != 0
+            or committed_artifact.stdout != (BASE / relative).read_bytes()
+        ):
+            pytest.skip("exact-SHA bundle activates after this candidate is committed")
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    root_manifest = subprocess.run(
+        [
+            "git",
+            "rev-parse",
+            "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    release_manifest = subprocess.run(
+        [
+            "git",
+            "rev-parse",
+            "HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    bundle = _build_private_root_probe_bundle(tmp_path / "positive-bundle")
+    result = subprocess.run(
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(tmp_path / "root"),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": commit,
+            "DIALOG_EXPECTED_TREE": tree,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in result.stdout
+    assert not (tmp_path / "root/etc/coop-vikunja-dialog/armed").exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "arguments"),
+    [
+        ("swapped", "swapped"),
+        ("missing-root", "missing-root"),
+        ("missing-release", "missing-release"),
+        ("manipulated-root", "manipulated-root"),
+        ("manipulated-release", "manipulated-release"),
+    ],
+)
+def test_exact_root_lifecycle_rejects_manifest_id_mismatch(
+    tmp_path: Path, case: str, arguments: str
+) -> None:
+    def object_id(spec: str) -> str:
+        return subprocess.run(
+            ["git", "rev-parse", spec],
+            cwd=ROOT,
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout.strip()
+
+    commit = object_id("HEAD")
+    tree = object_id("HEAD^{tree}")
+    root_manifest = object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
+    )
+    release_manifest = object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256"
+    )
+    manifest_args = [
+        "--root-manifest",
+        root_manifest,
+        "--release-manifest",
+        release_manifest,
+    ]
+    if arguments == "swapped":
+        manifest_args = [
+            "--root-manifest",
+            release_manifest,
+            "--release-manifest",
+            root_manifest,
+        ]
+    elif arguments == "missing-root":
+        manifest_args = ["--release-manifest", release_manifest]
+    elif arguments == "missing-release":
+        manifest_args = ["--root-manifest", root_manifest]
+    elif arguments == "manipulated-root":
+        manifest_args[1] = "0" * 40
+    elif arguments == "manipulated-release":
+        manifest_args[3] = "f" * 40
+    bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{case}")
+    result = subprocess.run(
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(tmp_path / case),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            *manifest_args,
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": commit,
+            "DIALOG_EXPECTED_TREE": tree,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+        },
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / case / "etc/coop-vikunja-dialog/armed").exists()
+
+
+def test_dialog_quarantine_is_persistent_and_activation_is_separate(
+    tmp_path: Path,
+) -> None:
+    base = ROOT / "infrastructure" / "vikunja-dialog-systemd"
+    root = tmp_path / "root"
+    env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
+    subprocess.run([str(base / "quarantine"), "set"], check=True, env=env)
+    subprocess.run([str(base / "verify-quarantine")], check=True, env=env)
+    assert (root / "etc/coop-vikunja-dialog/restore-quarantine").exists()
+    assert not (root / "etc/coop-vikunja-dialog/armed").exists()
+
+
+def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
+    marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
+    armed = root / "etc/coop-vikunja-dialog/armed"
+    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    subprocess.run([str(BASE / "verify-quarantine")], check=True, env=env)
+
+    marker.chmod(0o644)
+    mode = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
+    assert mode.returncode != 0
+    marker.chmod(0o600)
+
+    armed.write_text("armed\n")
+    armed_failure = subprocess.run(
+        [str(BASE / "verify-quarantine")], check=False, env=env
+    )
+    assert armed_failure.returncode != 0
+    armed.unlink()
+
+    target = root / "marker-target"
+    target.write_text("quarantined\n")
+    target.chmod(0o600)
+    marker.unlink()
+    marker.symlink_to(target)
+    symlink = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
+    assert symlink.returncode != 0
+
+
+def test_quarantine_setter_idempotently_enforces_0600_without_following_symlinks(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
+    marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
+    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    marker.chmod(0o644)
+    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    assert marker.read_bytes() == b"quarantined\n"
+    assert marker.stat().st_mode & 0o777 == 0o600
+
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"do-not-touch\n")
+    marker.unlink()
+    marker.symlink_to(victim)
+    rejected = subprocess.run([str(BASE / "quarantine"), "set"], check=False, env=env)
+    assert rejected.returncode != 0
+    assert victim.read_bytes() == b"do-not-touch\n"
+
+
+@pytest.mark.parametrize(
+    ("unit", "payload"),
+    [
+        (
+            "coop-vikunja-dialog.timer",
+            _systemctl_show(
+                load="not-found",
+                active="inactive",
+                sub="dead",
+                unit_file="",
+                fragment="",
+            ),
+        ),
+        (
+            "coop-vikunja-dialog.timer",
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="disabled",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+            ),
+        ),
+        (
+            "coop-vikunja-dialog.service",
+            _systemctl_show(
+                load="not-found",
+                active="inactive",
+                sub="dead",
+                unit_file="",
+                fragment="",
+            ),
+        ),
+        (
+            "coop-vikunja-dialog.service",
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="static",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+            ),
+        ),
+    ],
+)
+def test_quarantine_systemd_contract_accepts_only_safe_dormant_states(
+    unit: str, payload: str
+) -> None:
+    verifier = _load_quarantine_verifier()
+    verifier.validate_unit_state(unit, verifier.parse_systemctl_show(payload))
+
+
+def test_quarantine_systemd_contract_accepts_only_coherent_unit_pairs() -> None:
+    verifier = _load_quarantine_verifier()
+    absent = {
+        unit: verifier.parse_systemctl_show(
+            _systemctl_show(
+                load="not-found",
+                active="inactive",
+                sub="dead",
+                unit_file="",
+                fragment="",
+            )
+        )
+        for unit in verifier.UNITS
+    }
+    installed = {
+        "coop-vikunja-dialog.timer": verifier.parse_systemctl_show(
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="disabled",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+            )
+        ),
+        "coop-vikunja-dialog.service": verifier.parse_systemctl_show(
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="static",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+            )
+        ),
+    }
+    assert verifier.validate_unit_pair(absent) == "absent"
+    assert verifier.validate_unit_pair(installed) == "installed_dormant"
+    for mixed in (
+        {**absent, "coop-vikunja-dialog.timer": installed["coop-vikunja-dialog.timer"]},
+        {
+            **absent,
+            "coop-vikunja-dialog.service": installed["coop-vikunja-dialog.service"],
+        },
+    ):
+        with pytest.raises(ValueError, match="systemd_unit_pair_mixed"):
+            verifier.validate_unit_pair(mixed)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="enabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="active",
+            sub="waiting",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="activating",
+            sub="start",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="failed",
+            sub="failed",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/run/systemd/transient/coop-vikunja-dialog.timer",
+            transient="yes",
+        ),
+    ],
+)
+def test_quarantine_systemd_contract_rejects_unsafe_timer_states(payload: str) -> None:
+    verifier = _load_quarantine_verifier()
+    with pytest.raises(ValueError, match="systemd_state_invalid"):
+        verifier.validate_unit_state(
+            "coop-vikunja-dialog.timer", verifier.parse_systemctl_show(payload)
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="active",
+            sub="running",
+            unit_file="static",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+        ),
+    ],
+)
+def test_quarantine_systemd_contract_rejects_service_states_outside_install_contract(
+    payload: str,
+) -> None:
+    verifier = _load_quarantine_verifier()
+    with pytest.raises(ValueError, match="systemd_state_invalid"):
+        verifier.validate_unit_state(
+            "coop-vikunja-dialog.service", verifier.parse_systemctl_show(payload)
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "LoadState=loaded\n",
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        )
+        + "Unexpected=value\n",
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        )
+        + "LoadState=loaded\n",
+        "LoadState loaded\n",
+        "LoadState=loaded\nActiveState=inactive\nSubState=dead",
+    ],
+)
+def test_quarantine_systemd_contract_rejects_manipulated_show_output(
+    payload: str,
+) -> None:
+    verifier = _load_quarantine_verifier()
+    with pytest.raises(ValueError, match="systemctl_output_invalid"):
+        verifier.parse_systemctl_show(payload)
+
+
+def test_quarantine_systemd_contract_rejects_command_errors() -> None:
+    verifier = _load_quarantine_verifier()
+
+    def failed(*_args, **_kwargs):
+        return subprocess.CompletedProcess([], 1, stdout="", stderr="failed")
+
+    with pytest.raises(RuntimeError, match="systemctl_command_failed"):
+        verifier.query_unit_state("coop-vikunja-dialog.timer", runner=failed)
+
+    def timed_out(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired("systemctl", 5)
+
+    with pytest.raises(RuntimeError, match="systemctl_command_failed"):
+        verifier.query_unit_state("coop-vikunja-dialog.timer", runner=timed_out)

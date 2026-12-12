@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+hermetic_python() {
+  env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -I -B "$@"
+}
+if [ "$#" -ne 10 ] || [ "$1" != "--install-root" ] || [ "$3" != "--commit" ] \
+  || [ "$5" != "--tree" ] || [ "$7" != "--root-manifest" ] \
+  || [ "$9" != "--release-manifest" ]; then
+  echo "usage: test-root-dialog-lifecycle --install-root ROOT --commit SHA --tree TREE --root-manifest BLOB --release-manifest BLOB" >&2
+  exit 2
+fi
+root=$2
+sha=$4
+tree=$6
+root_manifest=$8
+release_manifest=${10}
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+for identity in "$sha" "$tree" "$root_manifest" "$release_manifest"; do
+  case "$identity" in (*[!0-9a-f]*|'') exit 2;; esac
+  test ${#identity} -eq 40
+done
+test "${DIALOG_EXPECTED_COMMIT:-}" = "$sha"
+test "${DIALOG_EXPECTED_TREE:-}" = "$tree"
+test "${DIALOG_EXPECTED_ROOT_MANIFEST:-}" = "$root_manifest"
+test "${DIALOG_EXPECTED_RELEASE_MANIFEST:-}" = "$release_manifest"
+verify_bundle() { hermetic_python "$here/verify-private-bundle" "$here" >/dev/null; }
+verify_bundle
+hermetic_python - "$here/expected-release.sha256" "$release_manifest" <<'PY'
+import hashlib, pathlib, sys
+payload=pathlib.Path(sys.argv[1]).read_bytes()
+actual=hashlib.sha1(b"blob " + str(len(payload)).encode() + b"\0" + payload).hexdigest()
+assert actual == sys.argv[2]
+PY
+verify_bundle
+"$here/install-bundle" "$root" "$sha"
+verify_bundle
+base="$root/etc/coop-vikunja-dialog"
+: > "$base/runtime.env"
+printf '{}\n' > "$base/bindings.json"
+printf '{}\n' > "$base/gmail-authorized-user.json"
+chmod 0600 "$base/runtime.env" "$base/bindings.json" "$base/gmail-authorized-user.json"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-installation"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+test ! -e "$base/armed"
+test -f "$base/restore-quarantine"
+state="$root/var/lib/coop-vikunja-dialog/bridge.db"
+hermetic_python - "$state" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE preserved(value TEXT NOT NULL)")
+    db.execute("INSERT INTO preserved VALUES ('root-lifecycle')")
+    db.execute("PRAGMA user_version=4")
+PY
+chmod 0644 "$base/restore-quarantine"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/migrate-state" >/dev/null
+verify_bundle
+test "$(stat -c '%a' "$base/restore-quarantine")" = 600
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+hermetic_python - "$state" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA user_version").fetchone() == (8,)
+    assert db.execute("SELECT value FROM preserved").fetchone() == ("root-lifecycle",)
+PY
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/rollback-state" >/dev/null
+verify_bundle
+hermetic_python - "$state" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA user_version").fetchone() == (4,)
+    assert db.execute("SELECT value FROM preserved").fetchone() == ("root-lifecycle",)
+    assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {"preserved"}
+PY
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+verify_bundle
+test ! -e "$base/armed"
+printf '%s\n' DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS
