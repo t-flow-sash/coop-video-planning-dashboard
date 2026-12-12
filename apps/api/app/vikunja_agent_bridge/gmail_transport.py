@@ -257,27 +257,44 @@ class HttpGmailTransport:
         candidates: list[str] = [message_id] if message_id else []
         if not candidates:
             query = f"in:sent {draft_id} {approval_id}"
-            status, listing = self._http.request(
-                "GET",
-                f"{GMAIL_API}/messages?q={urllib_quote(query)}",
-                headers=self._auth_headers(),
-            )
-            if status != 200:
-                return None
-            rows = listing.get("messages")
-            if not isinstance(rows, list):
-                return None
-            candidates = [
-                str(row["id"])
-                for row in rows
-                if isinstance(row, dict) and isinstance(row.get("id"), str)
-            ]
+            page_token: str | None = None
+            seen_tokens: set[str] = set()
+            for _page in range(100):
+                url = f"{GMAIL_API}/messages?q={urllib_quote(query)}"
+                if page_token is not None:
+                    url += f"&pageToken={urllib_quote(page_token)}"
+                status, listing = self._http.request(
+                    "GET",
+                    url,
+                    headers=self._auth_headers(),
+                )
+                if status != 200:
+                    return None
+                rows = listing.get("messages", [])
+                if not isinstance(rows, list):
+                    raise GmailSendError("gmail_sent_search_invalid")
+                candidates.extend(
+                    str(row["id"])
+                    for row in rows
+                    if isinstance(row, dict) and isinstance(row.get("id"), str)
+                )
+                next_token = listing.get("nextPageToken")
+                if next_token is None:
+                    break
+                if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+                    raise GmailSendError("gmail_sent_search_invalid")
+                seen_tokens.add(next_token)
+                page_token = next_token
+            else:
+                raise GmailSendError("gmail_sent_search_incomplete")
         matches = [
             candidate
-            for candidate in candidates
+            for candidate in dict.fromkeys(candidates)
             if self._matches(candidate, thread_id, recipient, subject, body, draft_id, approval_id)
         ]
-        if len(matches) != 1:
+        if len(matches) > 1:
+            raise GmailSendError("REVIEW")
+        if not matches:
             return None
         proof = self.readback(matches[0])
         return proof if proof.verified and proof.thread_id == thread_id else None

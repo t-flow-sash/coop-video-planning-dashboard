@@ -12,6 +12,11 @@ from pathlib import Path
 _APPROVE = re.compile(
     r"\b(passt|freigegeben|schick raus|senden|send|approve|approved|go ahead)\b", re.I
 )
+_SEND_NEGATED = re.compile(
+    r"\b(?:nicht|noch nicht|erst einmal nicht|do not|don't|not yet)\b.{0,32}"
+    r"\b(?:senden|send|schicken|approve)\b",
+    re.I,
+)
 _DUE = re.compile(r"\b(due date|faellig|fällig|termin)\b", re.I)
 _DUE_VALUE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
 _DRAFT = re.compile(r"\b(entwurf|draft|rewrite|formulier)\b", re.I)
@@ -115,10 +120,19 @@ class DraftStore:
         return Draft(**dict(row))
 
     def bind(self, draft_id: str, *, recipient: str, thread_id: str, inbound_id: str) -> None:
+        desired = (recipient, thread_id, inbound_id)
         with self._connect() as connection:
+            existing = connection.execute(
+                "SELECT recipient, thread_id, inbound_id FROM draft_binding WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if existing is not None:
+                if tuple(str(value) for value in existing) != desired:
+                    raise ValueError("draft_binding_conflict")
+                return
             connection.execute(
                 """
-                INSERT OR REPLACE INTO draft_binding(draft_id, recipient, thread_id, inbound_id)
+                INSERT INTO draft_binding(draft_id, recipient, thread_id, inbound_id)
                 VALUES (?, ?, ?, ?)
                 """,
                 (draft_id, recipient, thread_id, inbound_id),
@@ -153,6 +167,11 @@ def interpret(
     video_kind: str = "unknown",
     linked_video_due: str | None = None,
 ) -> IntentDecision:
+    # Draft/revision requests and explicit negations outrank bare send tokens.
+    if _SEND_NEGATED.search(text):
+        return IntentDecision("review", False, "send_negated")
+    if _DRAFT.search(text):
+        return IntentDecision("draft", True, "draft_requested")
     if _APPROVE.search(text):
         if muted:
             return IntentDecision("approve_send", False, "muted")
@@ -173,8 +192,6 @@ def interpret(
         return IntentDecision("dedicated_video", True, "dedicated")
     if _INTEGRATION.search(text):
         return IntentDecision("integration_link", linked_video_due is not None, "integration")
-    if _DRAFT.search(text):
-        return IntentDecision("draft", True, "draft_requested")
     if _BUCKET.search(text):
         return IntentDecision("move_bucket", True, "bucket_requested")
     return IntentDecision("review", False, "ambiguous")

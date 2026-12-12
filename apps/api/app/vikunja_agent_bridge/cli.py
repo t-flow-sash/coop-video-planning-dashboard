@@ -88,14 +88,31 @@ class LiveVikunja:
         return comment_id
 
     def is_muted(self, task_id: int) -> bool:
-        task = self._get(f"/tasks/{task_id}")
-        labels = task.get("labels")
-        if not isinstance(labels, list):
-            return False
-        return any(
-            isinstance(label, dict) and str(label.get("title", "")).lower() == "mute"
-            for label in labels
-        )
+        pending = [task_id]
+        visited: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                raise ValueError("task_relation_cycle")
+            visited.add(current)
+            task = self._get(f"/tasks/{current}")
+            labels = task.get("labels")
+            if not isinstance(labels, list) or not all(isinstance(label, dict) for label in labels):
+                raise ValueError("labels_unavailable")
+            if any(str(label.get("title", "")).casefold() == "mute" for label in labels):
+                return True
+            relations = task.get("related_tasks")
+            if not isinstance(relations, dict):
+                raise ValueError("relations_unavailable")
+            parents = relations.get("parenttask", [])
+            if not isinstance(parents, list):
+                raise ValueError("relations_unavailable")
+            for parent in parents:
+                parent_id = parent.get("id") if isinstance(parent, dict) else None
+                if not isinstance(parent_id, int) or parent_id <= 0:
+                    raise ValueError("relations_unavailable")
+                pending.append(parent_id)
+        return False
 
     def latest_inbound(self, task_id: int) -> str:
         assert self.client is not None

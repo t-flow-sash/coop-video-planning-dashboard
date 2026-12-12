@@ -26,6 +26,17 @@ def test_new_human_comment_supersedes_the_current_draft(tmp_path) -> None:
     assert store.current(28).draft_id == second.draft_id
 
 
+def test_draft_binding_is_immutable(tmp_path) -> None:
+    store = DraftStore(tmp_path / "drafts.db")
+    draft = store.save(task_id=28, source_comment_id=11, actor_id=1, language="de", body="Entwurf")
+    store.bind(draft.draft_id, recipient="a@example.invalid", thread_id="t1", inbound_id="m1")
+
+    with pytest.raises(ValueError, match="draft_binding_conflict"):
+        store.bind(draft.draft_id, recipient="b@example.invalid", thread_id="t2", inbound_id="m2")
+
+    assert store.binding(draft.draft_id) == ("a@example.invalid", "t1", "m1")
+
+
 def test_approval_binds_only_the_current_draft() -> None:
     decision = interpret(
         "passt, schick raus", current_draft=True, muted=False, inbound_changed=False
@@ -56,3 +67,18 @@ def test_integration_without_linked_video_blocks_partner_draft() -> None:
     assert decision.intent == "set_due_date"
     assert decision.executable is False
     assert decision.reason == "integration_video_missing"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Bitte nicht senden.",
+        "Send mir bitte erst einen Entwurf.",
+        "Noch nicht schicken, ich korrigiere den Text.",
+        "Do not send this yet.",
+    ],
+)
+def test_negated_or_draft_only_send_language_never_approves(text: str) -> None:
+    decision = interpret(text, current_draft=True, muted=False, inbound_changed=False)
+
+    assert decision.intent != "approve_send" or decision.executable is False

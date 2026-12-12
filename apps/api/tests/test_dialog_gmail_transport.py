@@ -176,6 +176,61 @@ def test_lost_ack_reconciles_exact_sent_message(tmp_path, monkeypatch) -> None:
     assert found.verified is True
 
 
+def test_reconcile_paginates_sent_search(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+
+    class PagedHttp(FakeHttp):
+        def request(self, method, url, *, headers=None, body=None):
+            self.calls.append((method, url, body))
+            if method == "POST" and "/token" in url:
+                return 200, {"access_token": "access-1"}
+            if method == "GET" and "/messages?q=" in url and "pageToken=next" not in url:
+                return 200, {"messages": [], "nextPageToken": "next"}
+            if method == "GET" and "pageToken=next" in url:
+                return 200, {"messages": [{"id": "msg-9"}]}
+            if method == "GET" and "/messages/msg-9" in url:
+                return 200, _sent("msg-9")
+            return super().request(method, url, headers=headers, body=body)
+
+    transport = HttpGmailTransport(http=PagedHttp({}))
+
+    found = transport.reconcile(
+        thread_id="thread-1",
+        recipient="partner@example.test",
+        subject="Re: Kooperation",
+        body="Hallo",
+        draft_id="draft-1",
+        approval_id="approval-1",
+    )
+
+    assert found is not None and found.message_id == "msg-9"
+
+
+def test_multiple_exact_sent_matches_require_review(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
+    http = FakeHttp(
+        {
+            ("POST", "/token"): (200, {"access_token": "access-1"}),
+            ("GET", "/messages?q="): (
+                200,
+                {"messages": [{"id": "msg-8"}, {"id": "msg-9"}]},
+            ),
+            ("GET", "/messages/msg-8"): (200, _sent("msg-8")),
+            ("GET", "/messages/msg-9"): (200, _sent("msg-9")),
+        }
+    )
+
+    with pytest.raises(GmailSendError, match="REVIEW"):
+        HttpGmailTransport(http=http).reconcile(
+            thread_id="thread-1",
+            recipient="partner@example.test",
+            subject="Re: Kooperation",
+            body="Hallo",
+            draft_id="draft-1",
+            approval_id="approval-1",
+        )
+
+
 def test_wrong_recipient_is_not_a_delivery(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("GMAIL_AUTHORIZED_USER_PATH", _token(tmp_path))
     http = FakeHttp(

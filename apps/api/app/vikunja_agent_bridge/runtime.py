@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from app.vikunja_agent_bridge.actions import DueAction, TaskClient, apply_due
+from app.vikunja_agent_bridge.actions import DueAction, TaskClient
+from app.vikunja_agent_bridge.actions import apply_due as execute_due_action
 from app.vikunja_agent_bridge.finalizer import PartnerSend, finalize_partner_send
 from app.vikunja_agent_bridge.intents import DraftStore, interpret
 
@@ -224,6 +225,10 @@ class DialogRuntime:
                 if status.get("status") != "completed" or not isinstance(status.get("output"), str):
                     continue
                 if self._muted(int(row["task_id"])):
+                    connection.execute(
+                        "UPDATE dialog_run SET delivered = 1 WHERE admission_key = ?",
+                        (row["admission_key"],),
+                    )
                     continue
                 marker = f"dialog-response:{row['admission_key'][:16]}"
                 already = any(
@@ -276,7 +281,7 @@ class DialogRuntime:
             if hasattr(self.vikunja, "move_bucket"):
                 self.vikunja.move_bucket(comment.task_id, 13)
             return True
-        if decision.intent == "set_due_date" and self.tasks is not None:
+        if decision.intent == "set_due_date" and decision.executable and self.tasks is not None:
             lowered = comment.text.lower()
             if "paket" in lowered and "master" in lowered:
                 kind = "package_master"
@@ -292,7 +297,7 @@ class DialogRuntime:
             if not title:
                 return True
             try:
-                apply_due(
+                execute_due_action(
                     cast(TaskClient, self.tasks),
                     DueAction(
                         comment.task_id,

@@ -11,6 +11,7 @@ class FakeVikunja:
     def __init__(self) -> None:
         self.comments: list[RuntimeComment] = []
         self.written: list[tuple[int, str]] = []
+        self.muted_tasks: set[int] = set()
 
     def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
         assert project_id == 3
@@ -19,6 +20,9 @@ class FakeVikunja:
     def write_comment(self, task_id: int, body: str) -> int:
         self.written.append((task_id, body))
         return 500 + len(self.written)
+
+    def is_muted(self, task_id: int) -> bool:
+        return task_id in self.muted_tasks
 
 
 class FakeHermes:
@@ -96,3 +100,19 @@ def test_bot_and_import_comments_never_start_runs(tmp_path) -> None:
     runtime.poll()
 
     assert hermes.submitted == []
+
+
+def test_muted_completed_run_is_invalidated_and_never_catches_up(tmp_path) -> None:
+    vikunja = FakeVikunja()
+    hermes = FakeHermes()
+    runtime = DialogRuntime(tmp_path / "bridge.db", vikunja, hermes, project_id=3)
+    runtime.baseline()
+    vikunja.comments.append(RuntimeComment(3, 28, 14, 1, "Wie ist der Stand?", False))
+    runtime.poll()
+
+    vikunja.muted_tasks.add(28)
+    runtime.deliver()
+    vikunja.muted_tasks.clear()
+    runtime.deliver()
+
+    assert vikunja.written == []
