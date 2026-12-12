@@ -22,6 +22,23 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
+def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
+    result: list[tuple[str, str, int]] = []
+    if not root.exists():
+        return ()
+    for path in sorted((root, *root.rglob("*"))):
+        relative = "." if path == root else path.relative_to(root).as_posix()
+        metadata = path.lstat()
+        if path.is_symlink():
+            value = f"symlink:{os.readlink(path)}"
+        elif path.is_dir():
+            value = "directory"
+        else:
+            value = hashlib.sha256(path.read_bytes()).hexdigest()
+        result.append((relative, value, stat.S_IMODE(metadata.st_mode)))
+    return tuple(result)
+
+
 @pytest.mark.parametrize(
     "fault",
     (
@@ -57,6 +74,18 @@ def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
         cwd=ROOT,
         check=True,
     )
+    old_release = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+    old_runtime = old_release / "apps/api/app/old_runtime.py"
+    old_runtime.parent.mkdir(parents=True)
+    old_runtime.write_text("old-runtime\n")
+    old_runtime.chmod(0o444)
+    for directory in sorted(
+        (old_release, *(path for path in old_release.rglob("*") if path.is_dir())),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        directory.chmod(0o555)
+    before = _tree_mode_hash_snapshot(root)
     result = subprocess.run(
         [str(bundle / "install-bundle"), str(root), sha],
         cwd=ROOT,
@@ -66,12 +95,121 @@ def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
         env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
     )
     assert result.returncode == 97
-    assert unit.read_text() == "old-unit\n"
-    assert secret.read_text() == "old-secret\n"
-    assert secret.stat().st_mode & 0o777 == 0o600
-    assert not (root / "usr/local/libexec/coop-vikunja-dialog").exists()
-    assert not (root / "usr/local/share/doc/coop-vikunja-dialog").exists()
-    assert not (root / f"opt/coop-vikunja-dialog/releases/{sha}").exists()
+    assert _tree_mode_hash_snapshot(root) == before
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-backup-*"))
+
+
+@pytest.mark.parametrize(
+    "fault", ("during-copy", "during-chmod", "during-fsync", "during-publish")
+)
+def test_install_bundle_internal_interruptions_restore_immutable_target_without_residue(
+    tmp_path: Path, fault: str
+) -> None:
+    sha = "a" * 40
+    root = tmp_path / fault
+    target = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+    old_file = target / "apps/api/app/old.py"
+    old_file.parent.mkdir(parents=True)
+    old_file.write_text("old\n")
+    old_file.chmod(0o444)
+    for directory in sorted(
+        (target, *(path for path in target.rglob("*") if path.is_dir())),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        directory.chmod(0o555)
+    before = _tree_mode_hash_snapshot(root)
+    bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{fault}")
+    result = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
+    )
+    assert result.returncode == 97, result.stderr
+    assert _tree_mode_hash_snapshot(root) == before
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+
+
+def test_install_bundle_atomically_replaces_existing_immutable_release(
+    tmp_path: Path,
+) -> None:
+    sha = "c" * 40
+    root = tmp_path / "immutable-reinstall"
+    target = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+    old_file = target / "apps/api/app/old.py"
+    old_file.parent.mkdir(parents=True)
+    old_file.write_text("old\n")
+    old_file.chmod(0o444)
+    for directory in sorted(
+        (target, *(path for path in target.rglob("*") if path.is_dir())),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        directory.chmod(0o555)
+    bundle = _build_private_root_probe_bundle(tmp_path / "bundle-immutable-reinstall")
+    bundle_before = _private_bundle_snapshot(bundle)
+    completed = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert not old_file.exists()
+    assert (target / "apps/api/app/vikunja_agent_bridge/service.py").is_file()
+    for path in (target, *target.rglob("*")):
+        assert not path.is_symlink()
+        if path.is_dir():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o555
+        else:
+            assert stat.S_IMODE(path.stat().st_mode) == 0o444
+    assert _private_bundle_snapshot(bundle) == bundle_before
+    assert not list((root / "opt/coop-vikunja-dialog/releases").glob(".install-*"))
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
+
+
+@pytest.mark.parametrize(
+    "collision", ("source-symlink", "target-symlink", "target-file", "parent-symlink")
+)
+def test_install_bundle_rejects_symlink_and_type_collisions_without_writes(
+    tmp_path: Path, collision: str
+) -> None:
+    sha = "b" * 40
+    root = tmp_path / collision
+    root.mkdir()
+    bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{collision}")
+    if collision == "source-symlink":
+        bundle.chmod(0o700)
+        runtime = bundle / "runtime/apps/api/app/vikunja_agent_bridge/service.py"
+        runtime.parent.chmod(0o700)
+        runtime.chmod(0o644)
+        runtime.unlink()
+        runtime.symlink_to(bundle / "README.md")
+    else:
+        target = root / f"opt/coop-vikunja-dialog/releases/{sha}"
+        if collision == "parent-symlink":
+            outside = tmp_path / "outside-release-parent"
+            outside.mkdir()
+            (root / "opt").symlink_to(outside, target_is_directory=True)
+        else:
+            target.parent.mkdir(parents=True)
+            if collision == "target-symlink":
+                target.symlink_to(root / "outside")
+            else:
+                target.write_text("collision\n")
+    before = _tree_mode_hash_snapshot(root)
+    result = subprocess.run(
+        [str(bundle / "install-bundle"), str(root), sha],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert _tree_mode_hash_snapshot(root) == before
+    assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
 
 
 def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
@@ -263,6 +401,7 @@ def test_dialog_release_and_root_manifests_are_current(tmp_path: Path) -> None:
     root_manifest = (base / "expected-root-dialog-probe.sha256").read_text()
     assert "usr/local/libexec/coop-vikunja-dialog-probe/gate" in root_manifest
     assert "usr/local/libexec/coop-vikunja-dialog-probe/install-bundle" in root_manifest
+    assert "usr/local/libexec/coop-vikunja-dialog-probe/release-tree" in root_manifest
     gate = (base / "root-dialog-probe-gate").read_text()
     assert 'ARTIFACT_MODES = {"private-bundle.json": 0o444}' in gate
     assert "_artifact_modes(private_manifest)" in gate
@@ -667,6 +806,28 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
     ).stdout
     if committed_lifecycle != (BASE / "test-root-dialog-lifecycle").read_text():
         pytest.skip("exact-SHA lifecycle activates after this candidate is committed")
+    for relative in (
+        "install-bundle",
+        "release-tree",
+        "expected-release.sha256",
+        "expected-root-dialog-probe.sha256",
+        "private-bundle.json",
+    ):
+        committed_artifact = subprocess.run(
+            [
+                "git",
+                "show",
+                f"HEAD:infrastructure/vikunja-dialog-systemd/{relative}",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+        )
+        if (
+            committed_artifact.returncode != 0
+            or committed_artifact.stdout != (BASE / relative).read_bytes()
+        ):
+            pytest.skip("exact-SHA bundle activates after this candidate is committed")
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=ROOT,

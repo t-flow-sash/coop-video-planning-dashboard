@@ -28,6 +28,10 @@ CORE: dict[str, tuple[str, int]] = {
         "infrastructure/vikunja-dialog-systemd/verify-private-bundle",
         0o555,
     ),
+    "release-tree": (
+        "infrastructure/vikunja-dialog-systemd/release-tree",
+        0o555,
+    ),
     "activate": ("infrastructure/vikunja-dialog-systemd/activate", 0o555),
     "rollback": ("infrastructure/vikunja-dialog-systemd/rollback", 0o555),
     "migrate-state": ("infrastructure/vikunja-dialog-systemd/migrate-state", 0o555),

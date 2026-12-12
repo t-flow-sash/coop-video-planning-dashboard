@@ -172,6 +172,7 @@ jobs:
               "infrastructure/vikunja-dialog-systemd/verify-quarantine",
               "infrastructure/vikunja-dialog-systemd/verify-private-bundle",
               "infrastructure/vikunja-dialog-systemd/test-negative-dialog-matrix",
+              "infrastructure/vikunja-dialog-systemd/release-tree",
           ):
               compile(Path(source).read_bytes(), source, "exec")
           PY

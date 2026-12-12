@@ -12,10 +12,27 @@ case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
 test ${#sha} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 hermetic_python "$src/verify-private-bundle" "$src" >/dev/null
+release_parent="$root/opt/coop-vikunja-dialog/releases"
+release_target="$release_parent/$sha"
+for component in "$root" "$root/opt" "$root/opt/coop-vikunja-dialog" "$release_parent"; do
+  if [ -L "$component" ] || { [ -e "$component" ] && [ ! -d "$component" ]; }; then
+    echo release_parent_collision >&2
+    exit 1
+  fi
+done
+if [ -L "$release_target" ] || { [ -e "$release_target" ] && [ ! -d "$release_target" ]; }; then
+  echo release_target_collision >&2
+  exit 1
+fi
+if [ -d "$release_target" ]; then
+  publish_kind=exchange
+  hermetic_python "$src/release-tree" validate-existing "$release_target"
+else
+  publish_kind=create
+fi
 state_root="$root/var/lib/coop-vikunja-dialog"
-stage="$state_root/.install-$sha-$$"
+stage="$release_parent/.install-$sha-$$"
 backup="$state_root/.install-backup-$$"
-release="opt/coop-vikunja-dialog/releases/$sha"
 controlled="
 etc/systemd/system/coop-vikunja-dialog.service
 etc/systemd/system/coop-vikunja-dialog.timer
@@ -23,7 +40,6 @@ etc/coop-vikunja-dialog
 usr/local/libexec/coop-vikunja-dialog
 usr/local/share/coop-vikunja-dialog
 usr/local/share/doc/coop-vikunja-dialog
-$release
 "
 parents="
 etc/systemd/system
@@ -40,18 +56,33 @@ var/lib/coop-vikunja-dialog
 var/lib
 var
 "
-cleanup() { rm -rf -- "$stage" "$backup"; }
+publish_attempted=0
+cleanup_stage() {
+  if [ -e "$stage" ] || [ -L "$stage" ]; then
+    hermetic_python "$src/release-tree" remove-staging "$stage"
+  fi
+}
+cleanup() {
+  cleanup_stage
+  rm -rf -- "$backup"
+}
 rollback() {
   status=$?
   trap - EXIT HUP INT TERM
   if [ "$status" -ne 0 ] && [ -d "$backup" ]; then
+    if [ "$publish_attempted" -eq 1 ]; then
+      hermetic_python "$src/release-tree" rollback-publish \
+        "$stage" "$release_target" "$publish_kind" || status=1
+    else
+      cleanup_stage || status=1
+    fi
     printf '%s' "$controlled" | while IFS= read -r path; do
       [ -n "$path" ] && rm -rf -- "$root/${path:?}"
     done
     if [ -f "$backup/existing.tar" ]; then
       (cd "$root" && tar -xf "$backup/existing.tar")
     fi
-    cleanup
+    rm -rf -- "$backup"
     printf '%s' "$parents" | while IFS= read -r path; do
       [ -n "$path" ] && rmdir "$root/$path" 2>/dev/null || true
     done
@@ -61,7 +92,8 @@ rollback() {
 }
 failpoint() { [ "${DIALOG_INSTALL_FAIL_AT:-}" != "$1" ] || { echo "fault injection: $1" >&2; exit 97; }; }
 trap rollback EXIT HUP INT TERM
-install -d -m 0700 "$state_root" "$stage/apps/api/app" "$backup"
+install -d -m 0700 "$state_root" "$backup"
+install -d -m 0755 "$release_parent"
 existing=
 while IFS= read -r path; do
   [ -n "$path" ] || continue
@@ -74,23 +106,13 @@ if [ -n "$existing" ]; then
   (cd "$root" && tar -cf "$backup/existing.tar" $existing)
 fi
 failpoint after-backup
-cp -R -- "$src/runtime/apps/api/app/." "$stage/apps/api/app/"
-hermetic_python - "$stage/apps/api" <<'PY'
-import hashlib, pathlib, sys
-root=pathlib.Path(sys.argv[1])
-lines=[]
-for path in sorted(p for p in root.rglob('*') if p.is_file()):
-    lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root)}\n")
-(root/'runtime.sha256').write_text(''.join(lines), encoding='utf-8')
-PY
+hermetic_python "$src/release-tree" stage "$src" "$stage"
+publish_attempted=1
+hermetic_python "$src/release-tree" publish "$stage" "$release_target" "$publish_kind"
+failpoint after-release
 install -d -m 0755 "$root/etc/systemd/system" "$root/etc/coop-vikunja-dialog" \
   "$root/usr/local/libexec/coop-vikunja-dialog" "$root/usr/local/share/coop-vikunja-dialog" \
-  "$root/usr/local/share/doc/coop-vikunja-dialog" "$root/opt/coop-vikunja-dialog/releases"
-rm -rf -- "$root/$release.new"
-mv "$stage" "$root/$release.new"
-rm -rf -- "$root/${release:?}"
-mv "$root/$release.new" "$root/$release"
-failpoint after-release
+  "$root/usr/local/share/doc/coop-vikunja-dialog"
 install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
 install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
 failpoint after-units
@@ -112,4 +134,4 @@ DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-
 failpoint after-verification
 trap - EXIT HUP INT TERM
 cleanup
-echo "installed dormant $sha"
+printf 'installed dormant %s\n' "$sha"

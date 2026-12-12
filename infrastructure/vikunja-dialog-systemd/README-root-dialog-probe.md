@@ -30,7 +30,7 @@ Jede Python-Ausführung in Gate, Bundle-Verifikation, Negativmatrix, Installer u
 
 Unter `/usr/local/libexec/coop-vikunja-dialog-probe/` werden root:root, nicht symlinkbar und mit den im Gate festgelegten Modi installiert:
 
-- `gate` (`root-dialog-probe-gate`), Installer, Runner, mutierender Quarantäne-Setter, eigenständiger read-only `verify-quarantine`, Installations-, Activation-, Rollback- und Migrationshelfer: `0555`;
+- `gate` (`root-dialog-probe-gate`), Installer, descriptor-sicherer `release-tree`-Staging-/Publish-Helfer, Runner, mutierender Quarantäne-Setter, eigenständiger read-only `verify-quarantine`, Installations-, Activation-, Rollback- und Migrationshelfer: `0555`;
 - Lifecycle und Negativmatrix: `0555`;
 - Unit, Timer, `expected-release.sha256`, `private-bundle.json`, `README.md`, `BEDIENUNG.md`, `ROOT-README.md` und alle Runtime-Sources unter `runtime/apps/api/app/`: `0444`.
 - `verify-private-bundle`: `0555`; es prüft die komplette private Baumstruktur vor jedem Installations-Write.
@@ -52,6 +52,7 @@ Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root
   "artifacts": {
     "gate": "<sha256>",
     "install-bundle": "<sha256>",
+    "release-tree": "<sha256>",
     "run": "<sha256>",
     "quarantine": "<sha256>",
     "verify-quarantine": "<sha256>",
