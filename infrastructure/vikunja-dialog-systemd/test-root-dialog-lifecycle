@@ -12,10 +12,21 @@ tree=$6
 root_manifest=$8
 release_manifest=${10}
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-repo=${DIALOG_REPOSITORY:-$(CDPATH='' cd -- "$here/../.." && pwd)}
-test "$(git -C "$repo" rev-parse "$sha^{tree}")" = "$tree"
-test "$(git -C "$repo" rev-parse "$sha:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256")" = "$root_manifest"
-test "$(git -C "$repo" rev-parse "$sha:infrastructure/vikunja-dialog-systemd/expected-release.sha256")" = "$release_manifest"
+for identity in "$sha" "$tree" "$root_manifest" "$release_manifest"; do
+  case "$identity" in (*[!0-9a-f]*|'') exit 2;; esac
+  test ${#identity} -eq 40
+done
+test "${DIALOG_EXPECTED_COMMIT:-}" = "$sha"
+test "${DIALOG_EXPECTED_TREE:-}" = "$tree"
+test "${DIALOG_EXPECTED_ROOT_MANIFEST:-}" = "$root_manifest"
+test "${DIALOG_EXPECTED_RELEASE_MANIFEST:-}" = "$release_manifest"
+"$here/verify-private-bundle" "$here" >/dev/null
+python3 - "$here/expected-release.sha256" "$release_manifest" <<'PY'
+import hashlib, pathlib, sys
+payload=pathlib.Path(sys.argv[1]).read_bytes()
+actual=hashlib.sha1(b"blob " + str(len(payload)).encode() + b"\0" + payload).hexdigest()
+assert actual == sys.argv[2]
+PY
 "$here/install-bundle" "$root" "$sha"
 base="$root/etc/coop-vikunja-dialog"
 : > "$base/runtime.env"

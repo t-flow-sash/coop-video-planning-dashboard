@@ -13,7 +13,16 @@ root_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expect
 release_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256')
 ```
 
-Alle vier Werte sind 40-stellige lowercase Git-Objekt-IDs. `root_manifest` bindet das Root-Probe-Manifest, `release_manifest` bindet davon getrennt das Dialog-Release-Manifest. Die IDs sind nicht austauschbar. Zusätzlich wird aus genau diesem Commit ein Git-Bundle erzeugt; dessen SHA-256 geht in die Root-Policy ein.
+Alle vier Werte sind 40-stellige lowercase Git-Objekt-IDs. `root_manifest` bindet das Root-Probe-Manifest, `release_manifest` bindet davon getrennt das Dialog-Release-Manifest. Die IDs sind nicht austauschbar. Der privilegierte Lifecycle verwendet keinen Checkout und kein Git-Bundle. Stattdessen erzeugt der Root-Owner aus genau diesem sauberen Commit das vollständige private Source-Bundle:
+
+```bash
+infrastructure/vikunja-dialog-systemd/update-release-manifest
+infrastructure/vikunja-dialog-systemd/update-root-dialog-probe-manifest
+infrastructure/vikunja-dialog-systemd/build-root-dialog-probe-bundle /root/private-dialog-bundle
+/root/private-dialog-bundle/verify-private-bundle /root/private-dialog-bundle
+```
+
+`private-bundle.json` muss dabei bytegleich mit dem committed Manifest sein. Jeder Eintrag enthält kanonischen Bundle-Namen, Repository-Quellpfad, `uid=0`, `gid=0`, Modus und SHA-256. Die Builder-Ausgabe enthält weder `.git` noch `repository.bundle`.
 
 ## Root-owned Dateien
 
@@ -21,16 +30,10 @@ Unter `/usr/local/libexec/coop-vikunja-dialog-probe/` werden root:root, nicht sy
 
 - `gate` (`root-dialog-probe-gate`), Installer, Runner, mutierender Quarantäne-Setter, eigenständiger read-only `verify-quarantine`, Installations-, Activation-, Rollback- und Migrationshelfer: `0555`;
 - Lifecycle und Negativmatrix: `0555`;
-- Unit, Timer, `expected-release.sha256`, `repository.bundle`: `0444`.
+- Unit, Timer, `expected-release.sha256`, `private-bundle.json`, `README.md`, `BEDIENUNG.md`, `ROOT-README.md` und alle Runtime-Sources unter `runtime/apps/api/app/`: `0444`.
+- `verify-private-bundle`: `0555`; es prüft die komplette private Baumstruktur vor jedem Installations-Write.
 
-Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root `0440`, installiert und mit `visudo -cf` geprüft. Sie autorisiert ausschließlich den realen CI-Account `gha-coop` für exakt `/usr/local/libexec/coop-vikunja-dialog-probe/gate`, ohne Argument-Wildcard oder weitere sudo-Kommandos. Auf dem vorgesehenen Runner muss `getent passwd gha-coop` die nicht-root UID `992` ergeben. Das Repository-Bundle wird ausschließlich aus `<commit>` erzeugt und muss den Commit enthalten:
-
-```bash
-git bundle create repository.bundle HEAD
-git bundle verify repository.bundle
-git bundle list-heads repository.bundle
-test "$(git rev-parse HEAD)" = "$commit"
-```
+Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root `0440`, installiert und mit `visudo -cf` geprüft. Sie autorisiert ausschließlich den realen CI-Account `gha-coop` für exakt `/usr/local/libexec/coop-vikunja-dialog-probe/gate`, ohne Argument-Wildcard oder weitere sudo-Kommandos. Auf dem vorgesehenen Runner muss `getent passwd gha-coop` die nicht-root UID `992` ergeben. Alle Dateien des erzeugten privaten Bundles werden unter `/usr/local/libexec/coop-vikunja-dialog-probe/` mit demselben relativen Namen, root:root und exakt dem in `private-bundle.json` angegebenen Modus installiert. Verzeichnisse dürfen keine Symlinks und keine Gruppen-/World-Schreibrechte besitzen. Anschließend müssen `verify-private-bundle /usr/local/libexec/coop-vikunja-dialog-probe` sowie `sha256sum -c expected-root-dialog-probe.sha256` aus `/` erfolgreich sein. Erst danach wird die Policy geschrieben.
 
 ## Policy
 
@@ -60,16 +63,21 @@ test "$(git rev-parse HEAD)" = "$commit"
     "coop-vikunja-dialog.service": "<sha256>",
     "coop-vikunja-dialog.timer": "<sha256>",
     "expected-release.sha256": "<sha256>",
-    "repository.bundle": "<sha256>"
+    "README.md": "<sha256>",
+    "BEDIENUNG.md": "<sha256>",
+    "ROOT-README.md": "<sha256>",
+    "verify-private-bundle": "<sha256>",
+    "private-bundle.json": "<sha256>",
+    "runtime/apps/api/app/...": "<sha256 je kanonischem Runtime-Pfad>"
   }
 }
 ```
 
-`caller_uid` ist exakt die über die Account-Datenbank rückgelesene nicht-root UID `992` von `gha-coop`. Sudoers-Accountname, Policy-UID und `SUDO_UID` müssen gemeinsam stimmen. `root_manifest` und `release_manifest` müssen jeweils dem richtigen committed Blob entsprechen; vertauschte, fehlende oder manipulierte IDs werden abgelehnt. Keine zusätzlichen Keys, Wildcards oder Pfade sind erlaubt.
+`caller_uid` ist exakt die über die Account-Datenbank rückgelesene nicht-root UID `992` von `gha-coop`. Sudoers-Accountname, Policy-UID und `SUDO_UID` müssen gemeinsam stimmen. `artifacts` enthält exakt `private-bundle.json` plus jeden darin deklarierten kanonischen Schlüssel – weder weniger noch mehr – mit dem SHA-256 der installierten Datei. `root_manifest` und `release_manifest` müssen jeweils dem richtigen committed Blob entsprechen; vertauschte, fehlende oder manipulierte IDs werden abgelehnt. Keine zusätzlichen Keys, Wildcards oder Pfade sind erlaubt.
 
 ## Evidence
 
-Das Gate liest nur vier kanonische newline-terminierte Felder (`commit`, `tree`, `root_manifest`, `release_manifest`) von stdin, attestiert Caller, Policy, Eigentümer, Modi und SHA-256 jedes Root-Artefakts einschließlich des eigenständigen Quarantäne-Verifiers und führt den attestierten argumentlosen Verifier zuerst gegen den realen Preinstall-Hostzustand aus. Erst danach klont es das root-owned Bundle in ein privates temporäres Verzeichnis und übergibt alle Identitäten mit benannten Optionen an den Lifecycle. Dort werden Root- und Release-Manifest-ID getrennt gegen den jeweils richtigen committed Blob geprüft. Das Gate führt `10/10` Parser-Negativmatrix sowie Swap-/Missing-/Manipulation-Regressionen und den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle aus. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf, normalisiert den Marker beim Migrations-Preflight idempotent auf `0600` und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
+Das Gate liest nur vier kanonische newline-terminierte Felder (`commit`, `tree`, `root_manifest`, `release_manifest`) von stdin, attestiert Caller, Policy und die exakte dynamische Artefaktmenge aus `private-bundle.json`, einschließlich Eigentümer, Elternverzeichnissen, Modi und SHA-256. Es kopiert ausschließlich diese bereits attestierten Bytes in ein root-privates temporäres Bundle, validiert dort nochmals exaktes Inventar/Symlinkfreiheit/Hashes und führt den argumentlosen Quarantäne-Verifier gegen den realen Preinstall-Hostzustand aus. Es gibt keinen Repository-Checkout. Commit, Tree und beide Manifest-IDs werden als separate, policygebundene erwartete Werte an den hermetischen Lifecycle übergeben; zusätzlich wird die Release-Manifest-Blob-ID aus den attestierten Bytes berechnet. Das Gate führt `10/10` Parser-Negativmatrix sowie Swap-/Missing-/Manipulation-Regressionen und den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle einschließlich installierter Dokumentation aus. Fehlende, zusätzliche, symlinkende oder manipulierte Doku-/Runtime-Artefakte blockieren vor der Installation. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf, normalisiert den Marker beim Migrations-Preflight idempotent auf `0600` und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
 
 ```json
 {"dormant":true,"install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"10/10","preinstall_quarantine":"PASS","rollback":"PASS"}

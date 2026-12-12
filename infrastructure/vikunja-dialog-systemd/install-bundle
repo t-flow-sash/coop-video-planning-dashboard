@@ -7,9 +7,7 @@ if [ -z "$root" ] || [ -z "$sha" ]; then echo "usage: install-bundle <root> <sha
 case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
 test ${#sha} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-repo=${DIALOG_REPOSITORY:-$(CDPATH='' cd -- "$src/../.." && pwd)}
-case "$repo" in (/*) ;; (*) echo repository_path_invalid >&2; exit 2;; esac
-git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || { echo sha_not_found >&2; exit 2; }
+"$src/verify-private-bundle" "$src" >/dev/null
 state_root="$root/var/lib/coop-vikunja-dialog"
 stage="$state_root/.install-$sha-$$"
 backup="$state_root/.install-backup-$$"
@@ -59,7 +57,7 @@ rollback() {
 }
 failpoint() { [ "${DIALOG_INSTALL_FAIL_AT:-}" != "$1" ] || { echo "fault injection: $1" >&2; exit 97; }; }
 trap rollback EXIT HUP INT TERM
-install -d -m 0700 "$state_root" "$stage/apps/api" "$backup"
+install -d -m 0700 "$state_root" "$stage/apps/api/app" "$backup"
 existing=
 while IFS= read -r path; do
   [ -n "$path" ] || continue
@@ -72,7 +70,7 @@ if [ -n "$existing" ]; then
   (cd "$root" && tar -cf "$backup/existing.tar" $existing)
 fi
 failpoint after-backup
-git -C "$repo" archive "$sha" apps/api/app | tar -x -C "$stage/apps/api" --strip-components=2
+cp -R -- "$src/runtime/apps/api/app/." "$stage/apps/api/app/"
 python3 - "$stage/apps/api" <<'PY'
 import hashlib, pathlib, sys
 root=pathlib.Path(sys.argv[1])
@@ -97,7 +95,7 @@ for helper in run quarantine verify-quarantine verify-installation activate roll
 done
 install -m 0644 "$src/expected-release.sha256" "$root/usr/local/share/coop-vikunja-dialog/expected-release.sha256"
 install -m 0644 "$src/README.md" "$root/usr/local/share/doc/coop-vikunja-dialog/README.md"
-install -m 0644 "$repo/docs/coop-manager-bedienung.md" "$root/usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md"
+install -m 0644 "$src/BEDIENUNG.md" "$root/usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md"
 failpoint after-helpers-and-docs
 printf '%s\n' "$sha" > "$root/etc/coop-vikunja-dialog/source-sha"
 chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha"

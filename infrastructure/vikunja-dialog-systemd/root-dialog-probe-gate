@@ -24,24 +24,7 @@ HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 CALLER_NAME = "gha-coop"
 CALLER_UID = 992
-ARTIFACT_MODES = {
-    "gate": 0o555,
-    "install-bundle": 0o555,
-    "run": 0o555,
-    "quarantine": 0o555,
-    "verify-quarantine": 0o555,
-    "verify-installation": 0o555,
-    "activate": 0o555,
-    "rollback": 0o555,
-    "migrate-state": 0o555,
-    "rollback-state": 0o555,
-    "test-root-dialog-lifecycle": 0o555,
-    "test-negative-dialog-matrix": 0o555,
-    "coop-vikunja-dialog.service": 0o444,
-    "coop-vikunja-dialog.timer": 0o444,
-    "expected-release.sha256": 0o444,
-    "repository.bundle": 0o444,
-}
+ARTIFACT_MODES = {"private-bundle.json": 0o444}
 
 
 def _read_stdin() -> bytes:
@@ -92,7 +75,41 @@ def _read_root_file(path: Path, mode: int, maximum: int = 16_777_216) -> bytes:
         os.close(descriptor)
 
 
-def _validate_policy(value: Any) -> dict[str, Any]:
+def _artifact_modes(raw: bytes) -> dict[str, int]:
+    value: Any = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema", "artifacts"}
+        or value.get("schema") != 1
+        or not isinstance(value.get("artifacts"), dict)
+    ):
+        raise ValueError("private_bundle_manifest_invalid")
+    modes = dict(ARTIFACT_MODES)
+    for name, item in value["artifacts"].items():
+        if (
+            not isinstance(name, str)
+            or re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", name) is None
+            or name.startswith(".")
+            or "/." in name
+            or not isinstance(item, dict)
+            or set(item) != {"source", "uid", "gid", "mode", "sha256"}
+            or item["uid"] != 0
+            or item["gid"] != 0
+            or item["mode"] not in {"0444", "0555"}
+            or not isinstance(item["sha256"], str)
+            or HEX64.fullmatch(item["sha256"]) is None
+        ):
+            raise ValueError("private_bundle_manifest_invalid")
+        modes[name] = int(item["mode"], 8)
+    required = {"README.md", "BEDIENUNG.md", "ROOT-README.md", "verify-private-bundle"}
+    if not required.issubset(modes) or not any(
+        name.startswith("runtime/apps/api/app/") for name in modes
+    ):
+        raise ValueError("private_bundle_manifest_incomplete")
+    return modes
+
+
+def _validate_policy(value: Any, artifact_modes: dict[str, int]) -> dict[str, Any]:
     expected = {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}
     if not isinstance(value, dict) or set(value) != expected or value.get("schema") != 2:
         raise ValueError("policy_invalid")
@@ -104,16 +121,29 @@ def _validate_policy(value: Any) -> dict[str, Any]:
         if not isinstance(value[key], str) or HEX40.fullmatch(value[key]) is None:
             raise ValueError("policy_invalid")
     artifacts = value["artifacts"]
-    if not isinstance(artifacts, dict) or set(artifacts) != set(ARTIFACT_MODES):
+    if not isinstance(artifacts, dict) or set(artifacts) != set(artifact_modes):
         raise ValueError("policy_invalid")
     if any(not isinstance(item, str) or HEX64.fullmatch(item) is None for item in artifacts.values()):
         raise ValueError("policy_invalid")
     return value
 
 
-def _attest_artifacts(policy: dict[str, Any]) -> dict[str, bytes]:
+def _attest_artifacts(
+    policy: dict[str, Any], artifact_modes: dict[str, int]
+) -> dict[str, bytes]:
     result: dict[str, bytes] = {}
-    for name, mode in ARTIFACT_MODES.items():
+    for name, mode in artifact_modes.items():
+        parent = BASE
+        for component in Path(name).parts[:-1]:
+            parent /= component
+            metadata = os.lstat(parent)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != 0
+                or metadata.st_gid != 0
+                or stat.S_IMODE(metadata.st_mode) & 0o022
+            ):
+                raise PermissionError(f"artifact parent invalid: {name}")
         payload = _read_root_file(BASE / name, mode)
         if hashlib.sha256(payload).hexdigest() != policy["artifacts"][name]:
             raise PermissionError(f"artifact hash mismatch: {name}")
@@ -123,6 +153,7 @@ def _attest_artifacts(policy: dict[str, Any]) -> dict[str, bytes]:
 
 def _run_exact_probe(
     artifacts: dict[str, bytes],
+    artifact_modes: dict[str, int],
     *,
     commit: str,
     tree: str,
@@ -137,15 +168,25 @@ def _run_exact_probe(
         bundle_dir.mkdir(mode=0o700)
         for name, payload in artifacts.items():
             target = bundle_dir / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             target.write_bytes(payload)
-            target.chmod(ARTIFACT_MODES[name])
-        repository = sandbox / "repository"
-        subprocess.run(
-            ["/usr/bin/git", "clone", "--quiet", str(bundle_dir / "repository.bundle"), str(repository)],
+            target.chmod(artifact_modes[name])
+        verified = subprocess.run(
+            [str(bundle_dir / "verify-private-bundle"), str(bundle_dir)],
             check=True,
+            capture_output=True,
+            text=True,
             timeout=30,
             env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
         )
+        if verified.stdout.strip() != "private dialog bundle verified":
+            raise RuntimeError("private_bundle_evidence_invalid")
+        release_payload = artifacts["expected-release.sha256"]
+        release_blob = hashlib.sha1(
+            b"blob " + str(len(release_payload)).encode() + b"\0" + release_payload
+        ).hexdigest()
+        if release_blob != release_manifest:
+            raise RuntimeError("release_manifest_identity_invalid")
         preinstall = subprocess.run(
             [str(bundle_dir / "verify-quarantine")],
             check=True,
@@ -189,7 +230,10 @@ def _run_exact_probe(
                 "PATH": "/usr/bin:/bin",
                 "LANG": "C",
                 "LC_ALL": "C",
-                "DIALOG_REPOSITORY": str(repository),
+                "DIALOG_EXPECTED_COMMIT": commit,
+                "DIALOG_EXPECTED_TREE": tree,
+                "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+                "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
             },
         )
         if "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" not in result.stdout:
@@ -210,7 +254,12 @@ def main() -> int:
         if len(sys.argv) != 1 or os.geteuid() != 0 or os.getuid() != 0:
             raise PermissionError("root_execution_required")
         request = parse_request(_read_stdin())
-        policy = _validate_policy(json.loads(_read_root_file(POLICY, 0o444, 65536).decode("ascii")))
+        private_manifest = _read_root_file(BASE / "private-bundle.json", 0o444, 4_194_304)
+        artifact_modes = _artifact_modes(private_manifest)
+        policy = _validate_policy(
+            json.loads(_read_root_file(POLICY, 0o444, 4_194_304).decode("ascii")),
+            artifact_modes,
+        )
         sudo_uid = os.environ.get("SUDO_UID", "")
         if not sudo_uid.isascii() or not sudo_uid.isdecimal():
             raise PermissionError("caller_identity_missing")
@@ -228,7 +277,9 @@ def main() -> int:
             raise PermissionError("caller_not_allowlisted")
         if request != {key: policy[key] for key in REQUEST_KEYS}:
             raise PermissionError("requested tuple is not allowlisted")
-        artifacts = _attest_artifacts(policy)
+        artifacts = _attest_artifacts(policy, artifact_modes)
+        if artifacts["private-bundle.json"] != private_manifest:
+            raise PermissionError("private_bundle_manifest_changed")
         descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         try:
             metadata = os.fstat(descriptor)
@@ -237,6 +288,7 @@ def main() -> int:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             evidence = _run_exact_probe(
                 artifacts,
+                artifact_modes,
                 commit=request["commit"],
                 tree=request["tree"],
                 root_manifest=request["root_manifest"],

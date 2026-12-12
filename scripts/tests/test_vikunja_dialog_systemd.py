@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pwd
 import subprocess
@@ -47,8 +49,14 @@ def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
         text=True,
         capture_output=True,
     ).stdout.strip()
+    bundle = tmp_path / f"bundle-{fault}"
+    subprocess.run(
+        [str(BASE / "build-root-dialog-probe-bundle"), str(bundle)],
+        cwd=ROOT,
+        check=True,
+    )
     result = subprocess.run(
-        [str(BASE / "install-bundle"), str(root), sha],
+        [str(bundle / "install-bundle"), str(root), sha],
         cwd=ROOT,
         check=False,
         text=True,
@@ -197,7 +205,7 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
         text=True,
         capture_output=True,
     ).stdout
-    if "SCHEMA_VERSION = 7" not in committed_service:
+    if "SCHEMA_VERSION = 8" not in committed_service:
         pytest.skip(
             "exact-SHA runtime test activates after this release candidate is committed"
         )
@@ -215,7 +223,8 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
         text=True,
         capture_output=True,
     ).stdout.strip()
-    script = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install-bundle"
+    bundle = _build_private_root_probe_bundle(tmp_path / "runtime-bundle")
+    script = bundle / "install-bundle"
     assert script.exists()
     completed = __import__("subprocess").run(
         [str(script), str(root), sha], check=True, text=True, capture_output=True
@@ -253,7 +262,8 @@ def test_dialog_release_and_root_manifests_are_current() -> None:
     assert "usr/local/libexec/coop-vikunja-dialog-probe/gate" in root_manifest
     assert "usr/local/libexec/coop-vikunja-dialog-probe/install-bundle" in root_manifest
     gate = (base / "root-dialog-probe-gate").read_text()
-    assert '"repository.bundle": 0o444' in gate
+    assert 'ARTIFACT_MODES = {"private-bundle.json": 0o444}' in gate
+    assert "_artifact_modes(private_manifest)" in gate
     assert "caller_uid" in gate and "SUDO_UID" in gate
     assert "requested tuple is not allowlisted" in gate
     negative = subprocess.run(
@@ -263,6 +273,131 @@ def test_dialog_release_and_root_manifests_are_current() -> None:
         capture_output=True,
     )
     assert "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 10/10" in negative.stdout
+
+
+def _build_private_root_probe_bundle(destination: Path) -> Path:
+    subprocess.run(
+        [str(BASE / "build-root-dialog-probe-bundle"), str(destination)],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return destination
+
+
+def _object_id(spec: str) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", spec],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+
+
+def _git_blob_id(path: Path) -> str:
+    payload = path.read_bytes()
+    return hashlib.sha1(
+        b"blob " + str(len(payload)).encode() + b"\0" + payload,
+        usedforsecurity=False,
+    ).hexdigest()
+
+
+def test_private_root_probe_bundle_is_complete_and_checkout_independent(
+    tmp_path: Path,
+) -> None:
+    bundle = _build_private_root_probe_bundle(tmp_path / "private-bundle")
+    manifest = json.loads((bundle / "private-bundle.json").read_text())
+    artifacts = manifest["artifacts"]
+    assert artifacts["README.md"]["source"] == (
+        "infrastructure/vikunja-dialog-systemd/README.md"
+    )
+    assert artifacts["BEDIENUNG.md"]["source"] == "docs/coop-manager-bedienung.md"
+    assert "runtime/apps/api/app/vikunja_agent_bridge/service.py" in artifacts
+    assert all(value["uid"] == 0 and value["gid"] == 0 for value in artifacts.values())
+    assert not (bundle / ".git").exists()
+    assert not (bundle / "repository.bundle").exists()
+
+    install_root = tmp_path / "install-root"
+    commit = _object_id("HEAD")
+    tree = _object_id("HEAD^{tree}")
+    root_manifest = _object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
+    )
+    release_manifest = _git_blob_id(bundle / "expected-release.sha256")
+    completed = subprocess.run(
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(install_root),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
+        ],
+        cwd=tmp_path,
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": commit,
+            "DIALOG_EXPECTED_TREE": tree,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+        },
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in completed.stdout
+    assert (
+        install_root / "usr/local/share/doc/coop-vikunja-dialog/README.md"
+    ).read_bytes() == (bundle / "README.md").read_bytes()
+    assert (
+        install_root / "usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md"
+    ).read_bytes() == (bundle / "BEDIENUNG.md").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("kind", "relative"),
+    (
+        ("documentation", "README.md"),
+        ("runtime", "runtime/apps/api/app/vikunja_agent_bridge/service.py"),
+    ),
+)
+@pytest.mark.parametrize("mutation", ("missing", "extra", "symlink", "manipulated"))
+def test_private_root_probe_bundle_rejects_artifact_drift_before_install(
+    tmp_path: Path, mutation: str, kind: str, relative: str
+) -> None:
+    bundle = _build_private_root_probe_bundle(
+        tmp_path / f"{kind}-{mutation}" / "bundle"
+    )
+    target = bundle / relative
+    if mutation == "missing":
+        target.unlink()
+    elif mutation == "extra":
+        (bundle / "unexpected").write_text("unexpected\n")
+    elif mutation == "symlink":
+        target.unlink()
+        target.symlink_to(bundle / "BEDIENUNG.md")
+    else:
+        target.write_text("manipulated\n")
+    install_root = tmp_path / f"{kind}-{mutation}" / "install-root"
+    rejected = subprocess.run(
+        [str(bundle / "install-bundle"), str(install_root), "a" * 40],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+    )
+    assert rejected.returncode != 0
+    assert not install_root.exists()
 
 
 def test_root_probe_sudoers_is_bound_to_real_ci_caller_and_one_command() -> None:
@@ -317,7 +452,10 @@ def test_root_probe_binds_tree_and_both_manifests_as_named_parameters() -> None:
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "_run_exact_probe"
     )
-    assert [argument.arg for argument in function.args.args] == ["artifacts"]
+    assert [argument.arg for argument in function.args.args] == [
+        "artifacts",
+        "artifact_modes",
+    ]
     assert [argument.arg for argument in function.args.kwonlyargs] == [
         "commit",
         "tree",
@@ -337,7 +475,10 @@ def test_root_probe_binds_tree_and_both_manifests_as_named_parameters() -> None:
         and node.func.id == "_run_exact_probe"
     ]
     assert len(calls) == 1
-    assert [ast.unparse(argument) for argument in calls[0].args] == ["artifacts"]
+    assert [ast.unparse(argument) for argument in calls[0].args] == [
+        "artifacts",
+        "artifact_modes",
+    ]
     assert {
         keyword.arg: ast.unparse(keyword.value) for keyword in calls[0].keywords
     } == {
@@ -356,7 +497,9 @@ def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
     assert root_target in root_manifest
     assert release_target in release_manifest
     gate = (BASE / "root-dialog-probe-gate").read_text()
-    assert '"verify-quarantine": 0o555' in gate
+    private_manifest = json.loads((BASE / "private-bundle.json").read_text())
+    assert private_manifest["artifacts"]["verify-quarantine"]["mode"] == "0555"
+    assert "artifact_modes" in gate
     assert '[str(bundle_dir / "verify-quarantine")]' in gate
     assert '"preinstall_quarantine": "PASS"' in gate
     lifecycle = (BASE / "test-root-dialog-lifecycle").read_text()
@@ -438,10 +581,10 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         text=True,
         capture_output=True,
     ).stdout.strip()
-    environment = {**os.environ, "DIALOG_REPOSITORY": str(ROOT)}
+    bundle = _build_private_root_probe_bundle(tmp_path / "positive-bundle")
     result = subprocess.run(
         [
-            str(BASE / "test-root-dialog-lifecycle"),
+            str(bundle / "test-root-dialog-lifecycle"),
             "--install-root",
             str(tmp_path / "root"),
             "--commit",
@@ -456,7 +599,15 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         check=False,
         text=True,
         capture_output=True,
-        env=environment,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": commit,
+            "DIALOG_EXPECTED_TREE": tree,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+        },
     )
     assert result.returncode == 0, result.stderr
     assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in result.stdout
@@ -514,9 +665,10 @@ def test_exact_root_lifecycle_rejects_manifest_id_mismatch(
         manifest_args[1] = "0" * 40
     elif arguments == "manipulated-release":
         manifest_args[3] = "f" * 40
+    bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{case}")
     result = subprocess.run(
         [
-            str(BASE / "test-root-dialog-lifecycle"),
+            str(bundle / "test-root-dialog-lifecycle"),
             "--install-root",
             str(tmp_path / case),
             "--commit",
@@ -528,7 +680,15 @@ def test_exact_root_lifecycle_rejects_manifest_id_mismatch(
         check=False,
         text=True,
         capture_output=True,
-        env={**os.environ, "DIALOG_REPOSITORY": str(ROOT)},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": commit,
+            "DIALOG_EXPECTED_TREE": tree,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": root_manifest,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
+        },
     )
     assert result.returncode != 0
     assert not (tmp_path / case / "etc/coop-vikunja-dialog/armed").exists()

@@ -1,0 +1,113 @@
+#!/usr/bin/python3 -I
+"""Fail-closed verifier for a private dialog root-probe bundle."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+HEX64 = re.compile(r"[0-9a-f]{64}")
+KEY = re.compile(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")
+SOURCE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")
+
+
+def secure_read(path: Path, *, mode: int, owner: int, maximum: int) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != owner
+            or metadata.st_gid != os.getegid()
+            or stat.S_IMODE(metadata.st_mode) != mode
+            or metadata.st_size > maximum
+        ):
+            raise PermissionError(f"bundle_artifact_metadata_invalid:{path.name}")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def parse_manifest(raw: bytes) -> dict[str, dict[str, object]]:
+    value: Any = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict) or set(value) != {"schema", "artifacts"}:
+        raise ValueError("private_bundle_manifest_invalid")
+    if value["schema"] != 1 or not isinstance(value["artifacts"], dict):
+        raise ValueError("private_bundle_manifest_invalid")
+    artifacts = value["artifacts"]
+    if not artifacts:
+        raise ValueError("private_bundle_manifest_invalid")
+    for key, item in artifacts.items():
+        if (
+            not isinstance(key, str)
+            or KEY.fullmatch(key) is None
+            or key.startswith(".")
+            or "/." in key
+            or not isinstance(item, dict)
+            or set(item) != {"source", "uid", "gid", "mode", "sha256"}
+            or not isinstance(item["source"], str)
+            or SOURCE.fullmatch(item["source"]) is None
+            or item["uid"] != 0
+            or item["gid"] != 0
+            or item["mode"] not in {"0444", "0555"}
+            or not isinstance(item["sha256"], str)
+            or HEX64.fullmatch(item["sha256"]) is None
+        ):
+            raise ValueError("private_bundle_manifest_invalid")
+    required = {"README.md", "BEDIENUNG.md", "ROOT-README.md"}
+    if not required.issubset(artifacts) or not any(
+        key.startswith("runtime/apps/api/app/") for key in artifacts
+    ):
+        raise ValueError("private_bundle_manifest_incomplete")
+    return artifacts
+
+
+def validate(root: Path) -> None:
+    if root.is_symlink() or not root.is_dir():
+        raise PermissionError("private_bundle_root_invalid")
+    owner = os.geteuid()
+    manifest_raw = secure_read(
+        root / "private-bundle.json", mode=0o444, owner=owner, maximum=4_194_304
+    )
+    artifacts = parse_manifest(manifest_raw)
+    actual: set[str] = set()
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise PermissionError(f"private_bundle_symlink:{relative}")
+        if path.is_file():
+            actual.add(relative)
+        elif not path.is_dir():
+            raise PermissionError(f"private_bundle_entry_invalid:{relative}")
+    expected = {"private-bundle.json", *artifacts}
+    if actual != expected:
+        raise PermissionError("private_bundle_inventory_mismatch")
+    for key, item in artifacts.items():
+        mode = int(str(item["mode"]), 8)
+        payload = secure_read(root / key, mode=mode, owner=owner, maximum=16_777_216)
+        if hashlib.sha256(payload).hexdigest() != item["sha256"]:
+            raise PermissionError(f"private_bundle_hash_mismatch:{key}")
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) != 2:
+            raise ValueError("usage: verify-private-bundle BUNDLE")
+        validate(Path(sys.argv[1]))
+        print("private dialog bundle verified")
+        return 0
+    except (OSError, ValueError, PermissionError) as error:
+        print(f"verify-private-bundle: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

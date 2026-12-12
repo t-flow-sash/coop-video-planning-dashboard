@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Build the exact private bundle consumed by the root lifecycle."""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from root_probe_contract import REPOSITORY, artifact_sources, private_manifest
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: build-root-dialog-probe-bundle DESTINATION")
+    destination = Path(sys.argv[1])
+    if destination.exists() or destination.is_symlink():
+        raise SystemExit("destination_exists")
+    destination.mkdir(mode=0o700, parents=True)
+    for key, (source, mode) in artifact_sources().items():
+        target = destination / key
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        source_path = REPOSITORY / source
+        if source_path.is_symlink() or not source_path.is_file():
+            raise SystemExit(f"source_invalid:{source}")
+        shutil.copyfile(source_path, target, follow_symlinks=False)
+        target.chmod(mode)
+    manifest = destination / "private-bundle.json"
+    descriptor = os.open(
+        manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o444
+    )
+    try:
+        os.write(descriptor, private_manifest())
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
