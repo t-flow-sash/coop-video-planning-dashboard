@@ -4,7 +4,6 @@ set -eu
 command=${1:-}
 root=${DIALOG_INSTALL_ROOT:-${2:-}}
 etc="$root/etc/coop-vikunja-dialog"
-marker="$etc/restore-quarantine"
 armed="$etc/armed"
 case "$command" in
   set)
@@ -14,8 +13,41 @@ case "$command" in
     fi
     rm -f -- "$armed"
     install -d -m 0755 "$etc"
-    printf '%s\n' quarantined > "$marker"
-    chmod 0600 "$marker"
+    python3 - "$etc" <<'PY'
+import os
+import stat
+import sys
+
+payload = b"quarantined\n"
+directory = os.open(
+    sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+)
+try:
+    descriptor = os.open(
+        "restore-quarantine",
+        os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or metadata.st_gid != os.getegid()
+        ):
+            raise PermissionError("quarantine marker metadata invalid")
+        os.fchmod(descriptor, 0o600)
+        os.ftruncate(descriptor, 0)
+        if os.write(descriptor, payload) != len(payload):
+            raise OSError("short quarantine marker write")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
     ;;
   *) echo "usage: quarantine set" >&2; exit 2 ;;
 esac

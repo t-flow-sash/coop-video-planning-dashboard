@@ -19,7 +19,7 @@ from typing import Any
 POLICY = Path("/etc/coop-vikunja-dialog-probe/policy.json")
 LOCK = Path("/run/lock/coop-vikunja-dialog-probe.lock")
 BASE = Path("/usr/local/libexec/coop-vikunja-dialog-probe")
-REQUEST_KEYS = ("commit", "tree", "manifest")
+REQUEST_KEYS = ("commit", "tree", "root_manifest", "release_manifest")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 CALLER_NAME = "gha-coop"
@@ -58,7 +58,9 @@ def parse_request(raw: bytes) -> dict[str, str]:
         lines = raw.decode("ascii").splitlines(keepends=True)
     except UnicodeDecodeError as error:
         raise ValueError("request_shape_invalid") from error
-    if len(lines) != 3 or any(not line.endswith("\n") for line in lines):
+    if len(lines) != len(REQUEST_KEYS) or any(
+        not line.endswith("\n") for line in lines
+    ):
         raise ValueError("request_shape_invalid")
     result: dict[str, str] = {}
     for key, line in zip(REQUEST_KEYS, lines, strict=True):
@@ -92,7 +94,7 @@ def _read_root_file(path: Path, mode: int, maximum: int = 16_777_216) -> bytes:
 
 def _validate_policy(value: Any) -> dict[str, Any]:
     expected = {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}
-    if not isinstance(value, dict) or set(value) != expected or value.get("schema") != 1:
+    if not isinstance(value, dict) or set(value) != expected or value.get("schema") != 2:
         raise ValueError("policy_invalid")
     if isinstance(value["caller_uid"], bool) or not isinstance(value["caller_uid"], int):
         raise ValueError("policy_invalid")
@@ -120,7 +122,12 @@ def _attest_artifacts(policy: dict[str, Any]) -> dict[str, bytes]:
 
 
 def _run_exact_probe(
-    artifacts: dict[str, bytes], commit: str, tree: str, manifest: str
+    artifacts: dict[str, bytes],
+    *,
+    commit: str,
+    tree: str,
+    root_manifest: str,
+    release_manifest: str,
 ) -> dict[str, Any]:
     probe_root = Path("/var/lib/coop-vikunja-dialog-probe")
     probe_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -147,16 +154,22 @@ def _run_exact_probe(
             timeout=20,
             env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
         )
-        if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 5/5" not in negative.stdout:
+        if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 10/10" not in negative.stdout:
             raise RuntimeError("negative_matrix_invalid")
         install_root = sandbox / "install-root"
         result = subprocess.run(
             [
                 str(bundle_dir / "test-root-dialog-lifecycle"),
+                "--install-root",
                 str(install_root),
+                "--commit",
                 commit,
+                "--tree",
                 tree,
-                manifest,
+                "--root-manifest",
+                root_manifest,
+                "--release-manifest",
+                release_manifest,
             ],
             check=True,
             capture_output=True,
@@ -173,7 +186,7 @@ def _run_exact_probe(
             raise RuntimeError("lifecycle_evidence_invalid")
         return {
             "lifecycle": "PASS",
-            "negative_matrix": "5/5",
+            "negative_matrix": "10/10",
             "install": "PASS",
             "migration": "PASS",
             "rollback": "PASS",
@@ -212,7 +225,11 @@ def main() -> int:
                 raise PermissionError("lock_invalid")
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             evidence = _run_exact_probe(
-                artifacts, request["commit"], request["tree"], request["manifest"]
+                artifacts,
+                commit=request["commit"],
+                tree=request["tree"],
+                root_manifest=request["root_manifest"],
+                release_manifest=request["release_manifest"],
             )
         finally:
             os.close(descriptor)

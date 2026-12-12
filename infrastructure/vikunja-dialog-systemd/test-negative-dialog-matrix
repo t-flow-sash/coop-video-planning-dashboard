@@ -16,7 +16,17 @@ if spec is None:
     raise SystemExit("gate import failed")
 module = importlib.util.module_from_spec(spec)
 loader.exec_module(module)
-valid = b"commit=" + b"a" * 40 + b"\ntree=" + b"b" * 40 + b"\nmanifest=" + b"c" * 40 + b"\n"
+valid = (
+    b"commit="
+    + b"a" * 40
+    + b"\ntree="
+    + b"b" * 40
+    + b"\nroot_manifest="
+    + b"c" * 40
+    + b"\nrelease_manifest="
+    + b"d" * 40
+    + b"\n"
+)
 assert module.parse_request(valid)["tree"] == "b" * 40
 cases = [
     valid.rstrip(b"\n"),
@@ -24,6 +34,15 @@ cases = [
     valid.replace(b"commit=", b"repo="),
     valid.replace(b"a" * 40, b"A" * 40),
     valid.replace(b"tree=", b"tree=../../"),
+    valid.replace(b"root_manifest=" + b"c" * 40 + b"\n", b""),
+    valid.replace(b"release_manifest=" + b"d" * 40 + b"\n", b""),
+    valid.replace(b"root_manifest=", b"release_manifest=", 1).replace(
+        b"release_manifest=" + b"d" * 40,
+        b"root_manifest=" + b"d" * 40,
+        1,
+    ),
+    valid.replace(b"root_manifest=", b"manifest="),
+    valid.replace(b"release_manifest=", b"root_manifest="),
 ]
 passed = 0
 for value in cases:

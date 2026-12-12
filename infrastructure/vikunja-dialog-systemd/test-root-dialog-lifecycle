@@ -1,13 +1,21 @@
 #!/bin/sh
 set -eu
-root=${1:?sandbox required}
-sha=${2:?sha required}
-tree=${3:?tree required}
-manifest=${4:?manifest required}
+if [ "$#" -ne 10 ] || [ "$1" != "--install-root" ] || [ "$3" != "--commit" ] \
+  || [ "$5" != "--tree" ] || [ "$7" != "--root-manifest" ] \
+  || [ "$9" != "--release-manifest" ]; then
+  echo "usage: test-root-dialog-lifecycle --install-root ROOT --commit SHA --tree TREE --root-manifest BLOB --release-manifest BLOB" >&2
+  exit 2
+fi
+root=$2
+sha=$4
+tree=$6
+root_manifest=$8
+release_manifest=${10}
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=${DIALOG_REPOSITORY:-$(CDPATH='' cd -- "$here/../.." && pwd)}
 test "$(git -C "$repo" rev-parse "$sha^{tree}")" = "$tree"
-test "$(git -C "$repo" rev-parse "$sha:infrastructure/vikunja-dialog-systemd/expected-release.sha256")" = "$manifest"
+test "$(git -C "$repo" rev-parse "$sha:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256")" = "$root_manifest"
+test "$(git -C "$repo" rev-parse "$sha:infrastructure/vikunja-dialog-systemd/expected-release.sha256")" = "$release_manifest"
 "$here/install-bundle" "$root" "$sha"
 base="$root/etc/coop-vikunja-dialog"
 : > "$base/runtime.env"
@@ -26,7 +34,10 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("INSERT INTO preserved VALUES ('root-lifecycle')")
     db.execute("PRAGMA user_version=4")
 PY
+chmod 0644 "$base/restore-quarantine"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/migrate-state" >/dev/null
+test "$(stat -c '%a' "$base/restore-quarantine")" = 600
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 python3 - "$state" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:

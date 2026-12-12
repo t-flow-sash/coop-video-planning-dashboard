@@ -9,10 +9,11 @@ Aus dem sauberen Checkout bestimmen:
 ```bash
 commit=$(git rev-parse 'HEAD^{commit}')
 tree=$(git rev-parse 'HEAD^{tree}')
-manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')
+root_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')
+release_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256')
 ```
 
-Alle drei Werte sind 40-stellige lowercase Git-Objekt-IDs. Das Manifest listet die exakten statischen Root-Probe-Dateien und Zielpfade. Zusätzlich wird aus genau diesem Commit ein Git-Bundle erzeugt; dessen SHA-256 geht in die Root-Policy ein.
+Alle vier Werte sind 40-stellige lowercase Git-Objekt-IDs. `root_manifest` bindet das Root-Probe-Manifest, `release_manifest` bindet davon getrennt das Dialog-Release-Manifest. Die IDs sind nicht austauschbar. Zusätzlich wird aus genau diesem Commit ein Git-Bundle erzeugt; dessen SHA-256 geht in die Root-Policy ein.
 
 ## Root-owned Dateien
 
@@ -37,11 +38,12 @@ test "$(git rev-parse HEAD)" = "$commit"
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "caller_uid": 992,
   "commit": "<40hex>",
   "tree": "<40hex>",
-  "manifest": "<40hex>",
+  "root_manifest": "<40hex>",
+  "release_manifest": "<40hex>",
   "artifacts": {
     "gate": "<sha256>",
     "install-bundle": "<sha256>",
@@ -63,14 +65,14 @@ test "$(git rev-parse HEAD)" = "$commit"
 }
 ```
 
-`caller_uid` ist exakt die über die Account-Datenbank rückgelesene nicht-root UID `992` von `gha-coop`. Sudoers-Accountname, Policy-UID und `SUDO_UID` müssen gemeinsam stimmen. Keine zusätzlichen Keys, Wildcards oder Pfade sind erlaubt.
+`caller_uid` ist exakt die über die Account-Datenbank rückgelesene nicht-root UID `992` von `gha-coop`. Sudoers-Accountname, Policy-UID und `SUDO_UID` müssen gemeinsam stimmen. `root_manifest` und `release_manifest` müssen jeweils dem richtigen committed Blob entsprechen; vertauschte, fehlende oder manipulierte IDs werden abgelehnt. Keine zusätzlichen Keys, Wildcards oder Pfade sind erlaubt.
 
 ## Evidence
 
-Das Gate liest nur drei kanonische newline-terminierte Felder von stdin, attestiert Caller, Policy, Eigentümer, Modi und SHA-256 jedes Root-Artefakts einschließlich des eigenständigen Quarantäne-Verifiers, klont das root-owned Bundle in ein privates temporäres Verzeichnis, übergibt Commit, Tree und Manifest explizit an den Lifecycle und führt `5/5` Negativmatrix sowie den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle aus. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
+Das Gate liest nur vier kanonische newline-terminierte Felder (`commit`, `tree`, `root_manifest`, `release_manifest`) von stdin, attestiert Caller, Policy, Eigentümer, Modi und SHA-256 jedes Root-Artefakts einschließlich des eigenständigen Quarantäne-Verifiers, klont das root-owned Bundle in ein privates temporäres Verzeichnis und übergibt alle Identitäten mit benannten Optionen an den Lifecycle. Dort werden Root- und Release-Manifest-ID getrennt gegen den jeweils richtigen committed Blob geprüft. Das Gate führt `10/10` Parser-Negativmatrix sowie Swap-/Missing-/Manipulation-Regressionen und den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle aus. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf, normalisiert den Marker beim Migrations-Preflight idempotent auf `0600` und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
 
 ```json
-{"dormant":true,"install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"5/5","rollback":"PASS"}
+{"dormant":true,"install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"10/10","rollback":"PASS"}
 ```
 
 Die Rotation autorisiert weder Merge, Produktionsinstallation, Baseline, Arm, Timerstart, Partner-Versand noch Discord-Cutover.

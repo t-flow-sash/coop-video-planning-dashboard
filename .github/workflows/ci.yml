@@ -45,12 +45,16 @@ jobs:
           set -Eeuo pipefail
           commit="$(git rev-parse --verify 'HEAD^{commit}')"
           tree="$(git rev-parse --verify 'HEAD^{tree}')"
-          manifest="$(git rev-parse --verify 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')"
+          root_manifest="$(git rev-parse --verify 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')"
+          release_manifest="$(git rev-parse --verify 'HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256')"
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$manifest" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git cat-file -t "$manifest")" == blob ]]
-          printf 'commit=%s\ntree=%s\nmanifest=%s\n' "$commit" "$tree" "$manifest" \
+          [[ "$root_manifest" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$release_manifest" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git cat-file -t "$root_manifest")" == blob ]]
+          [[ "$(git cat-file -t "$release_manifest")" == blob ]]
+          printf 'commit=%s\ntree=%s\nroot_manifest=%s\nrelease_manifest=%s\n' \
+            "$commit" "$tree" "$root_manifest" "$release_manifest" \
             | sudo -n /usr/local/libexec/coop-vikunja-dialog-probe/gate
           printf 'ROOT_DIALOG_LIFECYCLE_PASS\n'
       - name: Run exact root systemd lifecycle gate

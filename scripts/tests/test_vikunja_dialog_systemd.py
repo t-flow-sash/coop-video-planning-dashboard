@@ -107,7 +107,7 @@ def test_dialog_release_and_root_manifests_are_current() -> None:
         text=True,
         capture_output=True,
     )
-    assert "5/5" in negative.stdout
+    assert "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 10/10" in negative.stdout
 
 
 def test_root_probe_sudoers_is_bound_to_real_ci_caller_and_one_command() -> None:
@@ -142,18 +142,32 @@ def test_root_probe_sudoers_is_bound_to_real_ci_caller_and_one_command() -> None
     assert completed.returncode == 0, completed.stderr
 
 
-def test_root_probe_binds_tree_and_manifest_as_explicit_parameters() -> None:
+def test_root_probe_binds_tree_and_both_manifests_as_named_parameters() -> None:
     tree = ast.parse((BASE / "root-dialog-probe-gate").read_text())
+    request_keys = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "REQUEST_KEYS"
+    )
+    assert ast.literal_eval(request_keys.value) == (
+        "commit",
+        "tree",
+        "root_manifest",
+        "release_manifest",
+    )
     function = next(
         node
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "_run_exact_probe"
     )
-    assert [argument.arg for argument in function.args.args] == [
-        "artifacts",
+    assert [argument.arg for argument in function.args.args] == ["artifacts"]
+    assert [argument.arg for argument in function.args.kwonlyargs] == [
         "commit",
         "tree",
-        "manifest",
+        "root_manifest",
+        "release_manifest",
     ]
     main = next(
         node
@@ -168,12 +182,15 @@ def test_root_probe_binds_tree_and_manifest_as_explicit_parameters() -> None:
         and node.func.id == "_run_exact_probe"
     ]
     assert len(calls) == 1
-    assert [ast.unparse(argument) for argument in calls[0].args] == [
-        "artifacts",
-        "request['commit']",
-        "request['tree']",
-        "request['manifest']",
-    ]
+    assert [ast.unparse(argument) for argument in calls[0].args] == ["artifacts"]
+    assert {
+        keyword.arg: ast.unparse(keyword.value) for keyword in calls[0].keywords
+    } == {
+        "commit": "request['commit']",
+        "tree": "request['tree']",
+        "root_manifest": "request['root_manifest']",
+        "release_manifest": "request['release_manifest']",
+    }
 
 
 def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
@@ -204,6 +221,19 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         pytest.skip(
             "positive verifier lifecycle activates after this candidate is committed"
         )
+    committed_lifecycle = subprocess.run(
+        [
+            "git",
+            "show",
+            "HEAD:infrastructure/vikunja-dialog-systemd/test-root-dialog-lifecycle",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout
+    if committed_lifecycle != (BASE / "test-root-dialog-lifecycle").read_text():
+        pytest.skip("exact-SHA lifecycle activates after this candidate is committed")
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=ROOT,
@@ -218,7 +248,18 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         text=True,
         capture_output=True,
     ).stdout.strip()
-    manifest = subprocess.run(
+    root_manifest = subprocess.run(
+        [
+            "git",
+            "rev-parse",
+            "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256",
+        ],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    release_manifest = subprocess.run(
         [
             "git",
             "rev-parse",
@@ -233,10 +274,16 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
     result = subprocess.run(
         [
             str(BASE / "test-root-dialog-lifecycle"),
+            "--install-root",
             str(tmp_path / "root"),
+            "--commit",
             commit,
+            "--tree",
             tree,
-            manifest,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
         ],
         check=False,
         text=True,
@@ -246,6 +293,77 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
     assert result.returncode == 0, result.stderr
     assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in result.stdout
     assert not (tmp_path / "root/etc/coop-vikunja-dialog/armed").exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "arguments"),
+    [
+        ("swapped", "swapped"),
+        ("missing-root", "missing-root"),
+        ("missing-release", "missing-release"),
+        ("manipulated-root", "manipulated-root"),
+        ("manipulated-release", "manipulated-release"),
+    ],
+)
+def test_exact_root_lifecycle_rejects_manifest_id_mismatch(
+    tmp_path: Path, case: str, arguments: str
+) -> None:
+    def object_id(spec: str) -> str:
+        return subprocess.run(
+            ["git", "rev-parse", spec],
+            cwd=ROOT,
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout.strip()
+
+    commit = object_id("HEAD")
+    tree = object_id("HEAD^{tree}")
+    root_manifest = object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
+    )
+    release_manifest = object_id(
+        "HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256"
+    )
+    manifest_args = [
+        "--root-manifest",
+        root_manifest,
+        "--release-manifest",
+        release_manifest,
+    ]
+    if arguments == "swapped":
+        manifest_args = [
+            "--root-manifest",
+            release_manifest,
+            "--release-manifest",
+            root_manifest,
+        ]
+    elif arguments == "missing-root":
+        manifest_args = ["--release-manifest", release_manifest]
+    elif arguments == "missing-release":
+        manifest_args = ["--root-manifest", root_manifest]
+    elif arguments == "manipulated-root":
+        manifest_args[1] = "0" * 40
+    elif arguments == "manipulated-release":
+        manifest_args[3] = "f" * 40
+    result = subprocess.run(
+        [
+            str(BASE / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(tmp_path / case),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            *manifest_args,
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_REPOSITORY": str(ROOT)},
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / case / "etc/coop-vikunja-dialog/armed").exists()
 
 
 def test_dialog_quarantine_is_persistent_and_activation_is_separate(
@@ -289,3 +407,24 @@ def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
     marker.symlink_to(target)
     symlink = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
     assert symlink.returncode != 0
+
+
+def test_quarantine_setter_idempotently_enforces_0600_without_following_symlinks(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
+    marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
+    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    marker.chmod(0o644)
+    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    assert marker.read_bytes() == b"quarantined\n"
+    assert marker.stat().st_mode & 0o777 == 0o600
+
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"do-not-touch\n")
+    marker.unlink()
+    marker.symlink_to(victim)
+    rejected = subprocess.run([str(BASE / "quarantine"), "set"], check=False, env=env)
+    assert rejected.returncode != 0
+    assert victim.read_bytes() == b"do-not-touch\n"
