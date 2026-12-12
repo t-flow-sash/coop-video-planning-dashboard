@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import importlib.machinery
+import importlib.util
 import os
 import pwd
 import subprocess
@@ -14,6 +16,39 @@ UNIT = (
 )
 INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
+
+
+def _load_quarantine_verifier():
+    loader = importlib.machinery.SourceFileLoader(
+        "dialog_quarantine_verifier", str(BASE / "verify-quarantine")
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _systemctl_show(
+    *,
+    load: str,
+    active: str,
+    sub: str,
+    unit_file: str,
+    fragment: str,
+    transient: str = "no",
+) -> str:
+    return "\n".join(
+        [
+            f"LoadState={load}",
+            f"ActiveState={active}",
+            f"SubState={sub}",
+            f"FragmentPath={fragment}",
+            f"UnitFileState={unit_file}",
+            f"Transient={transient}",
+            "",
+        ]
+    )
 
 
 def test_dialog_unit_stays_dormant_and_sandboxed() -> None:
@@ -202,9 +237,20 @@ def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
     assert release_target in release_manifest
     gate = (BASE / "root-dialog-probe-gate").read_text()
     assert '"verify-quarantine": 0o555' in gate
+    assert '[str(bundle_dir / "verify-quarantine")]' in gate
+    assert '"preinstall_quarantine": "PASS"' in gate
     lifecycle = (BASE / "test-root-dialog-lifecycle").read_text()
     assert lifecycle.count("verify-quarantine") >= 2
     assert 'quarantine" verify' not in lifecycle
+    for script in (
+        "install-bundle",
+        "verify-installation",
+        "migrate-state",
+        "rollback",
+        "rollback-state",
+        "activate",
+    ):
+        assert "verify-quarantine" in (BASE / script).read_text(), script
 
 
 def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
@@ -221,6 +267,8 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         pytest.skip(
             "positive verifier lifecycle activates after this candidate is committed"
         )
+    if committed.stdout != (BASE / "verify-quarantine").read_text():
+        pytest.skip("exact-SHA verifier activates after this candidate is committed")
     committed_lifecycle = subprocess.run(
         [
             "git",
@@ -428,3 +476,181 @@ def test_quarantine_setter_idempotently_enforces_0600_without_following_symlinks
     rejected = subprocess.run([str(BASE / "quarantine"), "set"], check=False, env=env)
     assert rejected.returncode != 0
     assert victim.read_bytes() == b"do-not-touch\n"
+
+
+@pytest.mark.parametrize(
+    ("unit", "payload"),
+    [
+        (
+            "coop-vikunja-dialog.timer",
+            _systemctl_show(
+                load="not-found",
+                active="inactive",
+                sub="dead",
+                unit_file="",
+                fragment="",
+            ),
+        ),
+        (
+            "coop-vikunja-dialog.timer",
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="disabled",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+            ),
+        ),
+        (
+            "coop-vikunja-dialog.service",
+            _systemctl_show(
+                load="not-found",
+                active="inactive",
+                sub="dead",
+                unit_file="",
+                fragment="",
+            ),
+        ),
+        (
+            "coop-vikunja-dialog.service",
+            _systemctl_show(
+                load="loaded",
+                active="inactive",
+                sub="dead",
+                unit_file="static",
+                fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+            ),
+        ),
+    ],
+)
+def test_quarantine_systemd_contract_accepts_only_safe_dormant_states(
+    unit: str, payload: str
+) -> None:
+    verifier = _load_quarantine_verifier()
+    verifier.validate_unit_state(unit, verifier.parse_systemctl_show(payload))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="enabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="active",
+            sub="waiting",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="activating",
+            sub="start",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="failed",
+            sub="failed",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/run/systemd/transient/coop-vikunja-dialog.timer",
+            transient="yes",
+        ),
+    ],
+)
+def test_quarantine_systemd_contract_rejects_unsafe_timer_states(payload: str) -> None:
+    verifier = _load_quarantine_verifier()
+    with pytest.raises(ValueError, match="systemd_state_invalid"):
+        verifier.validate_unit_state(
+            "coop-vikunja-dialog.timer", verifier.parse_systemctl_show(payload)
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+        ),
+        _systemctl_show(
+            load="loaded",
+            active="active",
+            sub="running",
+            unit_file="static",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.service",
+        ),
+    ],
+)
+def test_quarantine_systemd_contract_rejects_service_states_outside_install_contract(
+    payload: str,
+) -> None:
+    verifier = _load_quarantine_verifier()
+    with pytest.raises(ValueError, match="systemd_state_invalid"):
+        verifier.validate_unit_state(
+            "coop-vikunja-dialog.service", verifier.parse_systemctl_show(payload)
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "LoadState=loaded\n",
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        )
+        + "Unexpected=value\n",
+        _systemctl_show(
+            load="loaded",
+            active="inactive",
+            sub="dead",
+            unit_file="disabled",
+            fragment="/etc/systemd/system/coop-vikunja-dialog.timer",
+        )
+        + "LoadState=loaded\n",
+        "LoadState loaded\n",
+        "LoadState=loaded\nActiveState=inactive\nSubState=dead",
+    ],
+)
+def test_quarantine_systemd_contract_rejects_manipulated_show_output(
+    payload: str,
+) -> None:
+    verifier = _load_quarantine_verifier()
+    with pytest.raises(ValueError, match="systemctl_output_invalid"):
+        verifier.parse_systemctl_show(payload)
+
+
+def test_quarantine_systemd_contract_rejects_command_errors() -> None:
+    verifier = _load_quarantine_verifier()
+
+    def failed(*_args, **_kwargs):
+        return subprocess.CompletedProcess([], 1, stdout="", stderr="failed")
+
+    with pytest.raises(RuntimeError, match="systemctl_command_failed"):
+        verifier.query_unit_state("coop-vikunja-dialog.timer", runner=failed)
+
+    def timed_out(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired("systemctl", 5)
+
+    with pytest.raises(RuntimeError, match="systemctl_command_failed"):
+        verifier.query_unit_state("coop-vikunja-dialog.timer", runner=timed_out)

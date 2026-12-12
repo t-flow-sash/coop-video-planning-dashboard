@@ -3,6 +3,7 @@ set -eu
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 previous=${2:-}
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 case "$previous" in (*[!0-9a-f]*|'') exit 2;; esac
 test ${#previous} -eq 40
 test -d "$root/opt/coop-vikunja-dialog/releases/$previous"

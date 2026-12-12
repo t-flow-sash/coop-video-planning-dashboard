@@ -146,6 +146,16 @@ def _run_exact_probe(
             timeout=30,
             env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
         )
+        preinstall = subprocess.run(
+            [str(bundle_dir / "verify-quarantine")],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+        )
+        if preinstall.stdout.strip() != "dialog quarantine verified":
+            raise RuntimeError("preinstall_quarantine_evidence_invalid")
         negative = subprocess.run(
             ["/usr/bin/python3", "-I", str(bundle_dir / "test-negative-dialog-matrix")],
             check=True,
@@ -186,6 +196,7 @@ def _run_exact_probe(
             raise RuntimeError("lifecycle_evidence_invalid")
         return {
             "lifecycle": "PASS",
+            "preinstall_quarantine": "PASS",
             "negative_matrix": "10/10",
             "install": "PASS",
             "migration": "PASS",

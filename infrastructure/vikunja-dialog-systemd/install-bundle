@@ -71,6 +71,7 @@ printf '{"schema":1,"source_sha":"%s","generation":0,"armed":false,"kill_switch"
   > "$root/etc/coop-vikunja-dialog/activation.json"
 chmod 0600 "$root/etc/coop-vikunja-dialog/activation.json"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 (cd "$root" && sha256sum -c usr/local/share/coop-vikunja-dialog/expected-release.sha256)
 trap - EXIT HUP INT TERM
 cleanup

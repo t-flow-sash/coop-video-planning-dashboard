@@ -50,6 +50,8 @@ Werte nie ausgeben. Nur Existenz, Eigentümer/Modus und nicht umkehrbare Fingerp
 
 Der Installer benötigt den freigegebenen Commit und erzeugt weder Arm-Marker noch Timer-Aktivierung:
 
+Der read-only Preinstall-Check darf Timer und Service als `not-found/inactive/dead` vorfinden; dafür wird keine Produktiv-Unit installiert. Nach Installation sind ausschließlich Timer `loaded/disabled/inactive/dead` und Service `loaded/static/inactive/dead` aus `/etc/systemd/system` zulässig. Derselbe Check läuft in Postinstall, Migration, Rollback und Activation-Preflight fail-closed erneut.
+
 ```bash
 sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA>
 sudo /usr/local/libexec/coop-vikunja-dialog/verify-quarantine
