@@ -7,6 +7,18 @@ CONFIRM="${2:-}"
 RECONCILE_ATTEMPTS="${RECONCILE_ATTEMPTS:-120}"
 RECONCILE_POLL_SECONDS="${RECONCILE_POLL_SECONDS:-5}"
 LOCK_NAME="coop-postgres-restore-lock"
+HOST_GMAIL_VIKUNJA_CONFIG="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_CONFIG:-/etc/coop-gmail-vikunja}"
+HOST_GMAIL_VIKUNJA_QUARANTINE="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_QUARANTINE:-/usr/local/libexec/coop-gmail-vikunja/quarantine}"
+HOST_GMAIL_VIKUNJA_VERIFY="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_VERIFY:-/usr/local/libexec/coop-gmail-vikunja/verify}"
+for host_path in \
+  "$HOST_GMAIL_VIKUNJA_CONFIG" \
+  "$HOST_GMAIL_VIKUNJA_QUARANTINE" \
+  "$HOST_GMAIL_VIKUNJA_VERIFY"; do
+  [[ "$host_path" == /* ]] || {
+    echo "Host Gmail-Vikunja paths must be absolute." >&2
+    exit 2
+  }
+done
 [[ "$DUMP" =~ ^(daily|weekly|pre-restore)-[0-9]{8}T[0-9]{6}Z\.dump$ ]] || {
   echo "Usage: $0 <daily|weekly|pre-restore>-YYYYMMDDTHHMMSSZ.dump --yes" >&2
   exit 2
@@ -18,14 +30,14 @@ command -v curl >/dev/null || { echo "curl is required" >&2; exit 127; }
 
 # A host-local Slice A installation is an independent writer boundary. Quarantine
 # it before any Kubernetes/restore mutation and never clear it automatically.
-if [[ -e /etc/coop-gmail-vikunja ]]; then
-  [[ -x /usr/local/libexec/coop-gmail-vikunja/quarantine \
-    && -x /usr/local/libexec/coop-gmail-vikunja/verify ]] || {
+if [[ -e "$HOST_GMAIL_VIKUNJA_CONFIG" ]]; then
+  [[ -x "$HOST_GMAIL_VIKUNJA_QUARANTINE" \
+    && -x "$HOST_GMAIL_VIKUNJA_VERIFY" ]] || {
     echo "Host Gmail-Vikunja installation exists without quarantine helpers." >&2
     exit 6
   }
-  /usr/local/libexec/coop-gmail-vikunja/quarantine set
-  /usr/local/libexec/coop-gmail-vikunja/verify disarmed
+  "$HOST_GMAIL_VIKUNJA_QUARANTINE" set
+  "$HOST_GMAIL_VIKUNJA_VERIFY" disarmed
 fi
 
 readonly suspend_order=(

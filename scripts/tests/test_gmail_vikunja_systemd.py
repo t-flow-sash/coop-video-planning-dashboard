@@ -353,10 +353,22 @@ class GmailVikunjaSystemdContractTests(unittest.TestCase):
 
     def test_restore_requires_host_quarantine_before_kubernetes_restore(self) -> None:
         restore = (ROOT / "scripts" / "restore-postgres.sh").read_text()
-        quarantine = restore.index("coop-gmail-vikunja/quarantine set")
+        quarantine = restore.index('"$HOST_GMAIL_VIKUNJA_QUARANTINE" set')
         first_kubectl_write = restore.index("kubectl -n flux-system patch")
         self.assertLess(quarantine, first_kubectl_write)
-        self.assertIn("coop-gmail-vikunja/verify disarmed", restore)
+        self.assertIn('"$HOST_GMAIL_VIKUNJA_VERIFY" disarmed', restore)
+        self.assertIn(
+            "COOP_RESTORE_HOST_GMAIL_VIKUNJA_CONFIG:-/etc/coop-gmail-vikunja",
+            restore,
+        )
+        self.assertIn(
+            "COOP_RESTORE_HOST_GMAIL_VIKUNJA_QUARANTINE:-/usr/local/libexec/coop-gmail-vikunja/quarantine",
+            restore,
+        )
+        self.assertIn(
+            "COOP_RESTORE_HOST_GMAIL_VIKUNJA_VERIFY:-/usr/local/libexec/coop-gmail-vikunja/verify",
+            restore,
+        )
 
     def test_firewall_service_reapplies_least_privilege_rules_before_worker(
         self,
