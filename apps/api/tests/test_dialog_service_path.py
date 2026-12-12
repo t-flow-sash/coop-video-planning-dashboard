@@ -7,6 +7,7 @@ import pytest
 
 from app.vikunja_agent_bridge.bindings import CaseBinding
 from app.vikunja_agent_bridge.calendar_transport import CalendarWriter
+from app.vikunja_agent_bridge.cli import LiveVikunja
 from app.vikunja_agent_bridge.intents import DraftStore
 from app.vikunja_agent_bridge.operations import VideoCreateAction, VideoCreateLedger
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
@@ -306,6 +307,57 @@ def test_approval_sends_only_for_actor_1_current_draft(tmp_path) -> None:
     assert world.sends == ["partner@example.test"]
     assert world.buckets[28] == 14
     assert any(body.startswith("[OUT]") for _task, body in world.written)
+
+
+def test_fresh_partner_send_uses_project_owner_and_current_bot_without_member_list(
+    tmp_path,
+) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Bitte Entwurf fuer Aqara", False))
+    runtime.poll()
+    approval = RuntimeComment(3, 28, 802, 1, "schick raus", False)
+    world.comments.append(approval)
+
+    class RestrictedIdentityClient:
+        def __init__(self) -> None:
+            self.calls: list[object] = []
+
+        def current_user(self) -> dict[str, object]:
+            self.calls.append("current_user")
+            return {"id": 2, "is_admin": False}
+
+        def project_owner_id(self, project_id: int) -> int:
+            self.calls.append(("project_owner_id", project_id))
+            return 1
+
+        def list_project_members(self, project_id: int) -> list[dict[str, object]]:
+            raise AssertionError(f"member-list endpoint forbidden for project {project_id}")
+
+    class FinalSendGateway(LiveVikunja):
+        def __init__(self, client: RestrictedIdentityClient) -> None:
+            super().__init__("http://127.0.0.1:3456", "token", client)
+
+        def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
+            assert project_id == 3
+            return world.list_project_comments(project_id)
+
+        def task_bucket(self, task_id: int) -> int:
+            return world.task_bucket(task_id)
+
+        def latest_inbound(self, task_id: int) -> str:
+            return world.latest_inbound(task_id)
+
+        def is_muted(self, task_id: int) -> bool:
+            return world.is_muted(task_id)
+
+    identity = RestrictedIdentityClient()
+    runtime.vikunja = FinalSendGateway(identity)
+
+    send = runtime._fresh_partner_send(approval)
+
+    assert send.task_id == 28
+    assert identity.calls == ["current_user", ("project_owner_id", 3)]
 
 
 def test_approval_revalidates_exact_payload_immediately_before_claim(tmp_path) -> None:

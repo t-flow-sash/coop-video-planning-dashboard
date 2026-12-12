@@ -270,19 +270,6 @@ def _client(http: PageHttp) -> VikunjaV2Client:
     )
 
 
-def test_project_members_are_fully_paginated() -> None:
-    http = PageHttp(
-        [
-            {"items": [{"id": 2}], "page": 1, "total_pages": 2, "total": 2},
-            {"items": [{"id": 1}], "page": 2, "total_pages": 2, "total": 2},
-        ]
-    )
-
-    assert _client(http).list_project_members(3) == [{"id": 2}, {"id": 1}]
-    assert len(http.calls) == 2
-    assert all("/projects/3/users" in call for call in http.calls)
-
-
 class IdentityHttp:
     def __init__(self, project: dict[str, object], user: dict[str, object]) -> None:
         self.project = project
@@ -299,7 +286,7 @@ class IdentityHttp:
         raise AssertionError(f"unexpected URL: {url}")
 
 
-def test_actor_pins_use_project_owner_and_current_token_without_share_scope() -> None:
+def test_project_owner_uses_exact_project_read_without_share_scope() -> None:
     http = IdentityHttp({"id": 3, "owner": {"id": 1}}, {"id": 2})
     client = VikunjaV2Client(
         "http://127.0.0.1:3456",
@@ -309,55 +296,31 @@ def test_actor_pins_use_project_owner_and_current_token_without_share_scope() ->
         http=http,
     )
 
-    assert client.project_actor_ids(3) == {1, 2}
-    assert all("/projects/3/users" not in call for call in http.calls)
+    assert client.project_owner_id(3) == 1
+    assert http.calls == ["http://127.0.0.1:3456/api/v2/projects/3"]
 
 
 @pytest.mark.parametrize(
-    ("project", "user"),
+    "project",
     [
-        ({"id": 3}, {"id": 2}),
-        ({"id": 3, "owner": {"id": True}}, {"id": 2}),
-        ({"id": 3, "owner": {"id": 1}}, {"id": 0}),
+        {"id": 3},
+        {"id": 3, "owner": {"id": True}},
+        {"id": 3, "owner": {"id": 0}},
     ],
 )
-def test_actor_pins_reject_missing_or_invalid_owner_and_current_identity(
-    project: dict[str, object], user: dict[str, object]
+def test_project_owner_rejects_missing_bool_or_invalid_identity(
+    project: dict[str, object],
 ) -> None:
     client = VikunjaV2Client(
         "http://127.0.0.1:3456",
         "token",
         project_id=3,
         view_id=16,
-        http=IdentityHttp(project, user),
+        http=IdentityHttp(project, {"id": 2}),
     )
 
     with pytest.raises(VikunjaError, match="vikunja_identity_failed"):
-        client.project_actor_ids(3)
-
-
-@pytest.mark.parametrize(
-    "pages",
-    [
-        [{"items": ["bad"], "page": 1, "total_pages": 1, "total": 1}],
-        [{"items": [{"id": 1}], "page": True, "total_pages": 1, "total": 1}],
-        [{"items": [{"id": 1}], "page": 1, "total_pages": 0, "total": 1}],
-        [
-            {"items": [{"id": 1}], "page": 1, "total_pages": 2, "total": 2},
-            {"items": [{"id": 2}], "page": 2, "total_pages": 1, "total": 2},
-        ],
-        [{"items": [{"id": 1}], "page": 1, "total_pages": 1, "total": 2}],
-        [
-            {"items": [{"id": 1}], "page": 1, "total_pages": 2, "total": 2},
-            {"items": [{"id": 1}], "page": 2, "total_pages": 2, "total": 2},
-        ],
-    ],
-)
-def test_project_members_reject_malformed_count_page_and_overlap(
-    pages: list[dict[str, object]],
-) -> None:
-    with pytest.raises(VikunjaError, match="vikunja_pagination_invalid"):
-        _client(PageHttp(pages)).list_project_members(3)
+        client.project_owner_id(3)
 
 
 @pytest.mark.parametrize(

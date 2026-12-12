@@ -66,7 +66,7 @@ def sqlite_state_digest(database: Path) -> str:
 class ActorEvidence(Protocol):
     def current_user(self) -> dict[str, object]: ...
 
-    def project_actor_ids(self, project_id: int) -> set[int]: ...
+    def project_owner_id(self, project_id: int) -> int: ...
 
 
 def migrate(database: Path) -> int:
@@ -360,12 +360,31 @@ def actor_pins() -> tuple[int, int]:
 
 
 def actor_preflight(client: ActorEvidence, *, human: int, bot: int, project_id: int) -> None:
+    if (
+        isinstance(human, bool)
+        or not isinstance(human, int)
+        or human <= 0
+        or isinstance(bot, bool)
+        or not isinstance(bot, int)
+        or bot <= 0
+        or human == bot
+        or isinstance(project_id, bool)
+        or not isinstance(project_id, int)
+        or project_id <= 0
+    ):
+        raise ValueError("actor_pins_invalid")
     identity = client.current_user()
-    if identity.get("id") != bot or identity.get("is_admin") is True:
+    current_id = identity.get("id") if isinstance(identity, dict) else None
+    if (
+        isinstance(current_id, bool)
+        or not isinstance(current_id, int)
+        or current_id != bot
+        or identity.get("is_admin") is not False
+    ):
         raise ValueError("bot_identity_mismatch")
-    actors = client.project_actor_ids(project_id)
-    if human not in actors:
-        raise ValueError("human_identity_missing")
+    owner_id = client.project_owner_id(project_id)
+    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id != human:
+        raise ValueError("human_identity_mismatch")
 
 
 def all_relation_ids(task: dict[str, object]) -> set[int]:

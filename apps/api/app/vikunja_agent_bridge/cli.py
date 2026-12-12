@@ -156,13 +156,15 @@ class LiveVikunja:
     def assert_actor_pins(self, human_user_id: int, bot_user_id: int) -> None:
         if self.client is None:
             raise ValueError("vikunja_client_missing")
+        from app.vikunja_agent_bridge.service import actor_preflight
+
         client: Any = self.client
-        current = client.current_user()
-        if current.get("id") != bot_user_id:
-            raise ValueError("bot_identity_mismatch")
-        members = client.list_project_members(int(os.environ.get("VIKUNJA_PROJECT_ID", "3")))
-        if sum(item.get("id") == human_user_id for item in members) != 1:
-            raise ValueError("human_identity_mismatch")
+        actor_preflight(
+            client,
+            human=human_user_id,
+            bot=bot_user_id,
+            project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
+        )
 
     def latest_inbound(self, task_id: int) -> str:
         assert self.client is not None
