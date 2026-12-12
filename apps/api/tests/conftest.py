@@ -11,6 +11,11 @@ TEST_DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql+psycopg://coop:coop@127.0.0.1:5432/coop_test"
 )
 EXPECTED_SERVER_ADDRESS = os.environ.get("TEST_DATABASE_EXPECTED_SERVER_ADDRESS")
+EXPECTED_CLIENT_PORT = (
+    int(os.environ["TEST_DATABASE_EXPECTED_CLIENT_PORT"])
+    if os.environ.get("TEST_DATABASE_EXPECTED_CLIENT_PORT")
+    else None
+)
 EXPECTED_SERVER_PORT = (
     int(os.environ["TEST_DATABASE_EXPECTED_SERVER_PORT"])
     if os.environ.get("TEST_DATABASE_EXPECTED_SERVER_PORT")
@@ -30,7 +35,12 @@ from app.test_safety import (  # noqa: E402
 
 @pytest.fixture(scope="session")
 def test_engine() -> Iterator[Engine]:
-    assert_safe_test_engine(engine, TEST_DATABASE_URL, "test")
+    assert_safe_test_engine(
+        engine,
+        TEST_DATABASE_URL,
+        "test",
+        expected_client_port=EXPECTED_CLIENT_PORT,
+    )
     yield engine
 
 
@@ -47,6 +57,7 @@ def clean_database(request: pytest.FixtureRequest, test_engine: Engine) -> Itera
             connection,
             TEST_DATABASE_URL,
             "test",
+            expected_client_port=EXPECTED_CLIENT_PORT,
             expected_server_address=EXPECTED_SERVER_ADDRESS,
             expected_server_port=EXPECTED_SERVER_PORT,
         )

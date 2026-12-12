@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 # One run per ref: a new push cancels the superseded run instead of letting two
-# jobs fight over the same 127.0.0.1:55437 service port and the root probe lock.
+# jobs fight over the same root probe lock. PostgreSQL receives an isolated
+# dynamically allocated loopback host port per service container.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -27,7 +28,7 @@ jobs:
           POSTGRES_USER: coop
           POSTGRES_PASSWORD: coop
           PGPORT: "55437"
-        ports: ["127.0.0.1:55437:55437"]
+        ports: ["127.0.0.1::55437"]
         options: >-
           --health-cmd "pg_isready -U coop -d coop_test -p 55437"
           --health-interval 3s --health-timeout 3s --health-retries 20
@@ -91,6 +92,47 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
       - run: pnpm install --frozen-lockfile
       - run: uv sync --project apps/api --all-groups --frozen
+      - name: Attest isolated PostgreSQL test endpoint
+        env:
+          POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+          POSTGRES_HOST_PORT: ${{ job.services.postgres.ports['55437'] }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$POSTGRES_SERVICE_ID"
+          [[ "$POSTGRES_HOST_PORT" =~ ^[0-9]+$ ]]
+          (( POSTGRES_HOST_PORT >= 1024 && POSTGRES_HOST_PORT <= 65535 ))
+          test "$(docker inspect --format '{{.State.Status}}' "$POSTGRES_SERVICE_ID")" = running
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$POSTGRES_SERVICE_ID")" = healthy
+          binding="$(docker inspect --format '{{json (index .NetworkSettings.Ports "55437/tcp")}}' "$POSTGRES_SERVICE_ID")"
+          service_ips="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$POSTGRES_SERVICE_ID")"
+          service_ip="$(python3 - "$binding" "$service_ips" "$POSTGRES_HOST_PORT" <<'PY'
+          import ipaddress
+          import json
+          import sys
+
+          binding = json.loads(sys.argv[1])
+          if binding != [{"HostIp": "127.0.0.1", "HostPort": sys.argv[3]}]:
+              raise SystemExit("PostgreSQL service port binding is not exact")
+          addresses = [value for value in sys.argv[2].splitlines() if value]
+          if len(addresses) != 1:
+              raise SystemExit("PostgreSQL service must have exactly one container address")
+          address = ipaddress.ip_address(addresses[0])
+          if not address.is_private or address.is_loopback:
+              raise SystemExit("PostgreSQL service address must be private and non-loopback")
+          print(address)
+          PY
+          )"
+          {
+            printf 'TEST_DATABASE_EXPECTED_CLIENT_PORT=%s\n' "$POSTGRES_HOST_PORT"
+            printf 'TEST_DATABASE_EXPECTED_SERVER_ADDRESS=%s\n' "$service_ip"
+            printf 'TEST_DATABASE_EXPECTED_SERVER_PORT=55437\n'
+            for variable in DATABASE_URL COLLECTOR_DATABASE_URL SEMANTIC_DATABASE_URL GMAIL_VIKUNJA_DATABASE_URL; do
+              value="${!variable}"
+              [[ "$value" == *"@127.0.0.1:55437/"* ]]
+              value="${value/:55437/:$POSTGRES_HOST_PORT}"
+              printf '%s=%s\n' "$variable" "$value"
+            done
+          } >> "$GITHUB_ENV"
       - run: uv run --project apps/api python -m app.database_access provision
       - run: uv run --project apps/api alembic upgrade head
       - run: uv run --project apps/api python -m app.database_access reconcile
@@ -122,22 +164,6 @@ jobs:
           shellcheck "${dialog_shell_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
           sh -n "${dialog_shell_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
           python3 -m py_compile infrastructure/vikunja-dialog-systemd/verify-quarantine
-      - name: Attest PostgreSQL service address
-        env:
-          POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
-        run: |
-          set -Eeuo pipefail
-          test -n "$POSTGRES_SERVICE_ID"
-          service_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$POSTGRES_SERVICE_ID")"
-          python3 - "$service_ip" <<'PY'
-          import ipaddress
-          import sys
-
-          address = ipaddress.ip_address(sys.argv[1])
-          if not address.is_private or address.is_loopback:
-              raise SystemExit("PostgreSQL service address must be private and non-loopback")
-          PY
-          printf 'TEST_DATABASE_EXPECTED_SERVER_ADDRESS=%s\n' "$service_ip" >> "$GITHUB_ENV"
       - run: cd apps/api && uv run pytest
       - run: uv run --project apps/api alembic check
       - run: pnpm format:check

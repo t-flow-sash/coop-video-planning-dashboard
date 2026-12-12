@@ -16,6 +16,11 @@ BASE_DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql+psycopg://coop:coop@127.0.0.1:5432/coop_test"
 )
 EXPECTED_SERVER_ADDRESS = os.environ.get("TEST_DATABASE_EXPECTED_SERVER_ADDRESS")
+EXPECTED_CLIENT_PORT = (
+    int(os.environ["TEST_DATABASE_EXPECTED_CLIENT_PORT"])
+    if os.environ.get("TEST_DATABASE_EXPECTED_CLIENT_PORT")
+    else None
+)
 EXPECTED_SERVER_PORT = (
     int(os.environ["TEST_DATABASE_EXPECTED_SERVER_PORT"])
     if os.environ.get("TEST_DATABASE_EXPECTED_SERVER_PORT")
@@ -70,6 +75,7 @@ def test_m1_to_head_preserves_six_seed_coops_and_audit_history() -> None:
             connection,
             BASE_DATABASE_URL,
             "test",
+            expected_client_port=EXPECTED_CLIENT_PORT,
             expected_server_address=EXPECTED_SERVER_ADDRESS,
             expected_server_port=EXPECTED_SERVER_PORT,
         )
@@ -216,6 +222,7 @@ def test_m1_to_head_preserves_six_seed_coops_and_audit_history() -> None:
                 connection,
                 BASE_DATABASE_URL,
                 "test",
+                expected_client_port=EXPECTED_CLIENT_PORT,
                 expected_server_address=EXPECTED_SERVER_ADDRESS,
                 expected_server_port=EXPECTED_SERVER_PORT,
             )
@@ -232,6 +239,7 @@ def test_operational_source_activation_downgrade_is_consumption_safe() -> None:
             connection,
             BASE_DATABASE_URL,
             "test",
+            expected_client_port=EXPECTED_CLIENT_PORT,
             expected_server_address=EXPECTED_SERVER_ADDRESS,
             expected_server_port=EXPECTED_SERVER_PORT,
         )
@@ -312,6 +320,7 @@ def test_operational_source_activation_downgrade_is_consumption_safe() -> None:
                 connection,
                 BASE_DATABASE_URL,
                 "test",
+                expected_client_port=EXPECTED_CLIENT_PORT,
                 expected_server_address=EXPECTED_SERVER_ADDRESS,
                 expected_server_port=EXPECTED_SERVER_PORT,
             )

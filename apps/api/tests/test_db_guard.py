@@ -70,9 +70,74 @@ def test_guard_allows_explicit_local_test_database(host: str) -> None:
     assert_safe_test_database(url, "test")
 
 
-def test_guard_allows_dedicated_self_hosted_runner_port() -> None:
-    url = "postgresql+psycopg://coop:coop@127.0.0.1:55435/coop_test"
-    assert_safe_test_database(url, "test")
+def test_guard_allows_only_exactly_attested_self_hosted_runner_port() -> None:
+    url = "postgresql+psycopg://coop:***@127.0.0.1:55437/coop_test"
+    assert_safe_test_database(url, "test", expected_client_port=55437)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_port"),
+    [
+        ("postgresql+psycopg://coop:***@127.0.0.1:55436/coop_test", 55437),
+        ("postgresql+psycopg://coop:***@127.0.0.1:55437/coop_test", 55438),
+    ],
+)
+def test_guard_rejects_wrong_or_colliding_attested_port(url: str, expected_port: int) -> None:
+    with pytest.raises(RuntimeError, match="Refusing destructive test cleanup"):
+        assert_safe_test_database(url, "test", expected_client_port=expected_port)
+
+
+def test_guard_rejects_dynamic_port_without_attestation() -> None:
+    url = "postgresql+psycopg://coop:***@127.0.0.1:55437/coop_test"
+    with pytest.raises(RuntimeError, match="Refusing destructive test cleanup"):
+        assert_safe_test_database(url, "test")
+
+
+def test_guard_rejects_attested_port_on_non_loopback_host() -> None:
+    url = "postgresql+psycopg://coop:***@192.0.2.10:55437/coop_test"
+    with pytest.raises(RuntimeError, match="Refusing destructive test cleanup"):
+        assert_safe_test_database(url, "test", expected_client_port=55437)
+
+
+def test_guard_rejects_engine_bound_to_port_colliding_with_attestation() -> None:
+    expected_url = "postgresql+psycopg://coop:***@127.0.0.1:55437/coop_test"
+    colliding_engine = create_engine("postgresql+psycopg://coop:***@127.0.0.1:55438/coop_test")
+    try:
+        with pytest.raises(RuntimeError, match="Refusing destructive test cleanup"):
+            assert_safe_test_engine(
+                colliding_engine,
+                expected_url,
+                "test",
+                expected_client_port=55437,
+            )
+    finally:
+        colliding_engine.dispose()
+
+
+def test_guard_rejects_foreign_listener_despite_client_port_attestation() -> None:
+    url = "postgresql+psycopg://coop:***@127.0.0.1:55437/coop_test"
+    engine = create_engine(url)
+    connection = MagicMock()
+    connection.engine = engine
+    connection.execute.return_value.mappings.return_value.one.return_value = {
+        "database_name": "coop_test",
+        "session_user": "coop",
+        "current_user": "coop",
+        "server_address": "172.17.0.99",
+        "server_port": 55437,
+    }
+    try:
+        with pytest.raises(RuntimeError, match="connected database identity differs"):
+            assert_safe_test_connection(
+                connection,
+                url,
+                "test",
+                expected_client_port=55437,
+                expected_server_address="172.17.0.3",
+                expected_server_port=55437,
+            )
+    finally:
+        engine.dispose()
 
 
 def test_guard_rejects_engine_bound_before_environment_mutation(
@@ -137,14 +202,21 @@ def test_container_nat_mapped_port_requires_explicit_internal_port_attestation()
         "server_port": 5432,
     }
     try:
-        with pytest.raises(RuntimeError, match="connected database identity differs"):
+        with pytest.raises(
+            RuntimeError, match="dynamic test port requires exact server attestation"
+        ):
             assert_safe_test_connection(
-                connection, url, "test", expected_server_address="172.17.0.2"
+                connection,
+                url,
+                "test",
+                expected_client_port=55435,
+                expected_server_address="172.17.0.2",
             )
         assert_safe_test_connection(
             connection,
             url,
             "test",
+            expected_client_port=55435,
             expected_server_address="172.17.0.2",
             expected_server_port=5432,
         )
