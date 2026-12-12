@@ -104,6 +104,18 @@ class BindingStore:
             raise ValueError("binding_attestation_invalid")
         return binding
 
+    def for_master(self, master_id: int) -> tuple[CaseBinding, ...]:
+        with sqlite3.connect(self.database) as connection:
+            identifiers = [
+                int(row[0])
+                for row in connection.execute(
+                    "SELECT coop_task_id FROM case_binding WHERE package_master_id=? "
+                    "ORDER BY coop_task_id",
+                    (master_id,),
+                )
+            ]
+        return tuple(self.require(identifier) for identifier in identifiers)
+
     def import_json(self, path: str | Path) -> int:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(payload, list):

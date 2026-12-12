@@ -9,6 +9,11 @@ DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-
 install -d -m 0700 "$backup_dir"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 sha=$(tr -d '[:space:]' < "$etc/source-sha")
+ceremony=${DIALOG_CEREMONY_ID:-ceremony-$(python3 -c 'import secrets; print(secrets.token_hex(24))')}
+case "$ceremony" in (*[!A-Za-z0-9_.:-]*|'') exit 2;; esac
+test ${#ceremony} -ge 16 && test ${#ceremony} -le 120
+printf '%s\n' "$ceremony" > "$etc/ceremony-id"
+chmod 0600 "$etc/ceremony-id"
 backup=
 before_version=0
 backup_digest=
@@ -36,13 +41,14 @@ result=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$state" \
 python3 - "$etc/migration-receipt.json" "$sha" "$before_version" "$backup" "$backup_digest" "$result" <<'PY'
 import json, pathlib, sys
 result = json.loads(sys.argv[6])
-if result.get("outcome") != "ok" or result.get("command") != "migrate":
+if result.get("outcome") != "ok" or result.get("command") != "migrate" or not result.get("ceremony_id"):
     raise SystemExit("migration result invalid")
 receipt = {
     "schema": 1,
     "source_sha": sys.argv[2],
     "from_version": int(sys.argv[3]),
-    "to_version": 7,
+    "to_version": 8,
+    "ceremony_id": result["ceremony_id"],
     "backup": sys.argv[4] or None,
     "backup_sha256": sys.argv[5] or None,
     "outcome": "ok",

@@ -18,6 +18,126 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
+@pytest.mark.parametrize(
+    "fault",
+    (
+        "after-backup",
+        "after-release",
+        "after-units",
+        "after-helpers-and-docs",
+        "before-quarantine",
+        "after-verification",
+    ),
+)
+def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
+    tmp_path: Path, fault: str
+) -> None:
+    root = tmp_path / fault
+    unit = root / "etc/systemd/system/coop-vikunja-dialog.service"
+    secret = root / "etc/coop-vikunja-dialog/runtime.env"
+    unit.parent.mkdir(parents=True)
+    secret.parent.mkdir(parents=True)
+    unit.write_text("old-unit\n")
+    secret.write_text("old-secret\n")
+    secret.chmod(0o600)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    result = subprocess.run(
+        [str(BASE / "install-bundle"), str(root), sha],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
+    )
+    assert result.returncode == 97
+    assert unit.read_text() == "old-unit\n"
+    assert secret.read_text() == "old-secret\n"
+    assert secret.stat().st_mode & 0o777 == 0o600
+    assert not (root / "usr/local/libexec/coop-vikunja-dialog").exists()
+    assert not (root / "usr/local/share/doc/coop-vikunja-dialog").exists()
+    assert not (root / f"opt/coop-vikunja-dialog/releases/{sha}").exists()
+
+
+def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+    import shutil
+    import sqlite3
+
+    root = tmp_path / "rollback"
+    helper = root / "usr/local/libexec/coop-vikunja-dialog"
+    etc = root / "etc/coop-vikunja-dialog"
+    state = root / "var/lib/coop-vikunja-dialog"
+    backups = state / "migration-backups"
+    helper.mkdir(parents=True)
+    etc.mkdir(parents=True)
+    backups.mkdir(parents=True)
+    for name in ("rollback-state", "verify-quarantine"):
+        shutil.copy2(BASE / name, helper / name)
+        (helper / name).chmod(0o755)
+    marker = etc / "restore-quarantine"
+    marker.write_text("quarantined\n")
+    marker.chmod(0o600)
+    current = state / "bridge.db"
+    backup = backups / "bridge-20261212T120000Z.db"
+    with sqlite3.connect(current) as connection:
+        connection.execute("PRAGMA user_version=8")
+        connection.execute("CREATE TABLE marker(value TEXT)")
+        connection.execute("INSERT INTO marker VALUES ('current')")
+    with sqlite3.connect(backup) as connection:
+        connection.execute("PRAGMA user_version=7")
+        connection.execute("CREATE TABLE marker(value TEXT)")
+        connection.execute("INSERT INTO marker VALUES ('backup')")
+    digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+    (etc / "migration-receipt.json").write_text(
+        json.dumps(
+            {
+                "backup": backup.name,
+                "backup_sha256": digest,
+                "from_version": 7,
+            }
+        )
+    )
+    failed = subprocess.run(
+        [str(helper / "rollback-state"), str(root)],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "DIALOG_ROLLBACK_FAIL_AT": "before-replace"},
+    )
+    assert failed.returncode != 0
+    with sqlite3.connect(current) as connection:
+        assert connection.execute("SELECT value FROM marker").fetchone() == ("current",)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    completed = subprocess.run(
+        [str(helper / "rollback-state"), str(root)],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    assert "integrity-verified" in completed.stdout
+    with sqlite3.connect(current) as connection:
+        assert connection.execute("SELECT value FROM marker").fetchone() == ("backup",)
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert current.stat().st_mode & 0o777 == 0o600
+
+
+def test_rollback_state_rejects_wal_sidecar_symlink() -> None:
+    script = (BASE / "rollback-state").read_text()
+    assert "state sidecar symlink rejected" in script
+    assert "BEGIN EXCLUSIVE" in script
+    assert "wal_checkpoint(TRUNCATE)" in script
+
+
 def _load_quarantine_verifier():
     loader = importlib.machinery.SourceFileLoader(
         "dialog_quarantine_verifier", str(BASE / "verify-quarantine")

@@ -115,6 +115,11 @@ class DialogRuntime:
             raise ValueError("runtime_gate_missing")
         self.gate.assert_writable(action)
 
+    def _claim_send(self, action_key: str) -> bool:
+        if self.gate is None or not hasattr(self.gate, "claim_send"):
+            raise ValueError("atomic_send_gate_missing")
+        return bool(self.gate.claim_send(action_key))
+
     def assert_armed(self) -> None:
         if self.gate is None or not hasattr(self.gate, "assert_armed"):
             raise ValueError("runtime_gate_missing")
@@ -195,6 +200,11 @@ class DialogRuntime:
                     "ALTER TABLE baseline_generation ADD COLUMN raw_input_denominator "
                     "INTEGER NOT NULL DEFAULT 0"
                 )
+            review_columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(review_ledger)")
+            }
+            if "body_sha256" not in review_columns:
+                connection.execute("ALTER TABLE review_ledger ADD COLUMN body_sha256 TEXT")
             self._repair_drafts(connection)
 
     def _repair_drafts(self, connection: sqlite3.Connection) -> None:
@@ -746,40 +756,68 @@ class DialogRuntime:
     def _materialize_review(self, comment: RuntimeComment, reason: str) -> None:
         code = re.sub(r"[^a-zA-Z0-9_.:-]", "_", reason)[:120] or "unknown"
         event_key = review_event_key(self.instance_key, comment.task_id, comment.comment_id, reason)
+        body = (
+            "REVIEW - keine automatische Aktion ausgeführt.\n"
+            f"Grund: {code}\nEvent-Key: {event_key}\n"
+            "Nächste Aktion: Sachlage prüfen und mit einem neuen Kommentar entscheiden."
+        )
+        body_sha = hashlib.sha256(body.encode()).hexdigest()
         with self._connect() as connection:
             connection.execute(
                 "INSERT INTO review_ledger(event_key,task_id,source_comment_id,status,"
-                "current_reason,attempts) VALUES (?,?,?,'RECORDED',?,1) "
+                "current_reason,body_sha256,attempts) VALUES (?,?,?,'RECORDED',?,?,1) "
                 "ON CONFLICT(event_key) DO UPDATE SET current_reason=excluded.current_reason,"
-                "attempts=review_ledger.attempts+1,updated_at=CURRENT_TIMESTAMP",
-                (event_key, comment.task_id, comment.comment_id, code),
+                "body_sha256=excluded.body_sha256,attempts=review_ledger.attempts+1,"
+                "updated_at=CURRENT_TIMESTAMP",
+                (event_key, comment.task_id, comment.comment_id, code, body_sha),
             )
-        existing = self.vikunja.comments_containing(comment.task_id, event_key)
-        if len(existing) > 1:
+        inventory = self.vikunja.list_project_comments(self.project_id)
+        marked = [
+            item
+            for item in inventory
+            if item.task_id == comment.task_id
+            and f"Event-Key: {event_key}" in item.text.splitlines()
+        ]
+        canonical = [
+            item
+            for item in marked
+            if item.actor_id == self.bot_user_id
+            and item.text == body
+            and not item.imported
+            and item.provenance_valid
+        ]
+        if marked and (len(marked) != 1 or len(canonical) != 1):
             with self._connect() as connection:
                 connection.execute(
                     "UPDATE review_ledger SET status='DUPLICATE' WHERE event_key=?", (event_key,)
                 )
-            raise RuntimeError("REVIEW_DUPLICATE")
-        if not existing:
-            body = (
-                "REVIEW - keine automatische Aktion ausgeführt.\n"
-                f"Grund: {code}\nEvent-Key: {event_key}\n"
-                "Nächste Aktion: Sachlage prüfen und mit einem neuen Kommentar entscheiden."
-            )
+            raise RuntimeError("REVIEW_PROVENANCE_CONFLICT")
+        if not canonical:
             try:
-                self._assert_writable("vikunja")
                 posted_id = self.vikunja.post_comment(comment.task_id, body, event_key=event_key)
             except (TimeoutError, OSError):
-                if len(self.vikunja.comments_containing(comment.task_id, event_key)) != 1:
-                    raise RuntimeError("REVIEW_WRITE_UNCERTAIN") from None
                 posted_id = 0
-            with self._connect() as connection:
-                connection.execute(
-                    "UPDATE review_ledger SET status='MATERIALIZED',vikunja_comment_id=?,"
-                    "updated_at=CURRENT_TIMESTAMP WHERE event_key=?",
-                    (posted_id or None, event_key),
-                )
+            inventory = self.vikunja.list_project_comments(self.project_id)
+            canonical = [
+                item
+                for item in inventory
+                if item.task_id == comment.task_id
+                and item.actor_id == self.bot_user_id
+                and item.text == body
+                and not item.imported
+                and item.provenance_valid
+            ]
+            if len(canonical) != 1:
+                raise RuntimeError("REVIEW_WRITE_UNCERTAIN")
+            posted_id = canonical[0].comment_id
+        else:
+            posted_id = canonical[0].comment_id
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE review_ledger SET status='MATERIALIZED',vikunja_comment_id=?,"
+                "body_sha256=?,updated_at=CURRENT_TIMESTAMP WHERE event_key=?",
+                (posted_id, body_sha, event_key),
+            )
 
     def deliver(self) -> None:
         with self._connect() as connection:
@@ -810,7 +848,6 @@ class DialogRuntime:
                     for comment in self.vikunja.list_project_comments(self.project_id)
                 )
                 if not already:
-                    self._assert_writable("vikunja")
                     self.vikunja.write_comment(
                         int(row["task_id"]), f"{status['output']}\n\n{marker}"
                     )
@@ -836,17 +873,27 @@ class DialogRuntime:
         )
 
     @staticmethod
-    def _related_ids(task: dict[str, object]) -> set[int]:
-        value = task.get("related_tasks", {})
+    def _all_relation_ids(task: dict[str, object]) -> set[int]:
+        value = task.get("related_tasks")
+        if not isinstance(value, dict) or not all(isinstance(kind, str) for kind in value):
+            raise ValueError("relations_unavailable")
         found: set[int] = set()
-        groups = value.values() if isinstance(value, dict) else []
-        for group in groups:
+        for group in value.values():
             if not isinstance(group, list):
-                continue
+                raise ValueError("relations_unavailable")
             for item in group:
-                if isinstance(item, dict) and isinstance(item.get("id"), int):
-                    found.add(int(item["id"]))
+                other = item.get("id") if isinstance(item, dict) else None
+                if (
+                    isinstance(other, bool)
+                    or not isinstance(other, int)
+                    or other <= 0
+                    or other in found
+                ):
+                    raise ValueError("relations_unavailable")
+                found.add(other)
         return found
+
+    _related_ids = _all_relation_ids
 
     @staticmethod
     def _has_relation(task: dict[str, object], kind: str, other_id: int) -> bool:
@@ -866,9 +913,22 @@ class DialogRuntime:
         if binding.delivery_kind == "package_master":
             if binding.video_task_id is not None or binding.package_master_id is not None:
                 raise ValueError("package_master_video_forbidden")
-            relations = coop.get("related_tasks")
-            if not isinstance(relations, dict):
-                raise ValueError("package_relations_unavailable")
+            master_relations = self._all_relation_ids(coop)
+            inventory_reader = getattr(self.vikunja, "task_inventory", None)
+            if not callable(inventory_reader):
+                raise ValueError("video_task_inventory_unavailable")
+            video_task_ids = tuple(inventory_reader(self.video_project_id))
+            if len(video_task_ids) != len(set(video_task_ids)) or any(
+                isinstance(item, bool) or not isinstance(item, int) or item <= 0
+                for item in video_task_ids
+            ):
+                raise ValueError("video_task_inventory_invalid")
+            if master_relations & set(video_task_ids):
+                raise ValueError("package_master_video_relation_forbidden")
+            for video_task_id in video_task_ids:
+                video = self.tasks.read(video_task_id)
+                if binding.coop_task_id in self._all_relation_ids(video):
+                    raise ValueError("package_master_video_relation_forbidden")
             return binding
         if binding.video_task_id is None:
             raise ValueError("video_binding_missing")
@@ -893,9 +953,9 @@ class DialogRuntime:
                 master, "subtask", binding.coop_task_id
             ) or not self._has_relation(coop, "parenttask", binding.package_master_id):
                 raise ValueError("package_relation_missing")
-            if self._has_relation(
-                master, "parenttask", binding.video_task_id
-            ) or self._has_relation(master, "subtask", binding.video_task_id):
+            if binding.video_task_id in self._all_relation_ids(
+                master
+            ) or binding.package_master_id in self._all_relation_ids(video):
                 raise ValueError("package_master_video_relation_forbidden")
             if self._muted(binding.package_master_id):
                 raise ValueError("muted")
@@ -1153,7 +1213,6 @@ class DialogRuntime:
                 raise ValueError("draft_presentation_provenance_invalid")
             presented = matches[0].comment_id
         else:
-            self._assert_writable("vikunja")
             presented = self.vikunja.post_comment(
                 comment.task_id,
                 expected,
@@ -1162,7 +1221,6 @@ class DialogRuntime:
         store.seal_challenge(
             draft.draft_id, event_key=event_key, payload_hash=digest, comment_id=presented
         )
-        self._assert_writable("vikunja")
         self.vikunja.move_bucket(comment.task_id, 13)
 
     def _handle_intent(self, comment: RuntimeComment) -> bool:
@@ -1257,7 +1315,6 @@ class DialogRuntime:
                     continue
                 if not due_ledger.begin_leg(due_key, leg):
                     raise RuntimeError("DUE_WRITE_UNCERTAIN")
-                self._assert_writable("vikunja")
                 try:
                     self.tasks.update_due(task_id, due)
                 except (TimeoutError, OSError) as error:
@@ -1273,7 +1330,6 @@ class DialogRuntime:
             if calendar_status == "RECORDED" and not due_ledger.begin_leg(due_key, "calendar"):
                 raise RuntimeError("CALENDAR_CLAIM_LOST")
             if calendar_status != "VERIFIED":
-                self._assert_writable("calendar")
                 event_id = self.calendar.project(
                     CalendarProjection(comment.task_id, binding.deliverable_key, due, title)
                 )
@@ -1304,12 +1360,11 @@ class DialogRuntime:
                 self.vikunja,
                 self.database,
                 lambda: self._fresh_partner_send(comment),
-                self._assert_writable,
+                self._claim_send,
             )
             store.approve_challenge(send.draft_id, comment_id=comment.comment_id)
             return True
         if decision.intent == "archive_only":
-            self._assert_writable("vikunja")
             self.vikunja.move_bucket(comment.task_id, 17)
             if self.vikunja.task_bucket(comment.task_id) != 17:
                 raise ValueError("archive_readback_failed")
@@ -1342,7 +1397,6 @@ class DialogRuntime:
             if video is None and decision.intent == "integration_link":
                 raise ValueError("integration_video_missing")
             if video is None:
-                self._assert_writable("vikunja")
                 try:
                     video = self.tasks.create_video(title, due)
                 except (TimeoutError, OSError):
@@ -1352,12 +1406,16 @@ class DialogRuntime:
             video_id = video.get("id")
             if not isinstance(video_id, int) or video_id <= 0:
                 raise ValueError("video_identity_invalid")
+            if decision.intent == "dedicated_video":
+                ensure_bucket = getattr(self.tasks, "ensure_video_bucket", None)
+                if not callable(ensure_bucket):
+                    raise ValueError("video_bucket_reconciliation_unavailable")
+                ensure_bucket(video_id)
             live_video = self.tasks.read(video_id)
             live_coop = self.tasks.read(comment.task_id)
             if not self._has_relation(
                 live_video, "subtask", comment.task_id
             ) or not self._has_relation(live_coop, "parenttask", video_id):
-                self._assert_writable("vikunja")
                 with contextlib.suppress(TimeoutError, OSError):
                     self.tasks.relate(video_id, comment.task_id)
                 live_video = self.tasks.read(video_id)
@@ -1390,7 +1448,6 @@ class DialogRuntime:
             if len(matches) != 1:
                 raise ValueError("bucket_target_ambiguous")
             target = matches.pop()
-            self._assert_writable("vikunja")
             self.vikunja.move_bucket(comment.task_id, target)
             if self.vikunja.task_bucket(comment.task_id) != target:
                 raise ValueError("bucket_readback_failed")

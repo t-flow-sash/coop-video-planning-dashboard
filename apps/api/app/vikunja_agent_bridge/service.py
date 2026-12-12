@@ -9,12 +9,26 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Protocol
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
+
+
+def _execute_script_transactional(connection: sqlite3.Connection, script: str) -> None:
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            sql = statement.strip().removesuffix(";").strip()
+            if sql:
+                connection.execute(sql)
+            statement = ""
+    if statement.strip():
+        raise ValueError("migration_script_incomplete")
 
 
 def sqlite_state_digest(database: Path) -> str:
@@ -62,6 +76,7 @@ def migrate(database: Path) -> int:
         current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if current_version > SCHEMA_VERSION:
             raise ValueError("state_schema_newer_than_runtime")
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS seen_comment (
@@ -112,7 +127,8 @@ def migrate(database: Path) -> int:
             )
             """
         )
-        connection.executescript(
+        _execute_script_transactional(
+            connection,
             """
             CREATE TABLE IF NOT EXISTS comment_admission (
                 instance_key TEXT NOT NULL, comment_id INTEGER NOT NULL,
@@ -194,18 +210,70 @@ def migrate(database: Path) -> int:
                 FOREIGN KEY(action_key) REFERENCES due_action(action_key)
             );
             CREATE TABLE IF NOT EXISTS runtime_write_budget (
-                run_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                generation INTEGER PRIMARY KEY,
+                activation_sha256 TEXT NOT NULL,
                 external_writes INTEGER NOT NULL DEFAULT 0,
-                partner_sends INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(run_id,generation)
+                partner_sends INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS activation_generation (
+                generation INTEGER PRIMARY KEY,
+                ceremony_id TEXT NOT NULL UNIQUE,
+                source_sha TEXT NOT NULL,
+                activation_sha256 TEXT NOT NULL UNIQUE,
+                receipt_bundle_sha256 TEXT NOT NULL,
+                state_digest TEXT NOT NULL,
+                binding_digest TEXT NOT NULL,
+                credential_fingerprint TEXT NOT NULL,
+                baseline_instance_key TEXT NOT NULL,
+                baseline_generation INTEGER NOT NULL,
+                max_external_writes INTEGER NOT NULL,
+                max_partner_sends INTEGER NOT NULL,
+                activated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS runtime_execution (
+                execution_id TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL REFERENCES activation_generation(generation),
+                state TEXT NOT NULL CHECK(state IN ('OPEN','CLOSED','ABORTED')),
+                started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS provider_mutation (
+                mutation_key TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL REFERENCES activation_generation(generation),
+                provider TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                request_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(
+                    status IN ('RECORDED','WRITE_UNCERTAIN','VERIFIED','REVIEW')
+                ),
+                provider_receipt TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS state_migration (
                 from_version INTEGER NOT NULL, to_version INTEGER NOT NULL,
                 before_digest TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(from_version,to_version)
             );
-            """
+            """,
         )
+        budget_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(runtime_write_budget)")
+        }
+        if "run_id" in budget_columns:
+            connection.execute("DROP TABLE runtime_write_budget")
+            connection.execute(
+                "CREATE TABLE runtime_write_budget (generation INTEGER PRIMARY KEY, "
+                "activation_sha256 TEXT NOT NULL, external_writes INTEGER NOT NULL DEFAULT 0, "
+                "partner_sends INTEGER NOT NULL DEFAULT 0)"
+            )
+        review_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(review_ledger)")
+        }
+        if "body_sha256" not in review_columns:
+            connection.execute("ALTER TABLE review_ledger ADD COLUMN body_sha256 TEXT")
         baseline_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(baseline_generation)")
         }
@@ -240,7 +308,8 @@ def migrate(database: Path) -> int:
             for row in connection.execute("PRAGMA table_info(case_binding)")
         }
         if case_columns.get("video_task_id") == 1:
-            connection.executescript(
+            _execute_script_transactional(
+                connection,
                 """
                 ALTER TABLE case_binding RENAME TO case_binding_legacy_v4;
                 CREATE TABLE case_binding (
@@ -251,7 +320,7 @@ def migrate(database: Path) -> int:
                 );
                 INSERT INTO case_binding SELECT * FROM case_binding_legacy_v4;
                 DROP TABLE case_binding_legacy_v4;
-                """
+                """,
             )
         connection.execute(
             "INSERT OR REPLACE INTO service_meta(key, value) VALUES ('schema_version', ?)",
@@ -284,6 +353,27 @@ def actor_preflight(client: ActorEvidence, *, human: int, bot: int, project_id: 
         raise ValueError("human_identity_missing")
 
 
+def all_relation_ids(task: dict[str, object]) -> set[int]:
+    groups = task.get("related_tasks")
+    if not isinstance(groups, dict) or not all(isinstance(kind, str) for kind in groups):
+        raise ValueError("relations_unavailable")
+    found: set[int] = set()
+    for rows in groups.values():
+        if not isinstance(rows, list):
+            raise ValueError("relations_unavailable")
+        for row in rows:
+            other = row.get("id") if isinstance(row, dict) else None
+            if (
+                isinstance(other, bool)
+                or not isinstance(other, int)
+                or other <= 0
+                or other in found
+            ):
+                raise ValueError("relations_unavailable")
+            found.add(other)
+    return found
+
+
 def provider_health_attestation(database: Path, client: Any) -> dict[str, object]:
     from app.vikunja_agent_bridge.bindings import CaseBinding
     from app.vikunja_agent_bridge.calendar_transport import GoogleCalendarClient
@@ -296,6 +386,12 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
     tasks = api.list_project_tasks(project_id)
     if not tasks:
         raise ValueError("project_inventory_empty")
+    video_tasks = api.list_project_tasks(video_project_id)
+    video_task_ids = {item.get("id") for item in video_tasks if isinstance(item, dict)}
+    if len(video_task_ids) != len(video_tasks) or any(
+        not isinstance(item, int) or isinstance(item, bool) or item <= 0 for item in video_task_ids
+    ):
+        raise ValueError("video_task_inventory_invalid")
     labels = api.list_labels()
     mute_id = int(os.environ["VIKUNJA_MUTE_LABEL_ID"])
     mute = [item for item in labels if item.get("id") == mute_id and item.get("title") == "mute"]
@@ -317,16 +413,17 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
         raise ValueError("binding_inventory_drift")
 
     def related(task: dict[str, object], kind: str, other: int) -> bool:
+        all_relation_ids(task)
         groups = task.get("related_tasks")
         rows = groups.get(kind) if isinstance(groups, dict) else None
         return isinstance(rows, list) and any(
             isinstance(row, dict) and row.get("id") == other for row in rows
         )
 
-    for raw in inventory:
-        if not isinstance(raw, dict):
-            raise ValueError("binding_inventory_invalid")
-        binding = CaseBinding(**raw)
+    if not all(isinstance(raw, dict) for raw in inventory):
+        raise ValueError("binding_inventory_invalid")
+    parsed_bindings = [CaseBinding(**raw) for raw in inventory]
+    for binding in parsed_bindings:
         stored = persisted.get(binding.coop_task_id)
         expected = (
             binding.deliverable_key,
@@ -340,9 +437,16 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
         coop = api.get_task(binding.coop_task_id)
         if coop.get("project_id") != project_id:
             raise ValueError("binding_project_mismatch")
+        coop_relations = all_relation_ids(coop)
         if binding.delivery_kind == "package_master":
             if binding.video_task_id is not None:
                 raise ValueError("package_master_video_forbidden")
+            if coop_relations & video_task_ids:
+                raise ValueError("package_master_video_relation_forbidden")
+            for video_task_id in video_task_ids:
+                video = api.get_task(video_task_id)
+                if binding.coop_task_id in all_relation_ids(video):
+                    raise ValueError("package_master_video_relation_forbidden")
             continue
         if binding.video_task_id is None:
             raise ValueError("binding_video_missing")
@@ -359,6 +463,10 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
                 coop, "parenttask", binding.package_master_id
             ):
                 raise ValueError("package_relation_mismatch")
+            if binding.video_task_id in all_relation_ids(
+                master
+            ) or binding.package_master_id in all_relation_ids(video):
+                raise ValueError("package_master_video_relation_forbidden")
     gmail = HttpGmailTransport()
     gmail.access_token()  # refresh plus live /profile fingerprint attestation
     calendar_id = os.environ["GOOGLE_CALENDAR_ID"]
@@ -386,7 +494,12 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
     }
 
 
-def health(database: Path, *, identity: dict[str, object] | None = None) -> dict[str, object]:
+def health(
+    database: Path,
+    *,
+    identity: dict[str, object] | None = None,
+    require_activation: bool = True,
+) -> dict[str, object]:
     if not database.is_file():
         raise ValueError("state_database_missing")
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
@@ -418,11 +531,30 @@ def health(database: Path, *, identity: dict[str, object] | None = None) -> dict
             raise ValueError("approval_challenge_unresolved")
         pending_reviews = int(
             connection.execute(
-                "SELECT COUNT(*) FROM review_ledger WHERE status='PENDING'"
+                "SELECT COUNT(*) FROM review_ledger WHERE status != 'MATERIALIZED'"
             ).fetchone()[0]
         )
         if pending_reviews:
             raise ValueError("review_ledger_unresolved")
+        open_admissions = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM comment_admission WHERE status NOT IN ('DONE','IGNORED')"
+            ).fetchone()[0]
+        )
+        if open_admissions:
+            raise ValueError("comment_admission_unresolved")
+        undelivered_runs = int(
+            connection.execute("SELECT COUNT(*) FROM dialog_run WHERE delivered != 1").fetchone()[0]
+        )
+        if undelivered_runs:
+            raise ValueError("dialog_run_undelivered")
+        provider_mutations = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM provider_mutation WHERE status != 'VERIFIED'"
+            ).fetchone()[0]
+        )
+        if provider_mutations:
+            raise ValueError("provider_mutation_unresolved")
     human, bot = actor_pins()
     if identity is None:
         raise ValueError("bot_identity_missing")
@@ -431,31 +563,20 @@ def health(database: Path, *, identity: dict[str, object] | None = None) -> dict
     source_sha = os.environ.get("DIALOG_SOURCE_SHA", "")
     quarantine_path = Path(os.environ.get("DIALOG_QUARANTINE_PATH", ""))
     quarantined = quarantine_path.exists()
-    activation_path = Path(os.environ.get("DIALOG_ACTIVATION_PATH", ""))
-    try:
-        activation = json.loads(activation_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError("activation_invalid") from error
-    if not isinstance(activation, dict) or set(activation) != {
-        "schema",
-        "source_sha",
-        "generation",
-        "armed",
-        "kill_switch",
-        "max_external_writes_per_run",
-        "max_partner_sends_per_run",
-    }:
-        raise ValueError("activation_invalid")
-    approved_sha = activation.get("source_sha")
-    if (
-        len(source_sha) != 40
-        or source_sha != approved_sha
-        or activation.get("schema") != 1
-        or not isinstance(activation.get("generation"), int)
-        or not isinstance(activation.get("armed"), bool)
-        or not isinstance(activation.get("kill_switch"), bool)
-    ):
-        raise ValueError("release_identity_mismatch")
+    from app.vikunja_agent_bridge.safety import RuntimeGate
+
+    activation: dict[str, object]
+    if require_activation:
+        activation = RuntimeGate(
+            database,
+            os.environ.get("DIALOG_ACTIVATION_PATH", ""),
+            quarantine_path,
+            source_sha,
+            bindings_path=os.environ.get("DIALOG_BINDINGS_PATH", ""),
+            environment=dict(os.environ),
+        ).status()
+    else:
+        activation = {"armed": False, "kill_switch": True}
     return {
         "outcome": "ok",
         "command": "health",
@@ -475,11 +596,55 @@ def health(database: Path, *, identity: dict[str, object] | None = None) -> dict
 def dispatch(argv: list[str]) -> str:
     command = argv[0] if argv else "health"
     database = Path(os.environ["DIALOG_STATE_DB"])
+    ceremony_id = os.environ.get("DIALOG_CEREMONY_ID", "")
+    if ceremony_id and re.fullmatch(r"[A-Za-z0-9_.:-]{16,120}", ceremony_id) is None:
+        raise ValueError("ceremony_id_invalid")
     if command == "migrate":
-        return json.dumps(
-            {"outcome": "ok", "command": "migrate", "seen_comments": migrate(database)}
+        payload: dict[str, object] = {
+            "outcome": "ok",
+            "command": "migrate",
+            "seen_comments": migrate(database),
+        }
+        if ceremony_id:
+            payload["ceremony_id"] = ceremony_id
+        return json.dumps(payload)
+    if command == "activation-context":
+        from app.vikunja_agent_bridge.safety import (
+            binding_digest,
+            control_state_digest,
+            credential_fingerprint,
         )
-    if command == "health":
+
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+            rows = connection.execute(
+                "SELECT instance_key,generation FROM baseline_generation WHERE state='SEALED'"
+            ).fetchall()
+        if len(rows) != 1:
+            raise ValueError("baseline_not_sealed")
+        return json.dumps(
+            {
+                "outcome": "ok",
+                "command": command,
+                "ceremony_id": ceremony_id,
+                "state_digest": control_state_digest(database),
+                "binding_digest": binding_digest(Path(os.environ["DIALOG_BINDINGS_PATH"])),
+                "credential_fingerprint": credential_fingerprint(dict(os.environ)),
+                "baseline_instance_key": str(rows[0][0]),
+                "baseline_generation": int(rows[0][1]),
+            }
+        )
+    if command == "register-activation":
+        from app.vikunja_agent_bridge.safety import register_activation
+
+        register_activation(
+            database,
+            Path(os.environ["DIALOG_ACTIVATION_PATH"]),
+            Path(os.environ["DIALOG_BINDINGS_PATH"]),
+            expected_source_sha=os.environ["DIALOG_SOURCE_SHA"],
+            environment=dict(os.environ),
+        )
+        return json.dumps({"outcome": "ok", "command": command, "ceremony_id": ceremony_id})
+    if command in {"health", "preflight"}:
         from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 
         client = VikunjaV2Client(
@@ -496,7 +661,10 @@ def dispatch(argv: list[str]) -> str:
             project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
         )
         identity = client.current_user()
-        base = health(database, identity=identity)
+        base = health(database, identity=identity, require_activation=command == "health")
+        base["command"] = command
+        if ceremony_id:
+            base["ceremony_id"] = ceremony_id
         base["checks"] = provider_health_attestation(database, client)
         return json.dumps(base)
     if command not in {"baseline", "shadow", "poll-once", "live", "poll"}:
@@ -509,10 +677,14 @@ def dispatch(argv: list[str]) -> str:
         result = runtime.shadow()
         if sqlite_state_digest(database) != shadow_before:
             raise ValueError("shadow_database_mutated")
-        return json.dumps({"outcome": "shadow", "command": "shadow", **result})
+        return json.dumps(
+            {"outcome": "shadow", "command": "shadow", **result, "ceremony_id": ceremony_id}
+        )
     if command == "baseline":
         receipt = runtime.baseline()
-        return json.dumps({"outcome": "ok", "command": command, **receipt})
+        return json.dumps(
+            {"outcome": "ok", "command": command, **receipt, "ceremony_id": ceremony_id}
+        )
     else:
         runtime.assert_armed()
         runtime.poll()

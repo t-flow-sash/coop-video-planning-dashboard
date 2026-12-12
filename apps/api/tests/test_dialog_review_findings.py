@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -10,7 +11,13 @@ import pytest
 from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
 from app.vikunja_agent_bridge.intents import DraftStore, interpret
 from app.vikunja_agent_bridge.operations import DueAction, DueActionLedger
-from app.vikunja_agent_bridge.safety import RuntimeGate
+from app.vikunja_agent_bridge.safety import (
+    RuntimeGate,
+    binding_digest,
+    control_state_digest,
+    credential_fingerprint,
+    register_activation,
+)
 
 pytestmark = pytest.mark.no_db
 
@@ -76,40 +83,163 @@ def test_package_master_has_no_video_and_deliverable_is_exact(tmp_path: Path) ->
     assert store.require(10).video_task_id is None
     with pytest.raises(ValueError, match="binding_invalid"):
         store.register(CaseBinding(12, "bad-master", 51, None, "package_master"))
+    assert store.for_master(10) == (deliverable,)
 
 
-def _activation(path: Path, *, armed: bool = True, killed: bool = False) -> None:
+def test_all_relation_inventory_is_strict_and_kind_agnostic() -> None:
+    from app.vikunja_agent_bridge.runtime import DialogRuntime
+
+    assert DialogRuntime._all_relation_ids(
+        {"related_tasks": {"related": [{"id": 50}], "duplicateof": [{"id": 51}]}}
+    ) == {50, 51}
+    for malformed in (
+        {},
+        {"related_tasks": []},
+        {"related_tasks": {1: []}},
+        {"related_tasks": {"related": {"id": 50}}},
+        {"related_tasks": {"related": ["bad"]}},
+        {"related_tasks": {"related": [{"id": True}]}},
+        {"related_tasks": {"related": [{"id": 50}, {"id": 50}]}},
+    ):
+        with pytest.raises(ValueError, match="relations_unavailable"):
+            DialogRuntime._all_relation_ids(malformed)
+
+
+def _activation(
+    path: Path,
+    state: Path,
+    bindings: Path,
+    environment: dict[str, str],
+    *,
+    armed: bool = True,
+    killed: bool = False,
+) -> None:
     path.write_text(
         json.dumps(
             {
-                "schema": 1,
+                "schema": 2,
                 "source_sha": "a" * 40,
                 "generation": 4,
+                "ceremony_id": "ceremony-test-0004",
+                "state_digest": control_state_digest(state),
+                "binding_digest": binding_digest(bindings),
+                "credential_fingerprint": credential_fingerprint(environment),
+                "receipt_bundle_sha256": "b" * 64,
+                "baseline_instance_key": "test-instance",
+                "baseline_generation": 1,
                 "armed": armed,
                 "kill_switch": killed,
-                "max_external_writes_per_run": 2,
-                "max_partner_sends_per_run": 1,
+                "max_external_writes_per_generation": 2,
+                "max_partner_sends_per_generation": 1,
             }
         )
     )
+    path.chmod(0o600)
 
 
 def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
     activation = tmp_path / "activation.json"
     quarantine = tmp_path / "quarantine"
     state = tmp_path / "state.db"
-    _activation(activation)
-    gate = RuntimeGate(state, activation, quarantine, "a" * 40)
+    bindings = tmp_path / "bindings.json"
+    bindings.write_text("[]")
+    environment = {
+        "GMAIL_ACCOUNT_SHA256": "c" * 64,
+        "VIKUNJA_TOKEN": "token",
+        "HERMES_API_KEY": "key",
+        "GOOGLE_CALENDAR_ID": "calendar",
+    }
+    from app.vikunja_agent_bridge.service import migrate
+
+    migrate(state)
+    with sqlite3.connect(state) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('test-instance',1,'SEALED',0,?,?,?,0,0,0,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("d" * 64, binding_digest(bindings), "a" * 40),
+        )
+    _activation(activation, state, bindings, environment)
+    register_activation(
+        state,
+        activation,
+        bindings,
+        expected_source_sha="a" * 40,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+    )
+    with pytest.raises(ValueError, match="activation_generation_not_monotone"):
+        register_activation(
+            state,
+            activation,
+            bindings,
+            expected_source_sha="a" * 40,
+            environment=environment,
+            activation_owner_uid=os.getuid(),
+        )
+    gate = RuntimeGate(
+        state,
+        activation,
+        quarantine,
+        "a" * 40,
+        bindings_path=bindings,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+    )
     gate.assert_writable("vikunja")
     gate.assert_writable("gmail_send")
+    restarted = RuntimeGate(
+        state,
+        activation,
+        quarantine,
+        "a" * 40,
+        bindings_path=bindings,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+    )
     with pytest.raises(ValueError, match="external_write_rate_exceeded"):
-        gate.assert_writable("calendar")
-    _activation(activation, killed=True)
+        restarted.assert_writable("calendar")
+    bindings.write_text('[{"tampered":true}]')
+    with pytest.raises(ValueError, match="activation_binding_drift"):
+        restarted.assert_armed()
+    bindings.write_text("[]")
+    changed_environment = {**environment, "VIKUNJA_TOKEN": "other-token"}
+    with pytest.raises(ValueError, match="activation_binding_drift"):
+        RuntimeGate(
+            state,
+            activation,
+            quarantine,
+            "a" * 40,
+            bindings_path=bindings,
+            environment=changed_environment,
+            activation_owner_uid=os.getuid(),
+        ).assert_armed()
+    with sqlite3.connect(state) as connection:
+        connection.execute("UPDATE baseline_generation SET denominator=1")
+    with pytest.raises(ValueError, match="activation_state_drift"):
+        restarted.assert_armed()
+    with sqlite3.connect(state) as connection:
+        connection.execute("UPDATE baseline_generation SET denominator=0")
+    _activation(activation, state, bindings, environment, killed=True)
     with pytest.raises(ValueError, match="kill_switch_active"):
-        RuntimeGate(state, activation, quarantine, "a" * 40).assert_writable("vikunja")
+        RuntimeGate(
+            state,
+            activation,
+            quarantine,
+            "a" * 40,
+            activation_owner_uid=os.getuid(),
+        ).assert_writable("vikunja")
     quarantine.write_text("quarantined\n")
     with pytest.raises(ValueError, match="restore_quarantine_active"):
-        RuntimeGate(state, activation, quarantine, "a" * 40).assert_writable("vikunja")
+        RuntimeGate(
+            state,
+            activation,
+            quarantine,
+            "a" * 40,
+            activation_owner_uid=os.getuid(),
+        ).assert_writable("vikunja")
 
 
 def test_due_action_is_claimed_before_any_leg_and_uncertain_never_retries(tmp_path: Path) -> None:
@@ -138,6 +268,52 @@ def test_baseline_schema_has_cutoff_generation_and_sealed_invariants(tmp_path: P
         "task_denominator",
         "raw_input_denominator",
     } <= columns
+
+
+@pytest.mark.parametrize(
+    ("statement", "reason"),
+    [
+        (
+            "INSERT INTO review_ledger(event_key,task_id,source_comment_id,status,"
+            "current_reason,attempts) VALUES ('review',1,1,'RECORDED','reason',1)",
+            "review_ledger_unresolved",
+        ),
+        (
+            "INSERT INTO comment_admission(instance_key,comment_id,task_id,status) "
+            "VALUES ('instance',1,1,'PENDING')",
+            "comment_admission_unresolved",
+        ),
+        (
+            "INSERT INTO dialog_run(admission_key,task_id,run_id,delivered) "
+            "VALUES ('admission',1,'run',0)",
+            "dialog_run_undelivered",
+        ),
+    ],
+)
+def test_health_blocks_unmaterialized_review_open_admission_and_stuck_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str, reason: str
+) -> None:
+    from app.vikunja_agent_bridge.service import health, migrate
+
+    database = tmp_path / "health.db"
+    migrate(database)
+    DraftStore(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('instance',1,'SEALED',0,?,?,?,0,0,0,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("a" * 64, "b" * 64, "c" * 40),
+        )
+        connection.execute(statement)
+    monkeypatch.setenv("DIALOG_HUMAN_USER_ID", "1")
+    monkeypatch.setenv("DIALOG_BOT_USER_ID", "2")
+    monkeypatch.setenv("DIALOG_SOURCE_SHA", "c" * 40)
+    monkeypatch.setenv("DIALOG_QUARANTINE_PATH", str(tmp_path / "quarantine"))
+    with pytest.raises(ValueError, match=reason):
+        health(database, identity={"id": 2, "is_admin": False}, require_activation=False)
 
 
 def test_review_event_key_is_stable_across_error_reasons() -> None:

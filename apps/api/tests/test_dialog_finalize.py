@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from app.vikunja_agent_bridge.finalizer import PartnerSend, finalize_partner_send
+from app.vikunja_agent_bridge.mailsend import SendLedger
 
 pytestmark = pytest.mark.no_db
 
@@ -84,7 +85,14 @@ def _send(**overrides: object) -> PartnerSend:
 
 
 def _finalize(send: PartnerSend, gmail: FakeGmail, vikunja: FakeVikunja, database):
-    return finalize_partner_send(send, gmail, vikunja, database, lambda: send, lambda action: None)
+    return finalize_partner_send(
+        send,
+        gmail,
+        vikunja,
+        database,
+        lambda: send,
+        SendLedger(database).begin_dispatch,
+    )
 
 
 def test_bucket_14_only_after_sent_evidence(tmp_path) -> None:
@@ -162,7 +170,7 @@ def test_changed_final_source_snapshot_blocks_provider_write(tmp_path) -> None:
             vikunja,
             tmp_path / "send.db",
             lambda: _send(muted=True),
-            lambda action: None,
+            lambda _action_key: True,
         )
 
     assert gmail.sends == 0

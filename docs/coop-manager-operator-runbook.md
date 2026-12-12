@@ -42,7 +42,7 @@ Zusätzlich CI-Gates aus `.github/workflows/ci.yml`, Container-Build, Non-root/r
 - Vikunja: URL, Bot-Token, Coop-Projekt/View, HA-Video-Projekt/View/Bucket;
 - Hermes: Runs-URL und API-Key;
 - Gmail: separate root-owned Datei `gmail-authorized-user.json` als systemd Credential, SHA-256-Fingerprint des erwarteten Accounts und stabiler `GMAIL_SOURCE_ID` für `[IN]`/`[OUT]`-Provenienz. Ein frei wählbarer Credential-Pfad in `runtime.env` wird abgewiesen;
-- Safety: `DIALOG_ACTIVATION_PATH`, `DIALOG_QUARANTINE_PATH`; der Installer erzeugt eine disarmed/kill-switch-aktive Activation-Datei.
+- Safety: `DIALOG_ACTIVATION_PATH`, `DIALOG_QUARANTINE_PATH`; der Installer entfernt jede alte Activation und hinterlässt ausschließlich die Quarantäne. Eine Activation entsteht erst nach vollständiger Ceremony-Prüfung.
 
 Werte nie ausgeben. Nur Existenz, Eigentümer/Modus und nicht umkehrbare Fingerprints attestieren.
 
@@ -59,7 +59,7 @@ systemctl is-enabled coop-vikunja-dialog.timer  # erwartet: disabled
 systemctl is-active coop-vikunja-dialog.timer   # erwartet: inactive
 ```
 
-Danach installierte Dateien, Source-Pin, Runtime-Hash und `expected-release.sha256` rücklesen. Die vorhandene SQLite-State-Datei wird nicht ersetzt. Installation endet immer dormant, quarantänisiert, `armed=false`, `kill_switch=true`; Aktivierung ist ein eigener Vorgang.
+Danach installierte Dateien, Source-Pin, Runtime-Hash und `expected-release.sha256` rücklesen. Die Manifeste attestieren auch `/usr/local/share/doc/coop-vikunja-dialog/README.md` und `BEDIENUNG.md`. Die vorhandene SQLite-State-Datei wird nicht ersetzt. Installation endet immer dormant und quarantänisiert; es gibt weder Activation noch Arm-Marker. Der Installer sichert vor dem ersten Write den vollständigen kontrollierten Zielbaum und stellt bei jedem Fault-Point bestehende Bytes wieder her sowie neu erzeugte Pfade zurück.
 
 ## Migration und Health
 
@@ -91,7 +91,7 @@ sudo /usr/local/libexec/coop-vikunja-dialog/quarantine set
 sudo /usr/local/libexec/coop-vikunja-dialog/migrate-state
 ```
 
-`migrate-state` benutzt die SQLite-Backup-API, schreibt eine gehashte `migration-receipt.json` und lässt den Writer quarantänisiert. Ein State mit neuerer Schemaversion wird fail-closed abgelehnt. `rollback-state` akzeptiert ausschließlich das im Receipt gebundene Backup und dessen SHA-256.
+`migrate-state` benutzt die SQLite-Backup-API, erzeugt eine einmalige Ceremony-ID, bindet sie in `migration-receipt.json` und lässt den Writer quarantänisiert. Ein State mit neuerer Schemaversion wird fail-closed abgelehnt. `rollback-state` akzeptiert ausschließlich das im Receipt gebundene Backup und dessen SHA-256, verlangt gestoppten Service/Timer, nimmt einen exklusiven SQLite-Lock, checkpointet WAL, lehnt Sidecar-Symlinks ab, entfernt WAL/SHM sicher und prüft Integrität sowie Schemaversion vor und nach dem atomaren Austausch.
 
 ## No-Catch-up-Baseline
 
@@ -140,15 +140,15 @@ Jeder Shadow-Record muss mindestens `comments`, `inbounds`, `bindings`, `package
 
 Vor jedem Poll attestiert die Runtime außerdem Hermes-Run-Submission, Status, Unknown-Reconciliation sowie durable Idempotency mit mindestens 86.400 Sekunden Retention. Fehlt diese Zusage, erfolgt kein Submit.
 
-Nach Baseline und Shadows den vollständigen Live-Health-Read ausführen und als root-owned Receipt speichern:
+Nach Baseline und Shadows den vollständigen, noch nicht sendefähigen Live-Preflight ausführen und als root-owned Receipt speichern:
 
 ```bash
-sudo /usr/local/libexec/coop-vikunja-dialog/run health \
+sudo /usr/local/libexec/coop-vikunja-dialog/run preflight \
   | sudo tee /etc/coop-vikunja-dialog/health-receipt.json >/dev/null
 sudo chmod 0600 /etc/coop-vikunja-dialog/health-receipt.json
 ```
 
-`health` prüft State-/Schemaversion, exakt eine versiegelte Baseline, offene Uncertain-Ledger, Human-/Bot-Pins, Source-/Activation-SHA, Coop- und Video-Projekt, `mute`-Label, jedes persistierte und gelieferte Binding, Projektidentität, beide Relationsrichtungen, Gmail-Profil, Kalender-ID sowie Hermes-Durable-Idempotency. `quarantined=true` ist vor Aktivierung erwartet; ein fehlendes Gate ist trotzdem ein Fehler.
+`preflight` prüft ohne sendefähige Activation State-/Schemaversion, exakt eine versiegelte Baseline, `RECORDED`-/Uncertain-/REVIEW-Ledger, offene Admissions, undeliverte Hermes-Runs, Human-/Bot-Pins, Coop- und Video-Projekt, `mute`-Label, jedes persistierte Binding, die vollständig paginierte Topologie in allen Relationsrichtungen, Gmail-Profil, Kalender-ID sowie Hermes-Durable-Idempotency. Nach registrierter Activation führt `health` dieselben Prüfungen plus exakte SHA-, Ceremony-, State-, Binding-, Credential- und Budget-Bindung aus.
 
 ## Aktivierung nach Reviewer-PASS
 
@@ -156,8 +156,8 @@ Erst nach unabhängigem PASS für denselben SHA/Tree/Image-Digest:
 
 1. State erneut sichern und Gmail/Vikunja neu lesen.
 2. Outbox `0`, `SEND_READY=0`, keine geerbte Approval belegen.
-3. Externes `review-b-pass.json` mit `source_sha` und `verdict=B-PASS` root-owned `0600` ablegen.
-4. `sudo /usr/local/libexec/coop-vikunja-dialog/activate / <EXACT_SHA> <NEUE_GENERATION>` ausführen. Das Script validiert Migration, Baseline, beide identischen Shadows, Health und B-PASS, schreibt Activation atomar und startet **keinen** Timer.
+3. Externes `review-b-pass.json` mit `source_sha`, `verdict=B-PASS` und derselben Ceremony-ID root-owned `0600` ablegen. Migration, Baseline, beide Shadows und Preflight müssen ebenfalls exakt diese ID tragen.
+4. `sudo /usr/local/libexec/coop-vikunja-dialog/activate / <EXACT_SHA> <NEUE_GENERATION>` ausführen. Das Script validiert alle Receipts, bindet deren Bundle-Hash, logischen SQLite-Control-Digest, Binding-Digest, Credential-Fingerprint und Exact-SHA an eine einmalige Ceremony-ID und registriert eine strikt höhere Generation atomar in SQLite. Es startet **keinen** Timer.
 5. Timer erst in einer getrennten, protokollierten Aktivierung einschalten und genau einen ersten no-send Lauf beobachten.
 6. Unit-/Timer-Zustand, JSON-Journal, SQLite-Integrität und Provider-Write-Zähler rücklesen.
 
@@ -184,7 +184,7 @@ Dann:
 5. Event-Key-Dubletten und letzten Inbound prüfen;
 6. erst nach Root Cause, Fix, Exact-SHA-Review, frischer Baseline und zwei neuen Shadows wieder armen.
 
-Quarantäne wird von CLI und Runtime vor **jedem** Hermes-, Vikunja-, Calendar- und Gmail-Write live neu gelesen. Zusätzlich begrenzt die Activation-Generation externe Writes und Partner-Sends persistent pro Run; Prozessneustart oder direkter CLI-Aufruf setzt das Budget nicht still zurück. Das Setzen der Quarantäne löscht keine Reconciliation-State-Daten.
+Quarantäne, Activation und Kill-Switch werden unmittelbar vor **jedem einzelnen** Hermes-, Vikunja-, Calendar- und Gmail-Provider-Write geprüft. Auch „Task anlegen“ und „danach Bucket setzen“ verbrauchen zwei separat persistierte Mutationsplätze. Die Activation-Generation begrenzt externe Writes und Partner-Sends dauerhaft pro Generation; PID, Prozessneustart oder direkter CLI-Aufruf setzen das Budget nicht zurück. State-, Binding-, Credential-, Receipt- oder SHA-Drift invalidiert das Gate. Das Setzen der Quarantäne löscht keine Reconciliation-State-Daten.
 
 ## Rollback
 
@@ -192,7 +192,7 @@ Rollback pinnt die zuletzt attestierte Release, nicht einen beliebigen Checkout:
 
 1. Timer/Service stoppen und Arm-Marker entfernen.
 2. Aktuellen State unverändert sichern – Outbox-/Uncertain-Daten nie verwerfen.
-3. Mit `rollback / <PREVIOUS_EXACT_SHA>` den vorhandenen attestierten Release dormant pinnen; das Script schreibt eine disarmed/kill-switch-aktive Activation-Datei.
+3. Mit `rollback / <PREVIOUS_EXACT_SHA>` den vorhandenen attestierten Release dormant pinnen; Activation und Arm-Marker bleiben entfernt, die Quarantäne bleibt aktiv.
 4. Datenbank nur mit `rollback-state /` aus dem gehashten Migrations-Receipt zurückrollen. Ohne kompatibles Receipt Code vorwärts reparieren.
 5. `health`, Identity, Schema und read-only Reconciliation ausführen.
 6. neue No-Catch-up-Baseline und zwei Shadows; kein Catch-up.

@@ -113,12 +113,16 @@ class World:
             "title": title,
             "due_date": due,
             "hex_color": "009e73",
+            "bucket_id": 1,
         }
         self.tasks[task_id] = task
         if self.create_lost_ack:
             self.create_lost_ack = False
             raise TimeoutError("create_ack_lost")
         return dict(task)
+
+    def ensure_video_bucket(self, task_id: int) -> None:
+        self.tasks[task_id]["bucket_id"] = 7
 
     def relate(self, parent_id: int, child_id: int) -> None:
         self.tasks[parent_id].setdefault("related_tasks", {}).setdefault("subtask", []).append(
@@ -191,6 +195,10 @@ class WorldGate:
 
     def assert_armed(self) -> None:
         return None
+
+    def claim_send(self, action_key: str) -> bool:
+        assert action_key
+        return True
 
 
 def _runtime(tmp_path, world: World) -> DialogRuntime:

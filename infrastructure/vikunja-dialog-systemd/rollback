@@ -10,8 +10,6 @@ test -d "$root/opt/coop-vikunja-dialog/releases/$previous"
 printf '%s\n' "$previous" > "$root/etc/coop-vikunja-dialog/source-sha.new"
 chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha.new"
 mv -f "$root/etc/coop-vikunja-dialog/source-sha.new" "$root/etc/coop-vikunja-dialog/source-sha"
-printf '{"schema":1,"source_sha":"%s","generation":0,"armed":false,"kill_switch":true,"max_external_writes_per_run":1,"max_partner_sends_per_run":1}\n' "$previous" \
-  > "$root/etc/coop-vikunja-dialog/activation.json.new"
-chmod 0600 "$root/etc/coop-vikunja-dialog/activation.json.new"
-mv -f "$root/etc/coop-vikunja-dialog/activation.json.new" "$root/etc/coop-vikunja-dialog/activation.json"
+rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
+  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
 echo "rolled back dormant to $previous; state preserved"

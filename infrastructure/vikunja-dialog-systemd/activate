@@ -9,15 +9,27 @@ case "$generation" in (*[!0-9]*|'0'|'') exit 2;; esac
 base="$root/etc/coop-vikunja-dialog"
 test "$(tr -d '[:space:]' < "$base/source-sha")" = "$sha"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-python3 - "$base" "$sha" <<'PY'
-import json, pathlib, re, sys
-base=pathlib.Path(sys.argv[1]); sha=sys.argv[2]
+test -f "$base/ceremony-id" && test ! -L "$base/ceremony-id"
+ceremony=$(tr -d '[:space:]' < "$base/ceremony-id")
+case "$ceremony" in (*[!A-Za-z0-9_.:-]*|'') exit 2;; esac
+test ${#ceremony} -ge 16 && test ${#ceremony} -le 120
+context=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-context)
+python3 - "$base" "$sha" "$generation" "$ceremony" "$context" <<'PY'
+import hashlib, json, os, pathlib, re, sys
+base=pathlib.Path(sys.argv[1]); sha=sys.argv[2]; generation=int(sys.argv[3]); ceremony=sys.argv[4]
+context=json.loads(sys.argv[5])
+
 def load(name):
-    value=json.loads((base/name).read_text())
+    path=base/name
+    if path.is_symlink(): raise SystemExit(f"{name}: symlink rejected")
+    value=json.loads(path.read_text())
     if not isinstance(value,dict): raise SystemExit(f"{name}: invalid")
+    if value.get("ceremony_id") != ceremony: raise SystemExit(f"{name}: ceremony mismatch")
     return value
+
 migration=load("migration-receipt.json")
-if migration.get("schema") != 1 or migration.get("source_sha") != sha or migration.get("outcome") != "ok" or migration.get("to_version") != 7:
+if migration.get("schema") != 1 or migration.get("source_sha") != sha or migration.get("outcome") != "ok" or migration.get("to_version") != 8:
     raise SystemExit("migration receipt invalid")
 baseline=load("baseline-receipt.json")
 if baseline.get("source_sha") != sha or baseline.get("state") != "SEALED" or any(baseline.get(k) != 0 for k in ("runs","drafts","approvals","outbox")):
@@ -34,19 +46,55 @@ if review.get("source_sha") != sha or review.get("verdict") != "B-PASS":
     raise SystemExit("review receipt invalid")
 health=load("health-receipt.json")
 checks=health.get("checks")
-if health.get("outcome") != "ok" or health.get("source_sha") != sha or not isinstance(checks,dict):
+if health.get("outcome") != "ok" or health.get("command") != "preflight" or health.get("source_sha") != sha or not isinstance(checks,dict):
     raise SystemExit("health receipt invalid")
 if any(checks.get(key) != "attested" for key in ("gmail","calendar","hermes")):
     raise SystemExit("provider health receipt invalid")
 for key in ("inventory_digest","binding_inventory_digest"):
     if not re.fullmatch(r"[0-9a-f]{64}",str(baseline.get(key,""))):
         raise SystemExit("baseline digest invalid")
+required=("state_digest","binding_digest","credential_fingerprint","baseline_instance_key","baseline_generation")
+if context.get("outcome") != "ok" or context.get("ceremony_id") != ceremony or any(key not in context for key in required):
+    raise SystemExit("activation context invalid")
+for key in ("state_digest","binding_digest","credential_fingerprint"):
+    if not re.fullmatch(r"[0-9a-f]{64}",str(context[key])):
+        raise SystemExit("activation context digest invalid")
+receipt_names=("migration-receipt.json","baseline-receipt.json","shadow-a.json","shadow-b.json","review-b-pass.json","health-receipt.json")
+receipt_hashes={name:hashlib.sha256((base/name).read_bytes()).hexdigest() for name in receipt_names}
+bundle=hashlib.sha256(json.dumps(receipt_hashes,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+activation={
+    "schema":2,
+    "source_sha":sha,
+    "generation":generation,
+    "ceremony_id":ceremony,
+    "state_digest":context["state_digest"],
+    "binding_digest":context["binding_digest"],
+    "credential_fingerprint":context["credential_fingerprint"],
+    "receipt_bundle_sha256":bundle,
+    "baseline_instance_key":context["baseline_instance_key"],
+    "baseline_generation":context["baseline_generation"],
+    "armed":True,
+    "kill_switch":False,
+    "max_external_writes_per_generation":20,
+    "max_partner_sends_per_generation":1,
+}
+tmp=base/f".activation.json.{os.getpid()}"
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try:
+    payload=(json.dumps(activation,sort_keys=True,separators=(",",":"))+"\n").encode()
+    os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally:
+    os.close(fd)
+os.replace(tmp,base/"activation.json")
+directory=os.open(base,os.O_RDONLY|os.O_DIRECTORY)
+os.fsync(directory); os.close(directory)
 PY
-tmp="$base/.activation.json.$$"
-printf '{"schema":1,"source_sha":"%s","generation":%s,"armed":true,"kill_switch":false,"max_external_writes_per_run":10,"max_partner_sends_per_run":1}\n' "$sha" "$generation" > "$tmp"
-chmod 0600 "$tmp"
-mv -f "$tmp" "$base/activation.json"
+if ! DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/run" register-activation >/dev/null; then
+  rm -f "$base/activation.json"
+  exit 1
+fi
 rm -f "$base/restore-quarantine"
 printf '%s\n' armed > "$base/armed"
 chmod 0600 "$base/armed"
-echo "activation prepared; timer not started"
+echo "activation registered; timer not started"

@@ -24,7 +24,9 @@ class FakeVikunja:
 
     def write_comment(self, task_id: int, body: str) -> int:
         self.written.append((task_id, body))
-        return 500 + len(self.written)
+        comment_id = 500 + len(self.written)
+        self.comments.append(RuntimeComment(3, task_id, comment_id, 2, body, False))
+        return comment_id
 
     def comments_containing(self, task_id: int, event_key: str) -> list[str]:
         marker = f"Event-Key: {event_key}"

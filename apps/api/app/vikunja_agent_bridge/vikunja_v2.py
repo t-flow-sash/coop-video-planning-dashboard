@@ -13,6 +13,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Protocol
 
 
@@ -68,6 +69,7 @@ class VikunjaV2Client:
         video_view_id: int | None = None,
         video_bucket_id: int | None = None,
         http: HttpTransport | None = None,
+        write_gate: Callable[[str], None] | None = None,
     ) -> None:
         self.base_url = (base_url or os.environ.get("VIKUNJA_BASE_URL", "")).rstrip("/")
         self.token = token if token is not None else os.environ.get("VIKUNJA_TOKEN", "")
@@ -88,6 +90,15 @@ class VikunjaV2Client:
         if not self.token or self.project_id <= 0 or self.view_id <= 0:
             raise VikunjaError("vikunja_config_missing")
         self._http = http or UrllibTransport()
+        self._write_gate = write_gate
+
+    def set_write_gate(self, gate: Callable[[str], None]) -> None:
+        self._write_gate = gate
+
+    def _before_write(self, operation: str) -> None:
+        if self._write_gate is None:
+            raise VikunjaError("write_gate_missing")
+        self._write_gate(f"vikunja:{operation}")
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
@@ -103,6 +114,61 @@ class VikunjaV2Client:
     def get_task(self, task_id: int) -> dict[str, object]:
         return self._get(f"/tasks/{task_id}")
 
+    def _paginate(self, path: str, *, per_page: int) -> list[dict[str, object]]:
+        collected: list[dict[str, object]] = []
+        seen_ids: set[int] = set()
+        expected_pages: int | None = None
+        expected_total: int | None = None
+        page = 1
+        while True:
+            separator = "&" if "?" in path else "?"
+            status, payload = self._http.request(
+                "GET",
+                f"{self.base_url}/api/v2{path}{separator}page={page}&per_page={per_page}",
+                headers=self._headers(),
+            )
+            items = payload.get("items")
+            reported_page = payload.get("page")
+            reported_pages = payload.get("total_pages")
+            reported_total = payload.get("total")
+            if (
+                status != 200
+                or not isinstance(items, list)
+                or not all(isinstance(item, dict) for item in items)
+                or isinstance(reported_page, bool)
+                or not isinstance(reported_page, int)
+                or reported_page != page
+                or isinstance(reported_pages, bool)
+                or not isinstance(reported_pages, int)
+                or not 1 <= reported_pages <= 100
+                or isinstance(reported_total, bool)
+                or not isinstance(reported_total, int)
+                or reported_total < 0
+            ):
+                raise VikunjaError("vikunja_pagination_invalid")
+            if expected_pages is None:
+                expected_pages = reported_pages
+                expected_total = reported_total
+            elif reported_pages != expected_pages or reported_total != expected_total:
+                raise VikunjaError("vikunja_pagination_invalid")
+            for item in items:
+                raw_id = item.get("id")
+                if (
+                    isinstance(raw_id, bool)
+                    or not isinstance(raw_id, int)
+                    or raw_id <= 0
+                    or raw_id in seen_ids
+                ):
+                    raise VikunjaError("vikunja_pagination_invalid")
+                seen_ids.add(raw_id)
+                collected.append(item)
+            if page == expected_pages:
+                break
+            page += 1
+        if expected_total != len(collected):
+            raise VikunjaError("vikunja_pagination_invalid")
+        return collected
+
     def task_bucket(self, task_id: int) -> int:
         task = self.get_task(task_id)
         bucket = task.get("bucket_id")
@@ -111,23 +177,7 @@ class VikunjaV2Client:
         return bucket
 
     def list_comments(self, task_id: int) -> list[dict[str, object]]:
-        collected: list[dict[str, object]] = []
-        page = 1
-        total_pages = 1
-        while page <= total_pages:
-            payload = self._get(f"/tasks/{task_id}/comments?page={page}&per_page=50")
-            items = payload.get("items")
-            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-                raise VikunjaError("vikunja_pagination_invalid")
-            collected.extend(items)
-            reported = payload.get("total_pages")
-            if not isinstance(reported, int) or reported < 1:
-                raise VikunjaError("vikunja_pagination_invalid")
-            total_pages = reported
-            page += 1
-            if page > 100:
-                raise VikunjaError("vikunja_pagination_invalid")
-        return collected
+        return self._paginate(f"/tasks/{task_id}/comments", per_page=50)
 
     def comments_containing(self, task_id: int, event_key: str) -> list[str]:
         marker = f"Event-Key: {event_key}"
@@ -147,6 +197,7 @@ class VikunjaV2Client:
             return 0
         encoded = json.dumps({"comment": body}).encode()
         try:
+            self._before_write("post_comment")
             status, payload = self._http.request(
                 "POST",
                 f"{self.base_url}/api/v2/tasks/{task_id}/comments",
@@ -172,6 +223,7 @@ class VikunjaV2Client:
         encoded = json.dumps({"task_id": task_id}).encode()
         path = f"/projects/{self.project_id}/views/{self.view_id}/buckets/{bucket_id}/tasks"
         try:
+            self._before_write("move_bucket")
             status, payload = self._http.request(
                 "PUT",
                 f"{self.base_url}/api/v2{path}",
@@ -188,25 +240,10 @@ class VikunjaV2Client:
             raise VikunjaError("vikunja_bucket_uncertain")
 
     def list_project_tasks(self, project_id: int) -> list[dict[str, object]]:
-        collected: list[dict[str, object]] = []
-        page = 1
-        total_pages = 1
-        while page <= total_pages:
-            status, payload = self._http.request(
-                "GET",
-                f"{self.base_url}/api/v2/projects/{project_id}/tasks?page={page}&per_page=100",
-                headers=self._headers(),
-            )
-            items = payload.get("items")
-            reported = payload.get("total_pages")
-            if status != 200 or not isinstance(items, list) or not isinstance(reported, int):
-                raise VikunjaError("vikunja_pagination_invalid")
-            collected.extend(item for item in items if isinstance(item, dict))
-            total_pages = reported
-            page += 1
-            if page > 100:
-                raise VikunjaError("vikunja_pagination_invalid")
-        return collected
+        return self._paginate(f"/projects/{project_id}/tasks", per_page=100)
+
+    def list_project_members(self, project_id: int) -> list[dict[str, object]]:
+        return self._paginate(f"/projects/{project_id}/users", per_page=100)
 
     def list_labels(self) -> list[dict[str, object]]:
         payload = self._get("/labels?page=1&per_page=100")
@@ -266,6 +303,7 @@ class VikunjaV2Client:
         target_project = project_id or self.video_project_id
         if self.video_view_id <= 0 or self.video_bucket_id <= 0:
             raise VikunjaError("video_bucket_config_missing")
+        self._before_write("create_task")
         status, payload = self._http.request(
             "POST",
             f"{self.base_url}/api/v2/projects/{target_project}/tasks",
@@ -276,15 +314,7 @@ class VikunjaV2Client:
         if status not in {200, 201} or not isinstance(raw_task_id, int):
             raise VikunjaError("video_create_failed")
         task_id = raw_task_id
-        status, _moved = self._http.request(
-            "PUT",
-            f"{self.base_url}/api/v2/projects/{target_project}/views/"
-            f"{self.video_view_id}/buckets/{self.video_bucket_id}/tasks",
-            headers={**self._headers(), "Content-Type": "application/json"},
-            body=json.dumps({"task_id": task_id}).encode(),
-        )
-        if status != 200:
-            raise VikunjaError("video_bucket_failed")
+        self.ensure_video_bucket(task_id, project_id=target_project)
         observed = self.get_task(task_id)
         if (
             observed.get("project_id") != target_project
@@ -294,6 +324,26 @@ class VikunjaV2Client:
         ):
             raise VikunjaError("video_create_readback_failed")
         return observed
+
+    def ensure_video_bucket(self, task_id: int, *, project_id: int | None = None) -> None:
+        target_project = project_id or self.video_project_id
+        if self.task_bucket(task_id) == self.video_bucket_id:
+            return
+        self._before_write("move_created_task")
+        try:
+            status, _moved = self._http.request(
+                "PUT",
+                f"{self.base_url}/api/v2/projects/{target_project}/views/"
+                f"{self.video_view_id}/buckets/{self.video_bucket_id}/tasks",
+                headers={**self._headers(), "Content-Type": "application/json"},
+                body=json.dumps({"task_id": task_id}).encode(),
+            )
+        except (TimeoutError, urllib.error.URLError) as error:
+            if self.task_bucket(task_id) == self.video_bucket_id:
+                return
+            raise VikunjaError("video_bucket_uncertain") from error
+        if status != 200 and self.task_bucket(task_id) != self.video_bucket_id:
+            raise VikunjaError("video_bucket_uncertain")
 
     @staticmethod
     def _has_relation(task: dict[str, object], kind: str, other_id: int) -> bool:
@@ -312,6 +362,7 @@ class VikunjaV2Client:
             child, "parenttask", parent_id
         ):
             return
+        self._before_write("create_relation")
         status, _payload = self._http.request(
             "PUT",
             f"{self.base_url}/api/v2/tasks/{parent_id}/relations",
@@ -337,13 +388,9 @@ class VikunjaV2Client:
 
     def project_actor_ids(self, project_id: int) -> set[int]:
         actors: set[int] = set()
-        for task in self.list_project_tasks(project_id):
-            task_id = task.get("id")
-            if not isinstance(task_id, int):
-                continue
-            for comment in self.list_comments(task_id):
-                author = comment.get("author")
-                actor = author.get("id") if isinstance(author, dict) else None
-                if isinstance(actor, int):
-                    actors.add(actor)
+        for member in self.list_project_members(project_id):
+            actor = member.get("id")
+            if not isinstance(actor, int) or isinstance(actor, bool) or actor <= 0:
+                raise VikunjaError("vikunja_pagination_invalid")
+            actors.add(actor)
         return actors

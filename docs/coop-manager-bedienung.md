@@ -101,7 +101,7 @@ Die Zuordnung erfolgt nicht über Titel oder Namensähnlichkeit. Der Operator im
 
 Nur das jeweilige Child wird dem passenden HA-Video untergeordnet.
 
-Der Paket-Master hat ausdrücklich **keine** `video_task_id`. Jedes Deliverable hat eine konkrete Video-ID; Worker und `health` prüfen die Relation in beiden Richtungen sowie die unveränderliche Binding-Attestation.
+Der Paket-Master hat ausdrücklich **keine** `video_task_id`. Jedes Deliverable hat eine konkrete Video-ID. Worker und `health` lesen alle Seiten beider Projekte und alle Relationsarten/-richtungen: Der Master darf zu **keiner** Aufgabe des HA-Video-Projekts direkt verbunden sein; jedes Deliverable muss dagegen seine unveränderlich attestierte Video-Relation in beiden Richtungen besitzen. Unvollständige Seiten, wechselnde Counts, wiederholte IDs oder Relationsdrift blockieren fail-closed.
 
 ## 7. HA-Video-Bezug
 
@@ -153,6 +153,8 @@ Nichts senden und `REVIEW` setzen bei:
 
 Die natürliche Rückfrage nennt keine internen IDs, zum Beispiel: „Meinst du den aktuellen Entwurf an Anna im bestehenden Gmail-Thread?“
 
+Ein sichtbarer `REVIEW`-Kommentar gilt nur dann als materialisiert, wenn genau ein Kommentar mit dem kanonisch erwarteten deutschen Text, der exakten Event-Key-Zeile, dem gepinnten Bot-Actor und dem nativen (nicht aus Gmail importierten) Source-Zustand rückgelesen wird. Ein fremder Kommentar mit erratenem Event-Key, abweichender Text oder ein doppelter Treffer autorisiert und dedupliziert nichts; der Fall bleibt blockiert.
+
 ## 11. Abschluss und Archiv
 
 Zum Abschluss immer einen Grund dokumentieren, etwa `ABGESCHLOSSEN_ERFÜLLT`, `ABGESAGT_EXTERN_VERIFIZIERT`, `ARCHIVIERT_OHNE_ANTWORT`, `DUPLIKAT_ZUSAMMENGEFÜHRT` oder `KEINE_ECHTE_KOOP`. Eine Absage ist nur dann extern erfolgt, wenn Gmail `SENT` dies belegt.
@@ -169,4 +171,4 @@ Zum Abschluss immer einen Grund dokumentieren, etwa `ABGESCHLOSSEN_ERFÜLLT`, `A
 
 ## 13. Notfall
 
-Bei verdächtigem Versand, Identitätsdrift oder Doppelverarbeitung: **keinen weiteren Kommentar mit Freigabewirkung schreiben**, `mute` am betroffenen Master/Task setzen und den Operator-Kill-Switch/Quarantäne ausführen lassen. Die Runtime liest Arm, Kill-Switch und Restore-Quarantäne unmittelbar vor jedem externen Write neu; direkte CLI-Aufrufe umgehen das nicht. Wiederanlauf erst nach Gmail-SENT-Reconciliation, State-Sicherung und neuer freigegebener Generation. Siehe [`coop-manager-operator-runbook.md`](coop-manager-operator-runbook.md).
+Bei verdächtigem Versand, Identitätsdrift oder Doppelverarbeitung: **keinen weiteren Kommentar mit Freigabewirkung schreiben**, `mute` am betroffenen Master/Task setzen und den Operator-Kill-Switch/Quarantäne ausführen lassen. Die Runtime reserviert vor jedem einzelnen Provider-HTTP-Write dauerhaft einen Budgetplatz der Activation-Generation; Task-Anlage und anschließender Bucket-Write zählen getrennt. PID-Wechsel, Neustart und direkter CLI-Aufruf setzen diese Zähler nicht zurück. State-, Binding-, Credential-, Receipt- oder SHA-Drift blockiert. Wiederanlauf erst nach Gmail-SENT-/Lost-ACK-Reconciliation, State-Sicherung, unabhängiger Prüfung und neuer Ceremony/Generation. Siehe [`coop-manager-operator-runbook.md`](coop-manager-operator-runbook.md).

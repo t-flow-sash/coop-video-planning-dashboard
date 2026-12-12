@@ -8,6 +8,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,15 @@ class LiveVikunja:
         self.base = base_url.rstrip("/") + "/api/v2"
         self.token = token
         self.client = client
+        self._write_gate: Callable[[str], None] | None = None
+
+    def set_write_gate(self, gate: Callable[[str], None]) -> None:
+        self._write_gate = gate
+
+    def _before_write(self, operation: str) -> None:
+        if self._write_gate is None:
+            raise ValueError("write_gate_missing")
+        self._write_gate(f"vikunja:{operation}")
 
     def _get(self, path: str) -> dict[str, object]:
         request = urllib.request.Request(
@@ -64,7 +74,7 @@ class LiveVikunja:
                     rf"^Event-Key: gmail:{re.escape(source_id)}:[^\s]+$", re.MULTILINE
                 )
                 provenance_valid = bool(
-                    transport_prefix and source_id and actor == bot_id and marker.search(text)
+                    not transport_prefix or (source_id and actor == bot_id and marker.search(text))
                 )
                 comments.append(
                     RuntimeComment(
@@ -98,6 +108,7 @@ class LiveVikunja:
         return identifiers
 
     def write_comment(self, task_id: int, body: str) -> int:
+        self._before_write("write_comment")
         request = urllib.request.Request(
             f"{self.base}/tasks/{task_id}/comments",
             data=json.dumps({"comment": body}).encode(),
@@ -194,6 +205,7 @@ class LiveVikunja:
         return self._get(f"/tasks/{task_id}")
 
     def update_due(self, task_id: int, due: str) -> None:
+        self._before_write("update_due")
         request = urllib.request.Request(
             f"{self.base}/tasks/{task_id}",
             data=json.dumps({"due_date": due}).encode(),
@@ -216,6 +228,11 @@ class LiveVikunja:
         if not isinstance(created, dict):
             raise ValueError("video_create_failed")
         return created
+
+    def ensure_video_bucket(self, task_id: int) -> None:
+        assert self.client is not None
+        client: Any = self.client
+        client.ensure_video_bucket(task_id)
 
     def relate(self, parent_id: int, child_id: int) -> None:
         assert self.client is not None
@@ -257,6 +274,7 @@ def build_runtime(database: Path) -> DialogRuntime:
     )
     gateway.client = vikunja
     gmail = HttpGmailTransport()
+    calendar_client = GoogleCalendarClient(gmail)
     calendar_id = os.environ.get("GOOGLE_CALENDAR_ID", "")
     bindings_path = os.environ.get("DIALOG_BINDINGS_PATH", "")
     if not calendar_id or not bindings_path:
@@ -271,15 +289,20 @@ def build_runtime(database: Path) -> DialogRuntime:
         bot_user_id=bot,
         gmail=gmail,
         tasks=gateway,
-        calendar=CalendarWriter(database, GoogleCalendarClient(gmail), calendar_id),
+        calendar=CalendarWriter(database, calendar_client, calendar_id),
         gate=RuntimeGate(
             database,
             os.environ["DIALOG_ACTIVATION_PATH"],
             os.environ["DIALOG_QUARANTINE_PATH"],
             os.environ["DIALOG_SOURCE_SHA"],
+            bindings_path=bindings_path,
+            environment=dict(os.environ),
         ),
     )
     runtime.bindings.import_json(bindings_path)
+    vikunja.set_write_gate(runtime.gate.assert_writable)
+    gateway.set_write_gate(runtime.gate.assert_writable)
+    calendar_client.set_write_gate(runtime.gate.assert_writable)
     return runtime
 
 

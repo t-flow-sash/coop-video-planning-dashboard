@@ -16,6 +16,8 @@ FILES = {
     "rollback": "usr/local/libexec/coop-vikunja-dialog/rollback",
     "migrate-state": "usr/local/libexec/coop-vikunja-dialog/migrate-state",
     "rollback-state": "usr/local/libexec/coop-vikunja-dialog/rollback-state",
+    "README.md": "usr/local/share/doc/coop-vikunja-dialog/README.md",
+    "../../docs/coop-manager-bedienung.md": "usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md",
 }
 root = Path(__file__).resolve().parent
 rendered = "".join(

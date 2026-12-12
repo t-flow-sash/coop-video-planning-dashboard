@@ -17,7 +17,6 @@ export PYTHONNOUSERSITE=1
 export DIALOG_SOURCE_SHA="$sha"
 export DIALOG_ACTIVATION_PATH="$base/activation.json"
 export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"
-export DIALOG_RUN_ID="${DIALOG_RUN_ID:-$$:$sha}"
 lock="$prefix/var/lib/coop-vikunja-dialog/worker.lock"
 install -d -m 0700 "$(dirname "$lock")"
 exec 9>"$lock"
@@ -37,6 +36,14 @@ if [ -f "$credential" ]; then
       *) echo "runtime credential key rejected" >&2; exit 1 ;;
     esac
   done < "$credential"
+fi
+ceremony_file="$base/ceremony-id"
+if [ -f "$ceremony_file" ]; then
+  test ! -L "$ceremony_file"
+  DIALOG_CEREMONY_ID=$(tr -d '[:space:]' < "$ceremony_file")
+  case "$DIALOG_CEREMONY_ID" in (*[!A-Za-z0-9_.:-]*|'') echo "ceremony id invalid" >&2; exit 1;; esac
+  test ${#DIALOG_CEREMONY_ID} -ge 16 && test ${#DIALOG_CEREMONY_ID} -le 120
+  export DIALOG_CEREMONY_ID
 fi
 bindings="${CREDENTIALS_DIRECTORY:-$base}/bindings.json"
 case "$command" in

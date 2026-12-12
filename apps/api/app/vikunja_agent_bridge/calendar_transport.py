@@ -8,6 +8,7 @@ import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -158,13 +159,25 @@ class CalendarWriter:
 class GoogleCalendarClient:
     """Minimal Calendar v3 client reusing the Gmail OAuth token provider."""
 
-    def __init__(self, token_provider: TokenProvider) -> None:
+    def __init__(
+        self,
+        token_provider: TokenProvider,
+        write_gate: Callable[[str], None] | None = None,
+    ) -> None:
         self.token_provider = token_provider
+        self.write_gate = write_gate
+
+    def set_write_gate(self, gate: Callable[[str], None]) -> None:
+        self.write_gate = gate
 
     def _request(
         self, method: str, path: str, payload: dict[str, object] | None = None
     ) -> dict[str, object] | None:
         token = self.token_provider.access_token()
+        if method not in {"GET", "HEAD"}:
+            if self.write_gate is None:
+                raise ValueError("write_gate_missing")
+            self.write_gate(f"calendar:{method.casefold()}")
         request = urllib.request.Request(
             "https://www.googleapis.com/calendar/v3" + path,
             data=None if payload is None else json.dumps(payload).encode(),

@@ -68,7 +68,7 @@ def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch
     assert payload["comments"] == 177
 
 
-def test_v4_to_v7_state_migration_preserves_binding_and_allows_package_master(tmp_path) -> None:
+def test_v4_to_v8_state_migration_preserves_binding_and_allows_package_master(tmp_path) -> None:
     database = tmp_path / "bridge.db"
     _legacy_db(database, 3)
     with sqlite3.connect(database) as connection:
@@ -88,7 +88,7 @@ def test_v4_to_v7_state_migration_preserves_binding_and_allows_package_master(tm
 
     assert migrate(database) == 3
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
         assert connection.execute(
             "SELECT coop_task_id,deliverable_key,video_task_id FROM case_binding"
         ).fetchone() == (28, "legacy", 12)
@@ -104,7 +104,7 @@ def test_state_newer_than_runtime_is_rejected_without_mutation(tmp_path) -> None
     database = tmp_path / "bridge.db"
     _legacy_db(database, 1)
     with sqlite3.connect(database) as connection:
-        connection.execute("PRAGMA user_version=8")
+        connection.execute("PRAGMA user_version=9")
     before = database.read_bytes()
     with pytest.raises(ValueError, match="state_schema_newer_than_runtime"):
         migrate(database)
