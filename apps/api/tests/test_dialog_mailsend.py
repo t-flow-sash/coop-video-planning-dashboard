@@ -64,3 +64,45 @@ def test_wrong_thread_is_refused_before_transport(tmp_path) -> None:
         send_current(ledger, transport, approval)
 
     assert transport.sent == []
+
+
+def test_dispatch_claim_is_atomic_and_uncertain_is_reconciliation_only(tmp_path) -> None:
+    ledger = SendLedger(tmp_path / "send.db")
+    approval = Approval(
+        1,
+        28,
+        "d" * 64,
+        "thread-1",
+        "partner@example.test",
+        "Hallo",
+        "de",
+        approval_id="approval-7",
+        draft_id="draft-3",
+        inbound_id="in-9",
+    )
+    action_key = ledger.record_intent(approval)
+
+    assert ledger.begin_dispatch(action_key) is True
+    assert ledger.begin_dispatch(action_key) is False
+    assert ledger.intent(action_key).status == "SEND_UNCERTAIN"
+
+
+def test_full_send_binding_changes_action_key(tmp_path) -> None:
+    ledger = SendLedger(tmp_path / "send.db")
+    base = Approval(
+        1,
+        28,
+        "e" * 64,
+        "thread-1",
+        "partner@example.test",
+        "Hallo",
+        "de",
+        approval_id="approval-7",
+        draft_id="draft-3",
+        inbound_id="in-9",
+    )
+    changed = Approval(**{**base.__dict__, "inbound_id": "in-10"})
+
+    assert ledger.record_intent(base)
+    with pytest.raises(ValueError, match="approval_binding_conflict"):
+        ledger.record_intent(changed)

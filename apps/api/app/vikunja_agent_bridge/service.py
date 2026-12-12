@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Protocol
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class ActorEvidence(Protocol):
@@ -73,6 +73,44 @@ def migrate(database: Path) -> int:
                 status TEXT NOT NULL,
                 superseded_by TEXT
             )
+            """
+        )
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS comment_admission (
+                instance_key TEXT NOT NULL, comment_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL, status TEXT NOT NULL, error TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(instance_key, comment_id)
+            );
+            CREATE TABLE IF NOT EXISTS draft_binding (
+                draft_id TEXT PRIMARY KEY, recipient TEXT NOT NULL,
+                thread_id TEXT NOT NULL, inbound_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS case_binding (
+                coop_task_id INTEGER PRIMARY KEY, deliverable_key TEXT NOT NULL UNIQUE,
+                video_task_id INTEGER NOT NULL, package_master_id INTEGER,
+                delivery_kind TEXT NOT NULL, attestation TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS send_intent_v2 (
+                action_key TEXT PRIMARY KEY, task_id INTEGER NOT NULL,
+                approval_id TEXT NOT NULL, draft_id TEXT NOT NULL,
+                actor_id INTEGER NOT NULL, payload_hash TEXT NOT NULL,
+                thread_id TEXT NOT NULL, recipient TEXT NOT NULL,
+                inbound_id TEXT NOT NULL, approval_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('RECORDED','SEND_UNCERTAIN','SENT')),
+                message_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(task_id, approval_id, draft_id)
+            );
+            CREATE TABLE IF NOT EXISTS calendar_write (
+                action_key TEXT PRIMARY KEY, event_id TEXT NOT NULL,
+                projection_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('RECORDED','WRITE_UNCERTAIN','VERIFIED')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         connection.execute(

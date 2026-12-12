@@ -11,6 +11,11 @@ TEST_DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql+psycopg://coop:coop@127.0.0.1:5432/coop_test"
 )
 EXPECTED_SERVER_ADDRESS = os.environ.get("TEST_DATABASE_EXPECTED_SERVER_ADDRESS")
+EXPECTED_SERVER_PORT = (
+    int(os.environ["TEST_DATABASE_EXPECTED_SERVER_PORT"])
+    if os.environ.get("TEST_DATABASE_EXPECTED_SERVER_PORT")
+    else None
+)
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["APP_ENV"] = "test"
 os.environ["AUTH_MODE"] = "disabled"
@@ -43,6 +48,7 @@ def clean_database(request: pytest.FixtureRequest, test_engine: Engine) -> Itera
             TEST_DATABASE_URL,
             "test",
             expected_server_address=EXPECTED_SERVER_ADDRESS,
+            expected_server_port=EXPECTED_SERVER_PORT,
         )
         connection.execute(
             text(

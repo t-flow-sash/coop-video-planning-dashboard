@@ -24,3 +24,25 @@ def test_missing_label_shape_fails_closed() -> None:
 
     with pytest.raises(ValueError, match="labels_unavailable"):
         client.is_muted(20)
+
+
+def test_project_comment_inventory_uses_fully_paginated_v2_client() -> None:
+    class Client:
+        def list_project_tasks(self, project_id: int):
+            assert project_id == 3
+            return [{"id": 20}, {"id": 21}]
+
+        def list_comments(self, task_id: int):
+            return [
+                {
+                    "id": task_id * 100,
+                    "author": {"id": 1},
+                    "comment": f"Kommentar {task_id}",
+                }
+            ]
+
+    gateway = LiveVikunja("http://127.0.0.1:3456", "test-token", Client())
+
+    comments = gateway.list_project_comments(3)
+
+    assert [(item.task_id, item.comment_id) for item in comments] == [(20, 2000), (21, 2100)]

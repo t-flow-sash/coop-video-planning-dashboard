@@ -9,6 +9,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from app.vikunja_agent_bridge.hermes_client import HermesProfileClient
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
@@ -31,43 +32,41 @@ class LiveVikunja:
         return payload
 
     def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
+        if self.client is None:
+            raise ValueError("vikunja_client_missing")
+        client: Any = self.client
+        tasks = client.list_project_tasks(project_id)
         comments: list[RuntimeComment] = []
-        page = 1
-        while page <= 20:
-            payload = self._get(f"/projects/{project_id}/views/16/tasks?per_page=50&page={page}")
-            items = payload.get("items")
-            if not isinstance(items, list) or not items:
-                break
-            for item in items:
-                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
-                    continue
-                task_id = item["id"]
-                comment_page = self._get(f"/tasks/{task_id}/comments?per_page=100")
-                rows = comment_page.get("items")
-                if not isinstance(rows, list):
-                    continue
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    author = row.get("author")
-                    actor = author.get("id") if isinstance(author, dict) else None
-                    text = row.get("comment")
-                    if not isinstance(actor, int) or not isinstance(text, str):
-                        continue
-                    comments.append(
-                        RuntimeComment(
-                            project_id,
-                            task_id,
-                            int(row["id"]),
-                            actor,
-                            text,
-                            text.startswith("[IN]") or text.startswith("[OUT]"),
-                        )
+        for item in tasks:
+            task_id = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(task_id, int) or task_id <= 0:
+                raise ValueError("vikunja_task_inventory_invalid")
+            rows = client.list_comments(task_id)
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError("vikunja_comment_inventory_invalid")
+                author = row.get("author")
+                actor = author.get("id") if isinstance(author, dict) else None
+                text = row.get("comment")
+                comment_id = row.get("id")
+                if (
+                    not isinstance(actor, int)
+                    or actor <= 0
+                    or not isinstance(text, str)
+                    or not isinstance(comment_id, int)
+                    or comment_id <= 0
+                ):
+                    raise ValueError("vikunja_comment_inventory_invalid")
+                comments.append(
+                    RuntimeComment(
+                        project_id,
+                        task_id,
+                        comment_id,
+                        actor,
+                        text,
+                        text.startswith("[IN]") or text.startswith("[OUT]"),
                     )
-            total_pages = payload.get("total_pages")
-            if not isinstance(total_pages, int) or page >= total_pages:
-                break
-            page += 1
+                )
         return comments
 
     def write_comment(self, task_id: int, body: str) -> int:
@@ -113,6 +112,17 @@ class LiveVikunja:
                     raise ValueError("relations_unavailable")
                 pending.append(parent_id)
         return False
+
+    def assert_actor_pins(self, human_user_id: int, bot_user_id: int) -> None:
+        if self.client is None:
+            raise ValueError("vikunja_client_missing")
+        client: Any = self.client
+        current = client.current_user()
+        if current.get("id") != bot_user_id:
+            raise ValueError("bot_identity_mismatch")
+        members = client.list_project_members(int(os.environ.get("VIKUNJA_PROJECT_ID", "3")))
+        if sum(item.get("id") == human_user_id for item in members) != 1:
+            raise ValueError("human_identity_mismatch")
 
     def latest_inbound(self, task_id: int) -> str:
         assert self.client is not None
@@ -189,6 +199,7 @@ class LiveHermes(HermesProfileClient):
 
 
 def build_runtime(database: Path) -> DialogRuntime:
+    from app.vikunja_agent_bridge.calendar_transport import CalendarWriter, GoogleCalendarClient
     from app.vikunja_agent_bridge.gmail_transport import HttpGmailTransport
     from app.vikunja_agent_bridge.service import actor_pins, actor_preflight
     from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
@@ -213,16 +224,24 @@ def build_runtime(database: Path) -> DialogRuntime:
         os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"), os.environ["VIKUNJA_TOKEN"]
     )
     gateway.client = vikunja
-    return DialogRuntime(
+    gmail = HttpGmailTransport()
+    calendar_id = os.environ.get("GOOGLE_CALENDAR_ID", "")
+    bindings_path = os.environ.get("DIALOG_BINDINGS_PATH", "")
+    if not calendar_id or not bindings_path:
+        raise ValueError("dialog_release_inventory_missing")
+    runtime = DialogRuntime(
         database,
         gateway,
         LiveHermes(os.environ["HERMES_RUNS_URL"], os.environ["HERMES_API_KEY"]),
         project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
         human_user_id=human,
         bot_user_id=bot,
-        gmail=HttpGmailTransport(),
+        gmail=gmail,
         tasks=gateway,
+        calendar=CalendarWriter(database, GoogleCalendarClient(gmail), calendar_id),
     )
+    runtime.bindings.import_json(bindings_path)
+    return runtime
 
 
 def main() -> int:

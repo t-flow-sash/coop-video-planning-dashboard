@@ -62,6 +62,19 @@ Danach installierte Dateien, Source-Pin und Manifest gegen den exakten SHA rück
 
 Vor jeder State-Änderung konsistente Sicherung anlegen (SQLite-Backup-API oder Dienst gestoppt; nie eine laufend beschriebene Datei blind kopieren). Dann:
 
+Vor `baseline` müssen zwei root-owned Credential-Dateien mit Modus `0600` vorhanden sein:
+
+- `runtime.env` mit den dokumentierten Provider-/Identity-Werten einschließlich `GOOGLE_CALENDAR_ID`;
+- `bindings.json` als JSON-Liste mit exakt `coop_task_id`, `deliverable_key`, `video_task_id`, `package_master_id` und `delivery_kind`. Keine Tokens oder Mailadressen gehören in diese Datei.
+
+Beispiel ohne reale IDs:
+
+```json
+[{"coop_task_id":123,"deliverable_key":"paket-a:youtube","video_task_id":456,"package_master_id":120,"delivery_kind":"dedicated"}]
+```
+
+Der Import ist immutable: dieselbe Coop-ID darf später nicht still auf ein anderes Deliverable, Video oder Paket zeigen. Änderungen benötigen einen expliziten Datenmigrations- und Review-Schritt.
+
 ```bash
 sudo systemctl stop coop-vikunja-dialog.timer coop-vikunja-dialog.service
 sudo /usr/local/libexec/coop-vikunja-dialog/run health
@@ -104,6 +117,8 @@ Evidence außerhalb des Repos, ohne PII/Secrets speichern. Beide Läufe müssen 
 - identische relevante Hashes/Counts.
 
 Zusätzlich alle nicht kurzgeschlossenen Read-only-Abhängigkeiten prüfen: Gmail-Thread/MIME/Teilnehmer, letzter Inbound, Task/Aktivität/Topologie, Bot-Profil und Projekt-Allowlist.
+
+Jeder Shadow-Record muss mindestens `comments`, `inbounds`, `bindings`, `package_bindings`, `muted`, `send_ready`, `approvals`, `outbox`, `send_uncertain`, `submitted=0` und `writes=0` enthalten. Der Worker liest dabei jedes Binding gegen die Live-Tasks/Relationen, ermittelt aktuelle Draft-/Approval-/Outbox-Zustände und vergleicht vor/nach dem Lauf die persistenten Ledger-Zähler. Ein fehlendes Binding, eine abweichende Relation, ein nicht eindeutig lesbarer Kommentar oder irgendeine State-Änderung blockiert den Shadow.
 
 ## Aktivierung nach Reviewer-PASS
 
@@ -158,6 +173,10 @@ Rollback pinnt die zuletzt attestierte Release, nicht einen beliebigen Checkout:
 - Genau ein vollständig passender Treffer: Read-back belegen, Event-Key einmal append-only schreiben, Zustand auf „Gesendet / wartet auf Partner“ bringen.
 - Kein Treffer: kein spontaner Retry; Ursachen- und Approval-Prüfung.
 - Mehrere oder widersprüchliche Treffer: `REVIEW`, manueller Abgleich.
+
+Das Ledger bindet den Claim unveränderlich an Task, Actor, Approval-Kommentar, Draft, Payload-Hash, Gmail-Thread, Empfänger, letzten Inbound, Betreff und Reply-Header. `SEND_UNCERTAIN` wird atomar vor dem Gmail-Aufruf gespeichert. Solange keine eindeutige `SENT`-Evidence vorliegt, kann derselbe oder ein neuer Poll keinen zweiten Provider-Aufruf ausführen.
+
+Google-Calendar-Lost-ACK wird analog als `WRITE_UNCERTAIN` gehalten. Nur ein exakt passender Event-Read-back darf auf `VERIFIED` wechseln; anderenfalls bleibt der Task sichtbar in `REVIEW`.
 
 ## Discord-Cutover
 

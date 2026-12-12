@@ -273,6 +273,11 @@ def reconcile_collector_access(admin_url: str) -> None:
             "WHEN TAG IN ('CREATE FUNCTION', 'CREATE PROCEDURE', 'CREATE AGGREGATE', 'GRANT') "
             "EXECUTE FUNCTION public.coop_enforce_no_public_routine_execute()"
         )
+        # The explicit reconciliation below already revokes and restores the
+        # complete allowlist. Suppress our own GRANT event trigger for this
+        # transaction to avoid recursively rescanning every routine per grant;
+        # restore it before the independent attestation queries.
+        cursor.execute("SET LOCAL session_replication_role = 'replica'")
         for schema in schemas:
             schema_id = sql.Identifier(schema)
             role_id = sql.Identifier(COLLECTOR_ROLE)
@@ -385,6 +390,8 @@ def reconcile_collector_access(admin_url: str) -> None:
                     sql.Identifier(COLLECTOR_ROLE),
                 )
             )
+
+        cursor.execute("SET LOCAL session_replication_role = 'origin'")
 
         cursor.execute(
             "SELECT c.oid, n.nspname, c.relname FROM pg_class c "

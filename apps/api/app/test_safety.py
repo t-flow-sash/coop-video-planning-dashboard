@@ -59,6 +59,7 @@ def assert_safe_test_connection(
     app_env: str,
     *,
     expected_server_address: str | None = None,
+    expected_server_port: int | None = None,
 ) -> None:
     """Attest the connected PostgreSQL target immediately before destructive SQL."""
     assert_safe_test_engine(connection.engine, expected_url, app_env)
@@ -93,6 +94,7 @@ def assert_safe_test_connection(
             if required_server_address is not None
             else not server_address.is_loopback
         )
-        or identity["server_port"] != expected.port
+        or identity["server_port"]
+        != (expected_server_port if expected_server_port is not None else expected.port)
     ):
         raise RuntimeError("Refusing destructive test cleanup: connected database identity differs")

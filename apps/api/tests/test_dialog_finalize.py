@@ -74,6 +74,7 @@ def _send(**overrides: object) -> PartnerSend:
         "in_reply_to": "<in-1@mail>",
         "references": "<in-1@mail>",
         "language": "de",
+        "inbound_id": "gmail-message-1",
         "muted": False,
         "inbound_changed": False,
     }
@@ -81,11 +82,15 @@ def _send(**overrides: object) -> PartnerSend:
     return PartnerSend(**values)  # type: ignore[arg-type]
 
 
+def _finalize(send: PartnerSend, gmail: FakeGmail, vikunja: FakeVikunja, database):
+    return finalize_partner_send(send, gmail, vikunja, database, lambda: send)
+
+
 def test_bucket_14_only_after_sent_evidence(tmp_path) -> None:
     gmail = FakeGmail()
     vikunja = FakeVikunja()
 
-    result = finalize_partner_send(_send(), gmail, vikunja, tmp_path / "send.db")
+    result = _finalize(_send(), gmail, vikunja, tmp_path / "send.db")
 
     assert result.bucket_id == 14
     assert vikunja.moves == [18, 14]
@@ -98,7 +103,7 @@ def test_duplicate_approval_does_not_resend(tmp_path) -> None:
     gmail = FakeGmail(evidence="msg-9")
     vikunja = FakeVikunja(bucket=18)
 
-    result = finalize_partner_send(_send(), gmail, vikunja, tmp_path / "send.db")
+    result = _finalize(_send(), gmail, vikunja, tmp_path / "send.db")
 
     assert gmail.sends == 0
     assert result.message_id == "msg-9"
@@ -110,18 +115,23 @@ def test_timeout_without_evidence_stays_uncertain(tmp_path) -> None:
     vikunja = FakeVikunja()
 
     with pytest.raises(RuntimeError, match="SEND_UNCERTAIN"):
-        finalize_partner_send(_send(), gmail, vikunja, tmp_path / "send.db")
+        _finalize(_send(), gmail, vikunja, tmp_path / "send.db")
 
     assert gmail.sends == 1
     assert 14 not in vikunja.moves
     assert vikunja.comments == []
+
+    # A restart or repeated approval only reconciles the possible send.
+    with pytest.raises(RuntimeError, match="SEND_UNCERTAIN"):
+        _finalize(_send(), gmail, vikunja, tmp_path / "send.db")
+    assert gmail.sends == 1
 
 
 def test_out_comment_lost_ack_is_not_duplicated(tmp_path) -> None:
     gmail = FakeGmail()
     vikunja = FakeVikunja(comment_lost=True)
 
-    result = finalize_partner_send(_send(), gmail, vikunja, tmp_path / "send.db")
+    result = _finalize(_send(), gmail, vikunja, tmp_path / "send.db")
 
     assert result.event_key
     assert sum(item.startswith("[OUT]") for item in vikunja.comments) == 1
@@ -133,7 +143,25 @@ def test_full_account_fingerprint_is_required_in_event_key(tmp_path, monkeypatch
     monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "short")
 
     with pytest.raises(ValueError, match="gmail_account_fingerprint_invalid"):
-        finalize_partner_send(_send(), gmail, vikunja, tmp_path / "send.db")
+        _finalize(_send(), gmail, vikunja, tmp_path / "send.db")
 
     assert gmail.sends == 0
     assert vikunja.moves == []
+
+
+def test_changed_final_source_snapshot_blocks_provider_write(tmp_path) -> None:
+    gmail = FakeGmail()
+    vikunja = FakeVikunja()
+    send = _send()
+
+    with pytest.raises(ValueError, match="pre_dispatch_snapshot_changed"):
+        finalize_partner_send(
+            send,
+            gmail,
+            vikunja,
+            tmp_path / "send.db",
+            lambda: _send(muted=True),
+        )
+
+    assert gmail.sends == 0
+    assert 14 not in vikunja.moves

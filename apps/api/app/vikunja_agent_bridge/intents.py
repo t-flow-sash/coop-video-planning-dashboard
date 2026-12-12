@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,12 +75,21 @@ class DraftStore:
             raise ValueError("draft_actor_must_be_human")
         digest = hashlib.sha256(body.encode()).hexdigest()
         with self._connect() as connection:
+            replay = connection.execute(
+                "SELECT draft_id FROM draft WHERE task_id = ? AND source_comment_id = ?",
+                (task_id, source_comment_id),
+            ).fetchone()
+            if replay is not None:
+                existing = self.get(str(replay["draft_id"]))
+                if existing.body != body or existing.payload_hash != digest:
+                    raise ValueError("draft_source_binding_conflict")
+                return existing
             current = connection.execute(
                 "SELECT draft_id, revision FROM draft WHERE task_id = ? AND status = 'current'",
                 (task_id,),
             ).fetchone()
             revision = 1 if current is None else int(current["revision"]) + 1
-            draft_id = uuid.uuid4().hex
+            draft_id = hashlib.sha256(f"{task_id}:{source_comment_id}".encode()).hexdigest()
             if current is not None:
                 connection.execute(
                     "UPDATE draft SET status = 'superseded', superseded_by = ? WHERE draft_id = ?",

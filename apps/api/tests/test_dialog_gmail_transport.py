@@ -75,6 +75,8 @@ def _sent(
             "headers": [
                 {"name": "To", "value": recipient},
                 {"name": "Subject", "value": "Re: Kooperation"},
+                {"name": "In-Reply-To", "value": "<in-1@mail>"},
+                {"name": "References", "value": "<in-1@mail>"},
                 {"name": "X-TFlow-Draft-ID", "value": "draft-1"},
                 {"name": "X-TFlow-Approval-ID", "value": "approval-1"},
             ],

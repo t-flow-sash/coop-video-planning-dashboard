@@ -15,12 +15,20 @@ credential="${CREDENTIALS_DIRECTORY:-}/runtime.env"
 if [ -f "$credential" ]; then
   while IFS='=' read -r key value; do
     case "$key" in
-      VIKUNJA_TOKEN|VIKUNJA_URL|VIKUNJA_PROJECT_ID|VIKUNJA_VIEW_ID|VIKUNJA_VIDEO_PROJECT_ID|VIKUNJA_VIDEO_VIEW_ID|VIKUNJA_VIDEO_BUCKET_ID|HERMES_RUNS_URL|HERMES_API_KEY|GMAIL_AUTHORIZED_USER_PATH|GMAIL_ACCOUNT_SHA256|DIALOG_HUMAN_USER_ID|DIALOG_BOT_USER_ID)
+      VIKUNJA_TOKEN|VIKUNJA_URL|VIKUNJA_PROJECT_ID|VIKUNJA_VIEW_ID|VIKUNJA_VIDEO_PROJECT_ID|VIKUNJA_VIDEO_VIEW_ID|VIKUNJA_VIDEO_BUCKET_ID|HERMES_RUNS_URL|HERMES_API_KEY|GMAIL_AUTHORIZED_USER_PATH|GMAIL_ACCOUNT_SHA256|GOOGLE_CALENDAR_ID|DIALOG_HUMAN_USER_ID|DIALOG_BOT_USER_ID)
         export "$key=$value"
         ;;
       ''|'#'*) ;;
       *) echo "runtime credential key rejected" >&2; exit 1 ;;
     esac
   done < "$credential"
+fi
+bindings="${CREDENTIALS_DIRECTORY:-}/bindings.json"
+if [ "$command" != health ]; then
+  if [ ! -f "$bindings" ]; then
+    echo "bindings credential missing" >&2
+    exit 1
+  fi
+  export DIALOG_BINDINGS_PATH="$bindings"
 fi
 exec python3 -m app.vikunja_agent_bridge.service "$command"

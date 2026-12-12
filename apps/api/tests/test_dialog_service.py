@@ -35,6 +35,17 @@ def test_health_reports_baselined_legacy_db(tmp_path, monkeypatch) -> None:
     assert payload["bot_user_id"] == 2
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM seen_comment").fetchone()[0] == 177
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert {
+            "calendar_write",
+            "case_binding",
+            "comment_admission",
+            "draft_binding",
+            "send_intent_v2",
+        } <= tables
 
 
 def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch) -> None:

@@ -122,3 +122,31 @@ def test_container_nat_requires_exact_attested_server_address() -> None:
                 )
     finally:
         engine.dispose()
+
+
+def test_container_nat_mapped_port_requires_explicit_internal_port_attestation() -> None:
+    url = "postgresql+psycopg://coop:secret@127.0.0.1:55435/coop_test"
+    engine = create_engine(url)
+    connection = MagicMock()
+    connection.engine = engine
+    connection.execute.return_value.mappings.return_value.one.return_value = {
+        "database_name": "coop_test",
+        "session_user": "coop",
+        "current_user": "coop",
+        "server_address": "172.17.0.2",
+        "server_port": 5432,
+    }
+    try:
+        with pytest.raises(RuntimeError, match="connected database identity differs"):
+            assert_safe_test_connection(
+                connection, url, "test", expected_server_address="172.17.0.2"
+            )
+        assert_safe_test_connection(
+            connection,
+            url,
+            "test",
+            expected_server_address="172.17.0.2",
+            expected_server_port=5432,
+        )
+    finally:
+        engine.dispose()

@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.vikunja_agent_bridge.bindings import CaseBinding
+from app.vikunja_agent_bridge.calendar_transport import CalendarWriter
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 pytestmark = pytest.mark.no_db
@@ -21,7 +23,15 @@ class World:
         self.written: list[tuple[int, str]] = []
         self.buckets: dict[int, int] = {28: 12}
         self.tasks = {
-            28: {"id": 28, "project_id": 3, "title": "Aqara", "due_date": None, "hex_color": ""},
+            28: {
+                "id": 28,
+                "project_id": 3,
+                "title": "Aqara",
+                "due_date": None,
+                "hex_color": "",
+                "done": False,
+                "related_tasks": {"relates": [{"id": 12}]},
+            },
             12: {
                 "id": 12,
                 "project_id": 2,
@@ -35,6 +45,7 @@ class World:
         self.submitted: list[str] = []
         self.runs: dict[str, dict[str, object]] = {}
         self.resolved: list[str] = []
+        self.submit_failures = 0
 
     def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
         return list(self.comments)
@@ -117,6 +128,9 @@ class World:
         }
 
     def submit(self, *, session_id: str, admission_key: str, text: str) -> str:
+        if self.submit_failures:
+            self.submit_failures -= 1
+            raise TimeoutError("hermes_ack_lost")
         self.submitted.append(text)
         run_id = f"run-{len(self.submitted)}"
         self.runs[run_id] = {"status": "completed", "output": "Kurze Antwort."}
@@ -135,13 +149,31 @@ class World:
         return "msg-1"
 
     def reconcile(self, **kwargs: str) -> object | None:
+        if self.sends:
+            return SimpleNamespace(message_id="msg-1", verified=True)
         return None
 
 
+class WorldCalendar:
+    def __init__(self) -> None:
+        self.events: dict[str, dict[str, object]] = {}
+
+    def get_event(self, calendar_id: str, event_id: str) -> dict[str, object] | None:
+        return self.events.get(event_id)
+
+    def insert_event(self, calendar_id: str, event: dict[str, object]) -> None:
+        self.events[str(event["id"])] = event
+
+    def update_event(self, calendar_id: str, event_id: str, event: dict[str, object]) -> None:
+        self.events[event_id] = event
+
+
 def _runtime(tmp_path, world: World) -> DialogRuntime:
-    return DialogRuntime(
+    runtime = DialogRuntime(
         tmp_path / "bridge.db", world, world, project_id=3, gmail=world, tasks=world
     )
+    runtime.bindings.register(CaseBinding(28, "aqara-main", 12))
+    return runtime
 
 
 def test_draft_request_creates_one_current_draft_and_bucket_13(tmp_path) -> None:
@@ -266,3 +298,62 @@ def test_duplicate_current_drafts_are_repaired(tmp_path) -> None:
             "SELECT draft_id FROM draft WHERE status = 'current'"
         ).fetchall()
     assert current == [("new",)]
+
+
+def test_comment_checkpoint_retries_after_provider_failure_and_review_is_deduplicated(
+    tmp_path,
+) -> None:
+    world = World()
+    world.submit_failures = 1
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Wie ist der Stand?", False))
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+    runtime.poll()
+
+    assert world.submitted == ["Wie ist der Stand?"]
+    assert sum("dialog-review:local:1:" in body for _task, body in world.written) == 1
+
+
+def test_non_executable_send_is_visible_review_not_silent(tmp_path) -> None:
+    world = World()
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "schick raus", False))
+    runtime = _runtime(tmp_path, world)
+
+    runtime.poll()
+
+    assert world.sends == []
+    assert any("Grund: no_current_draft" in body for _task, body in world.written)
+
+
+def test_shadow_attests_real_ready_binding_outbox_and_zero_writes(tmp_path) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Bitte Entwurf fuer Aqara", False))
+    runtime.poll()
+    before = list(world.written)
+
+    evidence = runtime.shadow()
+
+    assert evidence["bindings"] == 1
+    assert evidence["send_ready"] == 1
+    assert evidence["outbox"] == 0
+    assert evidence["writes"] == 0
+    assert evidence["submitted"] == 0
+    assert world.written == before
+
+
+def test_due_date_updates_bound_tasks_and_calendar_with_readback(tmp_path) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    calendar = WorldCalendar()
+    runtime.calendar = CalendarWriter(tmp_path / "bridge.db", calendar, "calendar@test")
+    world.comments.append(RuntimeComment(3, 28, 1, 1, "Integration fällig 2026-12-21", False))
+
+    runtime.poll()
+    runtime.poll()
+
+    assert world.tasks[28]["due_date"] == "2026-12-21"
+    assert world.tasks[12]["due_date"] == "2026-12-21"
+    assert len(calendar.events) == 1
+    assert next(iter(calendar.events.values()))["start"] == {"date": "2026-12-21"}

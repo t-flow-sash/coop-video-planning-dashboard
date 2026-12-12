@@ -17,6 +17,7 @@ Environment=DIALOG_HUMAN_USER_ID=1
 Environment=DIALOG_BOT_USER_ID=2
 Environment=DIALOG_REQUIRE_IDENTITY=1
 LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
+LoadCredential=bindings.json:/etc/coop-vikunja-dialog/bindings.json
 StateDirectory=coop-vikunja-dialog
 ReadWritePaths=/var/lib/coop-vikunja-dialog
 ExecStart=/usr/local/libexec/coop-vikunja-dialog/run poll-once

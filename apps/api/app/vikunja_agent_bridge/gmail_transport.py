@@ -167,6 +167,11 @@ class HttpGmailTransport:
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._refresh()}", "Accept": "application/json"}
 
+    def access_token(self) -> str:
+        """Return a token only after the configured Google account is attested."""
+        self._attest_account()
+        return self._refresh()
+
     def _attest_account(self) -> None:
         expected = os.environ.get("GMAIL_ACCOUNT_SHA256", "")
         if len(expected) != 64 or any(
@@ -252,6 +257,9 @@ class HttpGmailTransport:
         body: str,
         draft_id: str,
         approval_id: str,
+        in_reply_to: str = "",
+        references: str = "",
+        inbound_id: str = "",
         message_id: str | None = None,
     ) -> SentProof | None:
         candidates: list[str] = [message_id] if message_id else []
@@ -290,7 +298,18 @@ class HttpGmailTransport:
         matches = [
             candidate
             for candidate in dict.fromkeys(candidates)
-            if self._matches(candidate, thread_id, recipient, subject, body, draft_id, approval_id)
+            if self._matches(
+                candidate,
+                thread_id,
+                recipient,
+                subject,
+                body,
+                draft_id,
+                approval_id,
+                in_reply_to,
+                references,
+                inbound_id,
+            )
         ]
         if len(matches) > 1:
             raise GmailSendError("REVIEW")
@@ -308,6 +327,9 @@ class HttpGmailTransport:
         body: str,
         draft_id: str,
         approval_id: str,
+        in_reply_to: str,
+        references: str,
+        inbound_id: str,
     ) -> bool:
         payload = self._get_message(message_id, full=True)
         if payload is None or payload.get("threadId") != thread_id:
@@ -327,6 +349,12 @@ class HttpGmailTransport:
             return False
         if _header(mime, "X-TFlow-Approval-ID") != approval_id:
             return False
+        if in_reply_to and _header(mime, "In-Reply-To") != in_reply_to:
+            return False
+        if references and _header(mime, "References") != references:
+            return False
+        if inbound_id and _header(mime, "X-TFlow-Inbound-ID") != inbound_id:
+            return False
         return payload_digest(_body_text(mime).replace("\r\n", "\n").strip()) == payload_digest(
             body.strip()
         )
@@ -342,17 +370,23 @@ class HttpGmailTransport:
         references: str,
         draft_id: str,
         approval_id: str,
+        inbound_id: str = "",
+        pre_reconciled: bool = False,
     ) -> str:
-        existing = self.reconcile(
-            thread_id=thread_id,
-            recipient=recipient,
-            subject=subject,
-            body=body,
-            draft_id=draft_id,
-            approval_id=approval_id,
-        )
-        if existing is not None:
-            return existing.message_id
+        if not pre_reconciled:
+            existing = self.reconcile(
+                thread_id=thread_id,
+                recipient=recipient,
+                subject=subject,
+                body=body,
+                draft_id=draft_id,
+                approval_id=approval_id,
+                in_reply_to=in_reply_to,
+                references=references,
+                inbound_id=inbound_id,
+            )
+            if existing is not None:
+                return existing.message_id
         message = EmailMessage()
         message["To"] = recipient
         message["Subject"] = subject
@@ -360,6 +394,8 @@ class HttpGmailTransport:
         message["References"] = references
         message["X-TFlow-Draft-ID"] = draft_id
         message["X-TFlow-Approval-ID"] = approval_id
+        if inbound_id:
+            message["X-TFlow-Inbound-ID"] = inbound_id
         message.set_content(body)
         raw = base64.urlsafe_b64encode(message.as_bytes()).rstrip(b"=").decode("ascii")
         encoded = json.dumps({"raw": raw, "threadId": thread_id}, separators=(",", ":")).encode()
@@ -378,6 +414,9 @@ class HttpGmailTransport:
                 body=body,
                 draft_id=draft_id,
                 approval_id=approval_id,
+                in_reply_to=in_reply_to,
+                references=references,
+                inbound_id=inbound_id,
             )
             if recovered is None:
                 raise GmailSendError("SEND_UNCERTAIN") from error
@@ -391,6 +430,9 @@ class HttpGmailTransport:
                 body=body,
                 draft_id=draft_id,
                 approval_id=approval_id,
+                in_reply_to=in_reply_to,
+                references=references,
+                inbound_id=inbound_id,
             )
             if recovered is None:
                 raise GmailSendError("SEND_UNCERTAIN")
@@ -399,7 +441,16 @@ class HttpGmailTransport:
         if not proof.verified or proof.thread_id != thread_id:
             raise GmailSendError("SEND_UNCERTAIN")
         if not self._matches(
-            message_id, thread_id, recipient, subject, body, draft_id, approval_id
+            message_id,
+            thread_id,
+            recipient,
+            subject,
+            body,
+            draft_id,
+            approval_id,
+            in_reply_to,
+            references,
+            inbound_id,
         ):
             raise GmailSendError("SEND_UNCERTAIN")
         return message_id

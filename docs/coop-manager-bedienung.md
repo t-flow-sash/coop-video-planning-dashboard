@@ -63,6 +63,8 @@ Sicheres Beispiel bei genau einem aktuellen Entwurf:
 
 Vor Versand werden Actor, aktueller Entwurf, Payload-Digest, Gmail-Thread, Empfänger, Sprache, letzter Inbound, Taskzustand und `mute` erneut gebunden. Bot-, importierte Gmail- oder Partnerkommentare autorisieren nie.
 
+Unmittelbar vor dem Provider-Aufruf liest der Worker diese Quellen erneut: den unveränderten Freigabekommentar, Bot-/Human-Pins, aktuellen Task und Bucket, terminalen Zustand, attestierte Paket-/Deliverable-Bindung, Paket-Master-`mute`, aktuellen Draft samt Binding, letzten Gmail-Inbound sowie Reply-Thread und Empfänger. Eine Abweichung erzeugt `REVIEW`; dazwischen liegt nur noch der atomare Versand-Claim.
+
 Nach erfolgreichem Versand erscheinen:
 
 - Gmail-`SENT`-Read-back für Thread, Empfänger und Payload;
@@ -83,6 +85,8 @@ Ein Paket hat:
 - genau ein **Deliverable-Child** je noch relevantem vereinbartem Ergebnis.
 
 Globale Paketkommunikation gehört auf den Master, deliverable-spezifische Kommunikation auf das Child. Historische IN/OUT-Chroniken werden nie kopiert. Der Master ist kein Video und hat keine direkte HA-Video-Relation.
+
+Die Zuordnung erfolgt nicht über Titel oder Namensähnlichkeit. Der Operator importiert vor der Baseline ein attestiertes Binding aus Coop-Task-ID, unveränderlichem Deliverable-Key, exakter HA-Video-ID, optionaler Paket-Master-ID und Typ (`integration`, `dedicated`, `package_master`). Fehlt die Bindung oder stimmt die Live-Relation nicht mehr, erscheint sichtbar `REVIEW`.
 
 **Beispiel:** Paket „3 Videos“
 
@@ -112,6 +116,8 @@ Nur Saschas konkrete Terminangabe/-bestätigung darf:
 3. genau einen aktuellen Partner-Sprachentwurf mit Kontext und Datum erzeugen.
 
 Ohne belegte Uhrzeit wird ein Ganztagstermin verwendet; keine Uhrzeit erfinden. Der Datumsentwurf bleibt freigabepflichtig. Unveränderte Saves, Spiegelungen und wiederholte Polls sind No-ops. Ein neues Datum in der Vergangenheit ist `REVIEW`.
+
+Der Kalendereintrag verwendet eine stabile Event-ID aus Coop-Task und Deliverable-Key. Vor dem Google-Write wird ein persistenter Attempt-Claim geschrieben; anschließend werden Titel, Ganztags-Start/-Ende und private Bindungsfelder aus Google zurückgelesen. Ein verlorenes ACK wird nur reconciled, niemals blind wiederholt. Vikunja-Due-Dates werden ebenfalls rückgelesen. Erst danach wird der sichtbare, erneut freigabepflichtige Terminbestätigungsentwurf angelegt.
 
 ## 9. `mute`, Unmute und No-Catch-up
 
