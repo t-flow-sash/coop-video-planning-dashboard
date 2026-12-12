@@ -7,6 +7,7 @@ import pytest
 
 from app.vikunja_agent_bridge.bindings import CaseBinding
 from app.vikunja_agent_bridge.calendar_transport import CalendarWriter
+from app.vikunja_agent_bridge.intents import DraftStore
 from app.vikunja_agent_bridge.runtime import DialogRuntime, RuntimeComment
 
 pytestmark = pytest.mark.no_db
@@ -15,6 +16,7 @@ pytestmark = pytest.mark.no_db
 @pytest.fixture(autouse=True)
 def account_fingerprint(monkeypatch) -> None:
     monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "f" * 64)
+    monkeypatch.setenv("GMAIL_SOURCE_ID", "test-account")
 
 
 class World:
@@ -30,7 +32,7 @@ class World:
                 "due_date": None,
                 "hex_color": "",
                 "done": False,
-                "related_tasks": {"relates": [{"id": 12}]},
+                "related_tasks": {"parenttask": [{"id": 12}]},
             },
             12: {
                 "id": 12,
@@ -38,6 +40,7 @@ class World:
                 "title": "Aqara Video",
                 "due_date": "2026-12-20",
                 "hex_color": "009e73",
+                "related_tasks": {"subtask": [{"id": 28}]},
             },
         }
         self.muted = False
@@ -46,6 +49,8 @@ class World:
         self.runs: dict[str, dict[str, object]] = {}
         self.resolved: list[str] = []
         self.submit_failures = 0
+        self.create_lost_ack = False
+        self.relate_lost_ack = False
 
     def list_project_comments(self, project_id: int) -> list[RuntimeComment]:
         return list(self.comments)
@@ -110,10 +115,21 @@ class World:
             "hex_color": "009e73",
         }
         self.tasks[task_id] = task
+        if self.create_lost_ack:
+            self.create_lost_ack = False
+            raise TimeoutError("create_ack_lost")
         return dict(task)
 
     def relate(self, parent_id: int, child_id: int) -> None:
-        return None
+        self.tasks[parent_id].setdefault("related_tasks", {}).setdefault("subtask", []).append(
+            {"id": child_id}
+        )
+        self.tasks[child_id].setdefault("related_tasks", {}).setdefault("parenttask", []).append(
+            {"id": parent_id}
+        )
+        if self.relate_lost_ack:
+            self.relate_lost_ack = False
+            raise TimeoutError("relation_ack_lost")
 
     def comment(self, task_id: int, body: str) -> int:
         return self.write_comment(task_id, body)
@@ -169,9 +185,23 @@ class WorldCalendar:
         self.events[event_id] = event
 
 
+class WorldGate:
+    def assert_writable(self, action: str) -> None:
+        assert action
+
+    def assert_armed(self) -> None:
+        return None
+
+
 def _runtime(tmp_path, world: World) -> DialogRuntime:
     runtime = DialogRuntime(
-        tmp_path / "bridge.db", world, world, project_id=3, gmail=world, tasks=world
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
     )
     runtime.bindings.register(CaseBinding(28, "aqara-main", 12))
     return runtime
@@ -209,7 +239,7 @@ def test_approval_sends_only_for_actor_1_current_draft(tmp_path) -> None:
     runtime = _runtime(tmp_path, world)
     world.comments.append(RuntimeComment(3, 28, 1, 1, "Bitte Entwurf fuer Aqara", False))
     runtime.poll()
-    world.comments.append(RuntimeComment(3, 28, 2, 1, "schick raus", False))
+    world.comments.append(RuntimeComment(3, 28, 802, 1, "schick raus", False))
 
     runtime.poll()
 
@@ -233,7 +263,8 @@ def test_bot_and_imported_comments_do_not_run_or_send(tmp_path) -> None:
 
     assert world.submitted == []
     assert world.sends == []
-    assert world.written == []
+    assert len(world.written) == 1
+    assert "import_provenance_invalid" in world.written[0][1]
 
 
 def test_approval_without_current_draft_never_enters_generic_hermes(tmp_path) -> None:
@@ -349,7 +380,7 @@ def test_comment_checkpoint_retries_after_provider_failure_and_review_is_dedupli
     runtime.poll()
 
     assert world.submitted == ["Wie ist der Stand?"]
-    assert sum("dialog-review:local:1:" in body for _task, body in world.written) == 1
+    assert sum("dialog-review:local:28:1" in body for _task, body in world.written) == 1
 
 
 def test_non_executable_send_is_visible_review_not_silent(tmp_path) -> None:
@@ -412,6 +443,118 @@ def test_runtime_rejects_submission_without_durable_idempotency(tmp_path) -> Non
         runtime.poll()
 
     assert world.submitted == []
+
+
+def test_natural_english_decline_and_correction_create_real_draft_revisions(tmp_path) -> None:
+    world = World()
+    runtime = _runtime(tmp_path, world)
+    world.comments.append(
+        RuntimeComment(3, 28, 1, 1, "Draft in English: decline due to capacity", False)
+    )
+    runtime.poll()
+    first = DraftStore(tmp_path / "bridge.db").current(28)
+    assert first is not None and first.language == "en" and "decline" in first.body
+
+    world.comments.append(RuntimeComment(3, 28, 802, 1, "Please make the draft shorter", False))
+    runtime.poll()
+    second = DraftStore(tmp_path / "bridge.db").current(28)
+    assert second is not None and second.revision == 2 and second.draft_id != first.draft_id
+    assert first.body != second.body
+
+    _language, base = runtime._draft_text("Bitte Entwurf formulieren")
+    _language, corrected = runtime._draft_text("Den Satz zu Nutzungsrechten entfernen", base, "de")
+    assert "Nutzungsrechte" in base and "Nutzungsrechte" not in corrected
+
+
+def test_dedicated_video_creates_relates_and_persists_binding(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Neue Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+    runtime.poll()
+    binding = runtime.bindings.require(29)
+    assert binding.delivery_kind == "dedicated" and binding.video_task_id is not None
+    runtime._attest_case(29)
+
+
+def test_dedicated_video_recovers_create_and_relation_lost_ack(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Lost ACK Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    world.create_lost_ack = True
+    world.relate_lost_ack = True
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    world.comments.append(RuntimeComment(3, 29, 1, 1, "Bitte eigenes Video anlegen", False))
+
+    runtime.poll()
+
+    binding = runtime.bindings.require(29)
+    assert binding.delivery_kind == "dedicated"
+    runtime._attest_case(29)
+    assert len([task for task in world.tasks.values() if task["project_id"] == 2]) == 2
+
+
+def test_integration_links_existing_video_and_move_bucket_reads_back(tmp_path) -> None:
+    world = World()
+    world.tasks[29] = {
+        "id": 29,
+        "project_id": 3,
+        "title": "Neue Kooperation",
+        "due_date": "2027-01-10",
+        "hex_color": "",
+        "done": False,
+        "related_tasks": {},
+    }
+    runtime = DialogRuntime(
+        tmp_path / "bridge.db",
+        world,
+        world,
+        project_id=3,
+        gmail=world,
+        tasks=world,
+        gate=WorldGate(),
+    )
+    world.comments.append(
+        RuntimeComment(3, 29, 1, 1, 'Integration mit Video "Aqara Video" verknüpfen', False)
+    )
+    runtime.poll()
+    assert runtime.bindings.require(29).video_task_id == 12
+    runtime._attest_case(29)
+
+    world.comments.append(RuntimeComment(3, 29, 802, 1, "Status nach Umsetzung verschieben", False))
+    runtime.poll()
+    assert world.buckets[29] == 15
 
 
 def test_mute_generation_rebaselines_without_unmute_catch_up(tmp_path) -> None:

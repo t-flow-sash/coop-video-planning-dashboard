@@ -1,0 +1,36 @@
+#!/usr/bin/python3 -I
+"""Pure negative request matrix for the dialog root gate."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+gate_path = root / "gate"
+if not gate_path.exists():
+    gate_path = root / "root-dialog-probe-gate"
+loader = importlib.machinery.SourceFileLoader("dialog_gate", str(gate_path))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+if spec is None:
+    raise SystemExit("gate import failed")
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+valid = b"commit=" + b"a" * 40 + b"\ntree=" + b"b" * 40 + b"\nmanifest=" + b"c" * 40 + b"\n"
+assert module.parse_request(valid)["tree"] == "b" * 40
+cases = [
+    valid.rstrip(b"\n"),
+    valid + b"extra=x\n",
+    valid.replace(b"commit=", b"repo="),
+    valid.replace(b"a" * 40, b"A" * 40),
+    valid.replace(b"tree=", b"tree=../../"),
+]
+passed = 0
+for value in cases:
+    try:
+        module.parse_request(value)
+    except ValueError:
+        passed += 1
+if passed != len(cases):
+    raise SystemExit(f"negative matrix failed: {passed}/{len(cases)}")
+print(f"DIALOG_ROOT_NEGATIVE_MATRIX_PASS {passed}/{len(cases)}")

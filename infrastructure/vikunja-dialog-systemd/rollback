@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+previous=${2:-}
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+case "$previous" in (*[!0-9a-f]*|'') exit 2;; esac
+test ${#previous} -eq 40
+test -d "$root/opt/coop-vikunja-dialog/releases/$previous"
+printf '%s\n' "$previous" > "$root/etc/coop-vikunja-dialog/source-sha.new"
+chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha.new"
+mv -f "$root/etc/coop-vikunja-dialog/source-sha.new" "$root/etc/coop-vikunja-dialog/source-sha"
+printf '{"schema":1,"source_sha":"%s","generation":0,"armed":false,"kill_switch":true,"max_external_writes_per_run":1,"max_partner_sends_per_run":1}\n' "$previous" \
+  > "$root/etc/coop-vikunja-dialog/activation.json.new"
+chmod 0600 "$root/etc/coop-vikunja-dialog/activation.json.new"
+mv -f "$root/etc/coop-vikunja-dialog/activation.json.new" "$root/etc/coop-vikunja-dialog/activation.json"
+echo "rolled back dormant to $previous; state preserved"

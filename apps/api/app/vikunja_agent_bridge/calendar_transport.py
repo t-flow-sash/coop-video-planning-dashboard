@@ -188,6 +188,12 @@ class GoogleCalendarClient:
             "GET", f"/calendars/{urllib.parse.quote(calendar_id, safe='')}/events/{event_id}"
         )
 
+    def attest_calendar(self, calendar_id: str) -> str:
+        payload = self._request("GET", f"/calendars/{urllib.parse.quote(calendar_id, safe='')}")
+        if payload is None or payload.get("id") != calendar_id:
+            raise ValueError("calendar_identity_mismatch")
+        return calendar_id
+
     def insert_event(self, calendar_id: str, event: dict[str, object]) -> None:
         self._request(
             "POST", f"/calendars/{urllib.parse.quote(calendar_id, safe='')}/events", event

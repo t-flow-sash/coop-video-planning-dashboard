@@ -1,0 +1,15 @@
+bd6fa8374574f1a13bf08e372eecf96f4aa0c343d0b487f6bdac948bea3bc934  usr/local/libexec/coop-vikunja-dialog-probe/gate
+ec29276101e601b817ce63f7a350558e2c254817ccc72c3b591b04b9698a7023  etc/sudoers.d/coop-vikunja-dialog-probe
+d23dc7adb4ab62b6057a406dcaef16d417dff7a26fe0fc569090e4605d71285b  usr/local/libexec/coop-vikunja-dialog-probe/install-bundle
+c19cf5ff47d1875a9f65b5dd873788267af60b1ef18a42267a41f8af26ded89a  usr/local/libexec/coop-vikunja-dialog-probe/run
+39679fe9c7dcbbfe8b2716ea7d2888b6b9171984499705281de44f4319b16e77  usr/local/libexec/coop-vikunja-dialog-probe/quarantine
+5fb4dcaeb1d8de37193d7292d70e7b460938c3ec341c6c2732677dfd15d43002  usr/local/libexec/coop-vikunja-dialog-probe/verify-installation
+a1860eb7037293c42f45e4531cfe252956b8a3ff63bd41327a60c456c156b9f5  usr/local/libexec/coop-vikunja-dialog-probe/activate
+df498f008201ede0fcb190f5fdcd8b2e72b68bf13919d34c8fd5b1a895c6306b  usr/local/libexec/coop-vikunja-dialog-probe/rollback
+6f5e2f165f6322935da143c8bebd02a0bf0d75df3fc6ccc7601c5bb92cd554d5  usr/local/libexec/coop-vikunja-dialog-probe/migrate-state
+5328898c087bf4c89a94bb234a71c89bf4db263c3a40ec77dbf9d10e70e65b6e  usr/local/libexec/coop-vikunja-dialog-probe/rollback-state
+16d11dde7c95971ed5382f60a181990ac212122a8ae41fdf0f2dfdbeb3a1493f  usr/local/libexec/coop-vikunja-dialog-probe/test-root-dialog-lifecycle
+781ef1c6b383762a3411b8e493ccc3ff65869d68a435622291930ce5116ecf39  usr/local/libexec/coop-vikunja-dialog-probe/test-negative-dialog-matrix
+cdcdbf16818d63a2e36d78bee4bd62f7abaa088bf5aa80d69695e8ea3696c885  usr/local/libexec/coop-vikunja-dialog-probe/coop-vikunja-dialog.service
+0e0817bde281ed87c2363ecf04b651f9272f2b2e782453a48d5ce07e0d85d2bf  usr/local/libexec/coop-vikunja-dialog-probe/coop-vikunja-dialog.timer
+0d6f1d34a97352e2ae0c732d8415abf41215a1aa64b1d78292447ddf5ced6278  usr/local/libexec/coop-vikunja-dialog-probe/expected-release.sha256

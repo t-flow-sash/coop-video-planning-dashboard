@@ -1,0 +1,211 @@
+#!/usr/bin/python3 -I
+"""Root-owned exact-SHA lifecycle gate for the dialog bundle."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+POLICY = Path("/etc/coop-vikunja-dialog-probe/policy.json")
+LOCK = Path("/run/lock/coop-vikunja-dialog-probe.lock")
+BASE = Path("/usr/local/libexec/coop-vikunja-dialog-probe")
+REQUEST_KEYS = ("commit", "tree", "manifest")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+ARTIFACT_MODES = {
+    "gate": 0o555,
+    "install-bundle": 0o555,
+    "run": 0o555,
+    "quarantine": 0o555,
+    "verify-installation": 0o555,
+    "activate": 0o555,
+    "rollback": 0o555,
+    "migrate-state": 0o555,
+    "rollback-state": 0o555,
+    "test-root-dialog-lifecycle": 0o555,
+    "test-negative-dialog-matrix": 0o555,
+    "coop-vikunja-dialog.service": 0o444,
+    "coop-vikunja-dialog.timer": 0o444,
+    "expected-release.sha256": 0o444,
+    "repository.bundle": 0o444,
+}
+
+
+def _read_stdin() -> bytes:
+    value = os.read(0, 257)
+    if len(value) > 256 or os.read(0, 1):
+        raise ValueError("request_too_large")
+    return value
+
+
+def parse_request(raw: bytes) -> dict[str, str]:
+    if b"\x00" in raw:
+        raise ValueError("request_shape_invalid")
+    try:
+        lines = raw.decode("ascii").splitlines(keepends=True)
+    except UnicodeDecodeError as error:
+        raise ValueError("request_shape_invalid") from error
+    if len(lines) != 3 or any(not line.endswith("\n") for line in lines):
+        raise ValueError("request_shape_invalid")
+    result: dict[str, str] = {}
+    for key, line in zip(REQUEST_KEYS, lines, strict=True):
+        prefix = f"{key}="
+        value = line[len(prefix) : -1] if line.startswith(prefix) else ""
+        if HEX40.fullmatch(value) is None:
+            raise ValueError("request_shape_invalid")
+        result[key] = value
+    return result
+
+
+def _read_root_file(path: Path, mode: int, maximum: int = 16_777_216) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != 0
+            or metadata.st_gid != 0
+            or stat.S_IMODE(metadata.st_mode) != mode
+            or metadata.st_size > maximum
+        ):
+            raise PermissionError(f"artifact metadata invalid: {path.name}")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _validate_policy(value: Any) -> dict[str, Any]:
+    expected = {"schema", "caller_uid", *REQUEST_KEYS, "artifacts"}
+    if not isinstance(value, dict) or set(value) != expected or value.get("schema") != 1:
+        raise ValueError("policy_invalid")
+    if isinstance(value["caller_uid"], bool) or not isinstance(value["caller_uid"], int):
+        raise ValueError("policy_invalid")
+    if value["caller_uid"] <= 0:
+        raise ValueError("policy_invalid")
+    for key in REQUEST_KEYS:
+        if not isinstance(value[key], str) or HEX40.fullmatch(value[key]) is None:
+            raise ValueError("policy_invalid")
+    artifacts = value["artifacts"]
+    if not isinstance(artifacts, dict) or set(artifacts) != set(ARTIFACT_MODES):
+        raise ValueError("policy_invalid")
+    if any(not isinstance(item, str) or HEX64.fullmatch(item) is None for item in artifacts.values()):
+        raise ValueError("policy_invalid")
+    return value
+
+
+def _attest_artifacts(policy: dict[str, Any]) -> dict[str, bytes]:
+    result: dict[str, bytes] = {}
+    for name, mode in ARTIFACT_MODES.items():
+        payload = _read_root_file(BASE / name, mode)
+        if hashlib.sha256(payload).hexdigest() != policy["artifacts"][name]:
+            raise PermissionError(f"artifact hash mismatch: {name}")
+        result[name] = payload
+    return result
+
+
+def _run_exact_probe(artifacts: dict[str, bytes], commit: str) -> dict[str, Any]:
+    probe_root = Path("/var/lib/coop-vikunja-dialog-probe")
+    probe_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=probe_root) as raw:
+        sandbox = Path(raw)
+        bundle_dir = sandbox / "bundle"
+        bundle_dir.mkdir(mode=0o700)
+        for name, payload in artifacts.items():
+            target = bundle_dir / name
+            target.write_bytes(payload)
+            target.chmod(ARTIFACT_MODES[name])
+        repository = sandbox / "repository"
+        subprocess.run(
+            ["/usr/bin/git", "clone", "--quiet", str(bundle_dir / "repository.bundle"), str(repository)],
+            check=True,
+            timeout=30,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+        )
+        negative = subprocess.run(
+            ["/usr/bin/python3", "-I", str(bundle_dir / "test-negative-dialog-matrix")],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+        )
+        if "DIALOG_ROOT_NEGATIVE_MATRIX_PASS 5/5" not in negative.stdout:
+            raise RuntimeError("negative_matrix_invalid")
+        install_root = sandbox / "install-root"
+        result = subprocess.run(
+            [
+                str(bundle_dir / "test-root-dialog-lifecycle"),
+                str(install_root),
+                commit,
+                tree,
+                manifest,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "DIALOG_REPOSITORY": str(repository),
+            },
+        )
+        if "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" not in result.stdout:
+            raise RuntimeError("lifecycle_evidence_invalid")
+        return {
+            "lifecycle": "PASS",
+            "negative_matrix": "5/5",
+            "install": "PASS",
+            "migration": "PASS",
+            "rollback": "PASS",
+            "dormant": True,
+        }
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) != 1 or os.geteuid() != 0 or os.getuid() != 0:
+            raise PermissionError("root_execution_required")
+        request = parse_request(_read_stdin())
+        policy = _validate_policy(json.loads(_read_root_file(POLICY, 0o444, 65536).decode("ascii")))
+        sudo_uid = os.environ.get("SUDO_UID", "")
+        if not sudo_uid.isascii() or not sudo_uid.isdecimal():
+            raise PermissionError("caller_identity_missing")
+        caller = int(sudo_uid)
+        if caller != policy["caller_uid"] or pwd.getpwuid(caller).pw_uid == 0:
+            raise PermissionError("caller_not_allowlisted")
+        if request != {key: policy[key] for key in REQUEST_KEYS}:
+            raise PermissionError("requested tuple is not allowlisted")
+        artifacts = _attest_artifacts(policy)
+        descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            metadata = os.fstat(descriptor)
+            if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
+                raise PermissionError("lock_invalid")
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            evidence = _run_exact_probe(artifacts, request["commit"])
+        finally:
+            os.close(descriptor)
+        print(json.dumps({**request, **evidence}, sort_keys=True, separators=(",", ":")))
+        return 0
+    except (OSError, ValueError, PermissionError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"root-dialog-probe-gate: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

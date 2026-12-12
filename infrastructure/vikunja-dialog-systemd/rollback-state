@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+receipt="$root/etc/coop-vikunja-dialog/migration-receipt.json"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+read -r backup digest <<EOF
+$(python3 - "$receipt" <<'PY'
+import json, pathlib, re, sys
+value=json.loads(pathlib.Path(sys.argv[1]).read_text())
+backup=value.get("backup"); digest=value.get("backup_sha256")
+if not isinstance(backup,str) or not re.fullmatch(r"bridge-[0-9]{8}T[0-9]{6}Z\.db",backup):
+    raise SystemExit("rollback backup unavailable")
+if not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+    raise SystemExit("rollback digest invalid")
+print(backup,digest)
+PY
+)
+EOF
+source="$root/var/lib/coop-vikunja-dialog/migration-backups/$backup"
+test -f "$source" && test ! -L "$source"
+test "$(sha256sum "$source" | cut -d' ' -f1)" = "$digest"
+python3 - "$source" "$root/var/lib/coop-vikunja-dialog/bridge.db.restore" <<'PY'
+import sqlite3, sys
+source=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro",uri=True)
+target=sqlite3.connect(sys.argv[2])
+with target: source.backup(target)
+source.close(); target.close()
+PY
+chmod 0600 "$root/var/lib/coop-vikunja-dialog/bridge.db.restore"
+mv -f "$root/var/lib/coop-vikunja-dialog/bridge.db.restore" "$root/var/lib/coop-vikunja-dialog/bridge.db"
+echo "state rollback restored; worker remains quarantined"

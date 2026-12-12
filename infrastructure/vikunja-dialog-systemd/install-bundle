@@ -1,35 +1,76 @@
 #!/bin/sh
-# Install the dormant dialog bundle and pin the source SHA. Does not arm or start.
+# Install exact dialog bytes; always leaves the worker dormant and quarantined.
 set -eu
 root=${1:-}
 sha=${2:-}
-if [ -z "$root" ] || [ -z "$sha" ]; then
-  echo "usage: install-bundle <sandbox> <40-hex-sha>" >&2
-  exit 2
-fi
-case "$sha" in
-  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-  *) echo "sha_invalid" >&2; exit 2 ;;
-esac
+if [ -z "$root" ] || [ -z "$sha" ]; then echo "usage: install-bundle <root> <sha>" >&2; exit 2; fi
+case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
+test ${#sha} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-release="$root/opt/coop-vikunja-dialog/releases/$sha/apps/api"
-install -d -m 0755 \
-  "$root/etc/systemd/system" \
-  "$root/etc/coop-vikunja-dialog" \
-  "$root/usr/local/libexec/coop-vikunja-dialog" \
-  "$root/var/lib/coop-vikunja-dialog" \
-  "$release"
-repo=$(CDPATH='' cd -- "$src/../.." && pwd)
-if ! git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null; then
-  echo "sha_not_found" >&2
-  exit 2
-fi
-git -C "$repo" archive "$sha" apps/api/app | tar -x -C "$release" --strip-components=2
+repo=${DIALOG_REPOSITORY:-$(CDPATH='' cd -- "$src/../.." && pwd)}
+case "$repo" in (/*) ;; (*) echo repository_path_invalid >&2; exit 2;; esac
+git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || { echo sha_not_found >&2; exit 2; }
+stage="$root/var/lib/coop-vikunja-dialog/.install-$sha-$$"
+backup="$root/var/lib/coop-vikunja-dialog/.install-backup-$$"
+release="$root/opt/coop-vikunja-dialog/releases/$sha"
+cleanup() { rm -rf -- "$stage" "$backup"; }
+rollback() {
+  status=$?
+  if [ "$status" -ne 0 ] && [ -d "$backup" ]; then
+    (cd "$backup" && tar -cf - .) | (cd "$root" && tar -xf -)
+  fi
+  cleanup
+  exit "$status"
+}
+trap rollback EXIT HUP INT TERM
+install -d -m 0700 "$stage/apps/api" "$backup" "$root/var/lib/coop-vikunja-dialog"
+for path in \
+  etc/systemd/system/coop-vikunja-dialog.service \
+  etc/systemd/system/coop-vikunja-dialog.timer \
+  usr/local/libexec/coop-vikunja-dialog/run \
+  usr/local/libexec/coop-vikunja-dialog/quarantine \
+  usr/local/libexec/coop-vikunja-dialog/verify-installation \
+  usr/local/libexec/coop-vikunja-dialog/activate \
+  usr/local/libexec/coop-vikunja-dialog/rollback \
+  usr/local/libexec/coop-vikunja-dialog/migrate-state \
+  usr/local/libexec/coop-vikunja-dialog/rollback-state \
+  usr/local/share/coop-vikunja-dialog/expected-release.sha256 \
+  etc/coop-vikunja-dialog/source-sha \
+  etc/coop-vikunja-dialog/activation.json; do
+  if [ -e "$root/$path" ]; then
+    install -d "$backup/$(dirname "$path")"
+    cp -a "$root/$path" "$backup/$path"
+  fi
+done
+git -C "$repo" archive "$sha" apps/api/app | tar -x -C "$stage/apps/api" --strip-components=2
+python3 - "$stage/apps/api" <<'PY'
+import hashlib, pathlib, sys
+root=pathlib.Path(sys.argv[1])
+lines=[]
+for path in sorted(p for p in root.rglob('*') if p.is_file()):
+    lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root)}\n")
+(root/'runtime.sha256').write_text(''.join(lines), encoding='utf-8')
+PY
+install -d -m 0755 "$root/etc/systemd/system" "$root/etc/coop-vikunja-dialog" \
+  "$root/usr/local/libexec/coop-vikunja-dialog" "$root/usr/local/share/coop-vikunja-dialog" \
+  "$root/opt/coop-vikunja-dialog/releases"
+rm -rf -- "$release.new"
+mv "$stage" "$release.new"
+rm -rf -- "$release"
+mv "$release.new" "$release"
 install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
 install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
-install -m 0755 "$src/run" "$root/usr/local/libexec/coop-vikunja-dialog/run"
+for helper in run quarantine verify-installation activate rollback migrate-state rollback-state; do
+  install -m 0755 "$src/$helper" "$root/usr/local/libexec/coop-vikunja-dialog/$helper"
+done
+install -m 0644 "$src/expected-release.sha256" "$root/usr/local/share/coop-vikunja-dialog/expected-release.sha256"
 printf '%s\n' "$sha" > "$root/etc/coop-vikunja-dialog/source-sha"
-printf '%s\n' quarantined > "$root/etc/coop-vikunja-dialog/restore-quarantine"
 chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha"
-chmod 0600 "$root/etc/coop-vikunja-dialog/restore-quarantine"
+printf '{"schema":1,"source_sha":"%s","generation":0,"armed":false,"kill_switch":true,"max_external_writes_per_run":1,"max_partner_sends_per_run":1}\n' "$sha" \
+  > "$root/etc/coop-vikunja-dialog/activation.json"
+chmod 0600 "$root/etc/coop-vikunja-dialog/activation.json"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+(cd "$root" && sha256sum -c usr/local/share/coop-vikunja-dialog/expected-release.sha256)
+trap - EXIT HUP INT TERM
+cleanup
 echo "installed dormant $sha"

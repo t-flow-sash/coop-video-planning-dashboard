@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from app.vikunja_agent_bridge.service import actor_preflight, dispatch, sqlite_state_digest
+from app.vikunja_agent_bridge.service import actor_preflight, dispatch, migrate, sqlite_state_digest
 
 pytestmark = pytest.mark.no_db
 
@@ -21,18 +21,16 @@ def _legacy_db(path, count: int = 177) -> None:
         )
 
 
-def test_health_reports_baselined_legacy_db(tmp_path, monkeypatch) -> None:
+def test_explicit_migration_preserves_legacy_db(tmp_path, monkeypatch) -> None:
     database = tmp_path / "bridge.db"
     _legacy_db(database)
     monkeypatch.setenv("DIALOG_STATE_DB", str(database))
     monkeypatch.setenv("DIALOG_SOURCE_SHA", "a" * 40)
 
-    payload = json.loads(dispatch(["health"]))
+    payload = json.loads(dispatch(["migrate"]))
 
     assert payload["seen_comments"] == 177
-    assert payload["schema_version"] >= 2
-    assert payload["human_user_id"] == 1
-    assert payload["bot_user_id"] == 2
+    assert payload["command"] == "migrate"
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM seen_comment").fetchone()[0] == 177
         tables = {
@@ -68,6 +66,49 @@ def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch
     assert payload["outcome"] == "shadow"
     assert payload["submitted"] == 0
     assert payload["comments"] == 177
+
+
+def test_v4_to_v7_state_migration_preserves_binding_and_allows_package_master(tmp_path) -> None:
+    database = tmp_path / "bridge.db"
+    _legacy_db(database, 3)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE case_binding (coop_task_id INTEGER PRIMARY KEY, "
+            "deliverable_key TEXT NOT NULL UNIQUE, video_task_id INTEGER NOT NULL, "
+            "package_master_id INTEGER, delivery_kind TEXT NOT NULL, attestation TEXT NOT NULL, "
+            "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.execute(
+            "INSERT INTO case_binding(coop_task_id,deliverable_key,video_task_id,"
+            "package_master_id,delivery_kind,attestation) "
+            "VALUES (28,'legacy',12,NULL,'dedicated',?)",
+            ("a" * 64,),
+        )
+        connection.execute("PRAGMA user_version=4")
+
+    assert migrate(database) == 3
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute(
+            "SELECT coop_task_id,deliverable_key,video_task_id FROM case_binding"
+        ).fetchone() == (28, "legacy", 12)
+        connection.execute(
+            "INSERT INTO case_binding(coop_task_id,deliverable_key,video_task_id,"
+            "package_master_id,delivery_kind,attestation) "
+            "VALUES (29,'package',NULL,NULL,'package_master',?)",
+            ("b" * 64,),
+        )
+
+
+def test_state_newer_than_runtime_is_rejected_without_mutation(tmp_path) -> None:
+    database = tmp_path / "bridge.db"
+    _legacy_db(database, 1)
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA user_version=8")
+    before = database.read_bytes()
+    with pytest.raises(ValueError, match="state_schema_newer_than_runtime"):
+        migrate(database)
+    assert database.read_bytes() == before
 
 
 def test_shadow_rejects_runtime_build_state_mutation_with_same_row_count(

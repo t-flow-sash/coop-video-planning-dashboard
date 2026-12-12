@@ -98,14 +98,22 @@ def finalize_partner_send(
     vikunja: VikunjaWriter,
     database: Path,
     pre_dispatch: Callable[[], PartnerSend],
+    assert_writable: Callable[[str], None],
 ) -> FinalizeResult:
     account_fingerprint = os.environ.get("GMAIL_ACCOUNT_SHA256", "")
     if re.fullmatch(r"[0-9a-f]{64}", account_fingerprint) is None:
         raise ValueError("gmail_account_fingerprint_invalid")
+    source_id = os.environ.get("GMAIL_SOURCE_ID", "")
+    if re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", source_id) is None:
+        raise ValueError("gmail_source_id_invalid")
     if send.actor_id != 1:
         raise ValueError("approval_actor_invalid")
     decision = interpret(
-        send.text, current_draft=True, muted=send.muted, inbound_changed=send.inbound_changed
+        send.text,
+        current_draft=True,
+        muted=send.muted,
+        inbound_changed=send.inbound_changed,
+        approval_challenge=True,
     )
     if decision.intent != "approve_send" or not decision.executable:
         raise ValueError(decision.reason)
@@ -130,6 +138,7 @@ def finalize_partner_send(
     ledger = SendLedger(database)
     action_key = ledger.record_intent(approval)
     if vikunja.task_bucket(send.task_id) != 18:
+        assert_writable("vikunja")
         vikunja.move_bucket(send.task_id, 18)
     bound = {
         "thread_id": send.thread_id,
@@ -153,6 +162,7 @@ def finalize_partner_send(
         # inserted between this equality check, the durable CAS and dispatch.
         if pre_dispatch() != send:
             raise ValueError("pre_dispatch_snapshot_changed")
+        assert_writable("gmail_send")
         if not ledger.begin_dispatch(action_key):
             raise SendUncertain("SEND_UNCERTAIN")
         try:
@@ -166,18 +176,20 @@ def finalize_partner_send(
     if message_id is None:
         raise SendUncertain("SEND_UNCERTAIN")
     ledger.mark_sent(action_key, message_id)
-    event_key = f"gmail:{account_fingerprint}:{message_id}"
+    event_key = f"gmail:{source_id}:{message_id}"
     existing = vikunja.comments_containing(send.task_id, event_key)
     if len(existing) > 1:
         raise SendUncertain("REVIEW")
     if not existing:
         body = _out_comment(event_key, message_id, send.thread_id)
         try:
+            assert_writable("vikunja")
             vikunja.post_comment(send.task_id, body, event_key=event_key)
         except (TimeoutError, OSError):
             found = vikunja.comments_containing(send.task_id, event_key)
             if len(found) != 1:
                 raise SendUncertain("SEND_UNCERTAIN") from None
     if vikunja.task_bucket(send.task_id) != 14:
+        assert_writable("vikunja")
         vikunja.move_bucket(send.task_id, 14)
     return FinalizeResult(message_id, 14, event_key)

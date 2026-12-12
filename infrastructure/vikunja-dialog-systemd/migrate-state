@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+state="$root/var/lib/coop-vikunja-dialog/bridge.db"
+backup_dir="$root/var/lib/coop-vikunja-dialog/migration-backups"
+etc="$root/etc/coop-vikunja-dialog"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+install -d -m 0700 "$backup_dir"
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+sha=$(tr -d '[:space:]' < "$etc/source-sha")
+backup=
+before_version=0
+backup_digest=
+if [ -f "$state" ]; then
+  backup="bridge-$stamp.db"
+  python3 - "$state" "$backup_dir/$backup" <<'PY'
+import sqlite3, sys
+source = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+target = sqlite3.connect(sys.argv[2])
+with target:
+    source.backup(target)
+source.close(); target.close()
+PY
+  chmod 0600 "$backup_dir/$backup"
+  before_version=$(python3 - "$backup_dir/$backup" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
+    print(int(db.execute("PRAGMA user_version").fetchone()[0]))
+PY
+)
+  backup_digest=$(sha256sum "$backup_dir/$backup" | cut -d' ' -f1)
+fi
+result=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$state" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/run" migrate)
+python3 - "$etc/migration-receipt.json" "$sha" "$before_version" "$backup" "$backup_digest" "$result" <<'PY'
+import json, pathlib, sys
+result = json.loads(sys.argv[6])
+if result.get("outcome") != "ok" or result.get("command") != "migrate":
+    raise SystemExit("migration result invalid")
+receipt = {
+    "schema": 1,
+    "source_sha": sys.argv[2],
+    "from_version": int(sys.argv[3]),
+    "to_version": 7,
+    "backup": sys.argv[4] or None,
+    "backup_sha256": sys.argv[5] or None,
+    "outcome": "ok",
+}
+path = pathlib.Path(sys.argv[1])
+path.write_text(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+PY
+chmod 0600 "$etc/migration-receipt.json"
+printf '%s\n' "$result"

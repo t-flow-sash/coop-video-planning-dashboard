@@ -18,9 +18,13 @@ Environment=DIALOG_BOT_USER_ID=2
 Environment=DIALOG_REQUIRE_IDENTITY=1
 LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
 LoadCredential=bindings.json:/etc/coop-vikunja-dialog/bindings.json
+LoadCredential=gmail-authorized-user.json:/etc/coop-vikunja-dialog/gmail-authorized-user.json
 StateDirectory=coop-vikunja-dialog
+UMask=0077
 ReadWritePaths=/var/lib/coop-vikunja-dialog
 ExecStart=/usr/local/libexec/coop-vikunja-dialog/run poll-once
+TimeoutStartSec=5min
+RuntimeMaxSec=5min
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

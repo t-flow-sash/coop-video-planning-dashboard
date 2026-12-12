@@ -6,6 +6,7 @@ seen during baseline and never become runs.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -20,8 +21,15 @@ from zoneinfo import ZoneInfo
 from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
 from app.vikunja_agent_bridge.calendar_transport import CalendarProjection, CalendarWriter
 from app.vikunja_agent_bridge.finalizer import PartnerSend, finalize_partner_send
-from app.vikunja_agent_bridge.intents import DraftStore, interpret
+from app.vikunja_agent_bridge.intents import DraftStore, canonical_payload_hash, interpret
 from app.vikunja_agent_bridge.mailsend import SendLedger
+from app.vikunja_agent_bridge.operations import DueAction, DueActionLedger
+
+
+def review_event_key(instance_key: str, task_id: int, comment_id: int, reason: str) -> str:
+    """Stable per source event; reason is mutable diagnostic data, never identity."""
+    del reason
+    return f"dialog-review:{instance_key}:{task_id}:{comment_id}"
 
 
 @dataclass(frozen=True)
@@ -32,6 +40,7 @@ class RuntimeComment:
     actor_id: int
     text: str
     imported: bool
+    provenance_valid: bool = True
 
 
 class _ShadowGuard:
@@ -75,12 +84,14 @@ class DialogRuntime:
         hermes: object,
         *,
         project_id: int,
+        video_project_id: int = 2,
         human_user_id: int = 1,
         bot_user_id: int = 2,
         instance_key: str = "local",
         gmail: object | None = None,
         tasks: object | None = None,
         calendar: CalendarWriter | None = None,
+        gate: object | None = None,
     ) -> None:
         self.database = Path(database)
         self.vikunja: Any = vikunja
@@ -88,13 +99,26 @@ class DialogRuntime:
         self.gmail: Any = gmail
         self.tasks: Any = tasks
         self.calendar = calendar
+        self.gate: Any = gate
         self.bindings = BindingStore(database)
+        DraftStore(database)
         SendLedger(database)
         self.project_id = project_id
+        self.video_project_id = video_project_id
         self.human_user_id = human_user_id
         self.bot_user_id = bot_user_id
         self.instance_key = instance_key
         self._prepare()
+
+    def _assert_writable(self, action: str) -> None:
+        if self.gate is None or not hasattr(self.gate, "assert_writable"):
+            raise ValueError("runtime_gate_missing")
+        self.gate.assert_writable(action)
+
+    def assert_armed(self) -> None:
+        if self.gate is None or not hasattr(self.gate, "assert_armed"):
+            raise ValueError("runtime_gate_missing")
+        self.gate.assert_armed()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database)
@@ -135,8 +159,42 @@ class DialogRuntime:
                     last_comment_id INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS baseline_generation (
+                    instance_key TEXT NOT NULL, generation INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('PREPARING','SEALED')),
+                    cutoff INTEGER NOT NULL, inventory_digest TEXT NOT NULL,
+                    binding_inventory_digest TEXT NOT NULL, source_sha TEXT NOT NULL,
+                    denominator INTEGER NOT NULL,
+                    task_denominator INTEGER NOT NULL DEFAULT 0,
+                    raw_input_denominator INTEGER NOT NULL DEFAULT 0,
+                    watermarks_json TEXT NOT NULL,
+                    runs_at_seal INTEGER NOT NULL, drafts_at_seal INTEGER NOT NULL,
+                    approvals_at_seal INTEGER NOT NULL, outbox_at_seal INTEGER NOT NULL,
+                    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sealed_at TEXT,
+                    PRIMARY KEY(instance_key,generation)
+                );
+                CREATE TABLE IF NOT EXISTS review_ledger (
+                    event_key TEXT PRIMARY KEY, task_id INTEGER NOT NULL,
+                    source_comment_id INTEGER NOT NULL, status TEXT NOT NULL,
+                    current_reason TEXT NOT NULL, vikunja_comment_id INTEGER,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
+            baseline_columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(baseline_generation)")
+            }
+            if "task_denominator" not in baseline_columns:
+                connection.execute(
+                    "ALTER TABLE baseline_generation ADD COLUMN task_denominator "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+            if "raw_input_denominator" not in baseline_columns:
+                connection.execute(
+                    "ALTER TABLE baseline_generation ADD COLUMN raw_input_denominator "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
             self._repair_drafts(connection)
 
     def _repair_drafts(self, connection: sqlite3.Connection) -> None:
@@ -179,19 +237,176 @@ class DialogRuntime:
             """
         )
 
-    def baseline(self) -> None:
+    def baseline(self) -> dict[str, object]:
         comments = self.vikunja.list_project_comments(self.project_id)
+        observed_cutoff = max((item.comment_id for item in comments), default=0)
+        source_sha = __import__("os").environ.get("DIALOG_SOURCE_SHA", "0" * 40)
+        inventory_reader = getattr(self.vikunja, "task_inventory", None)
+        current_task_ids = (
+            tuple(sorted(int(item) for item in inventory_reader(self.project_id)))
+            if callable(inventory_reader)
+            else tuple(sorted({item.task_id for item in comments}))
+        )
+        if len(current_task_ids) != len(set(current_task_ids)) or any(
+            item <= 0 for item in current_task_ids
+        ):
+            raise ValueError("baseline_task_inventory_invalid")
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT generation,state,cutoff,inventory_digest,binding_inventory_digest,"
+                "source_sha,denominator,task_denominator,raw_input_denominator,watermarks_json "
+                "FROM baseline_generation "
+                "WHERE instance_key=? ORDER BY generation DESC LIMIT 1",
+                (self.instance_key,),
+            ).fetchone()
+            if existing is not None and existing["state"] == "SEALED":
+                raise ValueError("baseline_already_sealed")
+            generation = 1 if existing is None else int(existing["generation"])
+            cutoff = observed_cutoff if existing is None else int(existing["cutoff"])
+            task_ids = current_task_ids
+            if existing is not None:
+                watermarks = json.loads(str(existing["watermarks_json"]))
+                stored_task_ids = (
+                    watermarks.get("task_ids") if isinstance(watermarks, dict) else None
+                )
+                if not isinstance(stored_task_ids, list) or not all(
+                    isinstance(item, int) and item > 0 for item in stored_task_ids
+                ):
+                    raise ValueError("baseline_task_watermark_invalid")
+                task_ids = tuple(stored_task_ids)
+                if not set(task_ids).issubset(current_task_ids):
+                    raise ValueError("baseline_task_inventory_missing")
+            selected = [item for item in comments if item.comment_id <= cutoff]
+            raw_inputs = sum(
+                item.imported and item.provenance_valid and item.text.startswith("[IN]")
+                for item in selected
+            )
+            inventory = hashlib.sha256(
+                json.dumps(
+                    [(item.task_id, item.comment_id, item.actor_id) for item in selected],
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            bindings = connection.execute(
+                "SELECT coop_task_id,attestation FROM case_binding ORDER BY coop_task_id"
+            ).fetchall()
+            binding_digest = hashlib.sha256(
+                json.dumps([tuple(row) for row in bindings], separators=(",", ":")).encode()
+            ).hexdigest()
+            nulls = {
+                "runs": int(connection.execute("SELECT COUNT(*) FROM dialog_run").fetchone()[0]),
+                "drafts": int(connection.execute("SELECT COUNT(*) FROM draft").fetchone()[0]),
+                "approvals": int(
+                    connection.execute("SELECT COUNT(*) FROM approval_challenge").fetchone()[0]
+                ),
+                "outbox": int(
+                    connection.execute("SELECT COUNT(*) FROM send_intent_v2").fetchone()[0]
+                ),
+            }
+            if any(nulls.values()):
+                raise ValueError("baseline_null_invariant_failed")
+            if existing is None:
+                connection.execute(
+                    "INSERT INTO baseline_generation("
+                    "instance_key,generation,state,cutoff,inventory_digest,binding_inventory_digest,"
+                    "source_sha,denominator,watermarks_json,runs_at_seal,drafts_at_seal,"
+                    "approvals_at_seal,outbox_at_seal,task_denominator,raw_input_denominator) "
+                    "VALUES (?,?,'PREPARING',?,?,?,?,?,?,0,0,0,0,?,?)",
+                    (
+                        self.instance_key,
+                        generation,
+                        cutoff,
+                        inventory,
+                        binding_digest,
+                        source_sha,
+                        len(selected),
+                        json.dumps(
+                            {
+                                "comment_id": cutoff,
+                                "raw_input_comment_id": max(
+                                    (
+                                        item.comment_id
+                                        for item in selected
+                                        if item.imported
+                                        and item.provenance_valid
+                                        and item.text.startswith("[IN]")
+                                    ),
+                                    default=0,
+                                ),
+                                "task_id": max(task_ids, default=0),
+                                "task_ids": list(task_ids),
+                            },
+                            sort_keys=True,
+                        ),
+                        len(task_ids),
+                        raw_inputs,
+                    ),
+                )
+            elif (
+                str(existing["inventory_digest"]) != inventory
+                or str(existing["binding_inventory_digest"]) != binding_digest
+                or str(existing["source_sha"]) != source_sha
+                or int(existing["denominator"]) != len(selected)
+                or int(existing["task_denominator"]) != len(task_ids)
+                or int(existing["raw_input_denominator"]) != raw_inputs
+            ):
+                raise ValueError("baseline_preparing_attestation_mismatch")
+        # PREPARING and its cutoff are durable before any admission/write set is changed.
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.executemany(
                 "INSERT OR IGNORE INTO seen_comment(comment_id, task_id) VALUES (?, ?)",
-                [(comment.comment_id, comment.task_id) for comment in comments],
+                [(comment.comment_id, comment.task_id) for comment in selected],
             )
             connection.executemany(
                 "INSERT OR IGNORE INTO comment_admission(instance_key,comment_id,task_id,status) "
                 "VALUES (?, ?, ?, 'IGNORED')",
-                [(self.instance_key, item.comment_id, item.task_id) for item in comments],
+                [(self.instance_key, item.comment_id, item.task_id) for item in selected],
             )
-        self._sync_mute_state(comments, baseline=True)
+            for task_id in sorted({item.task_id for item in selected}):
+                muted = int(self._muted(task_id))
+                connection.execute(
+                    "INSERT OR REPLACE INTO task_mute_state("
+                    "task_id,muted,generation,last_comment_id) "
+                    "VALUES (?,?,0,?)",
+                    (task_id, muted, cutoff),
+                )
+            nulls = {
+                "runs": int(connection.execute("SELECT COUNT(*) FROM dialog_run").fetchone()[0]),
+                "drafts": int(connection.execute("SELECT COUNT(*) FROM draft").fetchone()[0]),
+                "approvals": int(
+                    connection.execute("SELECT COUNT(*) FROM approval_challenge").fetchone()[0]
+                ),
+                "outbox": int(
+                    connection.execute("SELECT COUNT(*) FROM send_intent_v2").fetchone()[0]
+                ),
+            }
+            if any(nulls.values()):
+                raise ValueError("baseline_null_invariant_failed")
+            changed = connection.execute(
+                "UPDATE baseline_generation SET state='SEALED',sealed_at=CURRENT_TIMESTAMP "
+                "WHERE instance_key=? AND generation=? AND state='PREPARING'",
+                (self.instance_key, generation),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("baseline_seal_failed")
+        return {
+            "instance_key": self.instance_key,
+            "generation": generation,
+            "cutoff": cutoff,
+            "denominator": len(selected),
+            "task_denominator": len(task_ids),
+            "raw_input_denominator": raw_inputs,
+            "inventory_digest": inventory,
+            "binding_inventory_digest": binding_digest,
+            "source_sha": source_sha,
+            "runs": 0,
+            "drafts": 0,
+            "approvals": 0,
+            "outbox": 0,
+            "state": "SEALED",
+        }
 
     def shadow(self) -> dict[str, int]:
         guards = {
@@ -438,6 +653,19 @@ class DialogRuntime:
         for comment in comments:
             if comment.task_id in skip_tasks:
                 continue
+            if comment.imported and (
+                not comment.provenance_valid or comment.actor_id != self.bot_user_id
+            ):
+                with self._connect() as connection:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO comment_admission("
+                        "instance_key,comment_id,task_id,status) "
+                        "VALUES (?,?,?,'PENDING')",
+                        (self.instance_key, comment.comment_id, comment.task_id),
+                    )
+                self._materialize_review(comment, "import_provenance_invalid")
+                self._checkpoint(comment, "DONE", "import_provenance_invalid")
+                continue
             with self._connect() as connection:
                 row = connection.execute(
                     "SELECT status FROM comment_admission WHERE instance_key=? AND comment_id=?",
@@ -494,6 +722,7 @@ class DialogRuntime:
             session = self._session(connection, comment.task_id)
         # Hermes admission_key is the durable idempotency key. A crash after
         # this call resubmits the same admission rather than creating new work.
+        self._assert_writable("hermes_submit")
         run_id = self.hermes.submit(session_id=session, admission_key=admission, text=comment.text)
         with self._connect() as connection:
             connection.execute(
@@ -516,9 +745,21 @@ class DialogRuntime:
 
     def _materialize_review(self, comment: RuntimeComment, reason: str) -> None:
         code = re.sub(r"[^a-zA-Z0-9_.:-]", "_", reason)[:120] or "unknown"
-        event_key = f"dialog-review:{self.instance_key}:{comment.comment_id}:{code}"
+        event_key = review_event_key(self.instance_key, comment.task_id, comment.comment_id, reason)
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO review_ledger(event_key,task_id,source_comment_id,status,"
+                "current_reason,attempts) VALUES (?,?,?,'RECORDED',?,1) "
+                "ON CONFLICT(event_key) DO UPDATE SET current_reason=excluded.current_reason,"
+                "attempts=review_ledger.attempts+1,updated_at=CURRENT_TIMESTAMP",
+                (event_key, comment.task_id, comment.comment_id, code),
+            )
         existing = self.vikunja.comments_containing(comment.task_id, event_key)
         if len(existing) > 1:
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE review_ledger SET status='DUPLICATE' WHERE event_key=?", (event_key,)
+                )
             raise RuntimeError("REVIEW_DUPLICATE")
         if not existing:
             body = (
@@ -527,10 +768,18 @@ class DialogRuntime:
                 "Nächste Aktion: Sachlage prüfen und mit einem neuen Kommentar entscheiden."
             )
             try:
-                self.vikunja.post_comment(comment.task_id, body, event_key=event_key)
+                self._assert_writable("vikunja")
+                posted_id = self.vikunja.post_comment(comment.task_id, body, event_key=event_key)
             except (TimeoutError, OSError):
                 if len(self.vikunja.comments_containing(comment.task_id, event_key)) != 1:
                     raise RuntimeError("REVIEW_WRITE_UNCERTAIN") from None
+                posted_id = 0
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE review_ledger SET status='MATERIALIZED',vikunja_comment_id=?,"
+                    "updated_at=CURRENT_TIMESTAMP WHERE event_key=?",
+                    (posted_id or None, event_key),
+                )
 
     def deliver(self) -> None:
         with self._connect() as connection:
@@ -561,6 +810,7 @@ class DialogRuntime:
                     for comment in self.vikunja.list_project_comments(self.project_id)
                 )
                 if not already:
+                    self._assert_writable("vikunja")
                     self.vikunja.write_comment(
                         int(row["task_id"]), f"{status['output']}\n\n{marker}"
                     )
@@ -598,25 +848,55 @@ class DialogRuntime:
                     found.add(int(item["id"]))
         return found
 
+    @staticmethod
+    def _has_relation(task: dict[str, object], kind: str, other_id: int) -> bool:
+        value = task.get("related_tasks", {})
+        rows = value.get(kind) if isinstance(value, dict) else None
+        return isinstance(rows, list) and any(
+            isinstance(item, dict) and item.get("id") == other_id for item in rows
+        )
+
     def _attest_case(self, task_id: int) -> CaseBinding:
         if self.tasks is None:
             raise ValueError("task_client_missing")
         binding = self.bindings.require(task_id)
         coop = self.tasks.read(binding.coop_task_id)
-        video = self.tasks.read(binding.video_task_id)
         if coop.get("id") != task_id or coop.get("project_id") != self.project_id:
             raise ValueError("coop_binding_live_mismatch")
-        if video.get("id") != binding.video_task_id or video.get("project_id") != 2:
+        if binding.delivery_kind == "package_master":
+            if binding.video_task_id is not None or binding.package_master_id is not None:
+                raise ValueError("package_master_video_forbidden")
+            relations = coop.get("related_tasks")
+            if not isinstance(relations, dict):
+                raise ValueError("package_relations_unavailable")
+            return binding
+        if binding.video_task_id is None:
+            raise ValueError("video_binding_missing")
+        video = self.tasks.read(binding.video_task_id)
+        if (
+            video.get("id") != binding.video_task_id
+            or video.get("project_id") != self.video_project_id
+        ):
             raise ValueError("video_binding_live_mismatch")
-        related = self._related_ids(coop)
-        if binding.video_task_id not in related:
+        if not self._has_relation(video, "subtask", binding.coop_task_id) or not self._has_relation(
+            coop, "parenttask", binding.video_task_id
+        ):
             raise ValueError("deliverable_relation_missing")
         if binding.package_master_id is not None:
             master = self.tasks.read(binding.package_master_id)
-            if master.get("id") != binding.package_master_id or master.get("project_id") != 3:
+            if (
+                master.get("id") != binding.package_master_id
+                or master.get("project_id") != self.project_id
+            ):
                 raise ValueError("package_binding_live_mismatch")
-            if binding.package_master_id not in related:
+            if not self._has_relation(
+                master, "subtask", binding.coop_task_id
+            ) or not self._has_relation(coop, "parenttask", binding.package_master_id):
                 raise ValueError("package_relation_missing")
+            if self._has_relation(
+                master, "parenttask", binding.video_task_id
+            ) or self._has_relation(master, "subtask", binding.video_task_id):
+                raise ValueError("package_master_video_relation_forbidden")
             if self._muted(binding.package_master_id):
                 raise ValueError("muted")
         return binding
@@ -641,71 +921,300 @@ class DialogRuntime:
         current = DraftStore(self.database).current(comment.task_id)
         if current is None:
             raise ValueError("no_current_draft")
-        binding = DraftStore(self.database).binding(current.draft_id)
+        store = DraftStore(self.database)
+        binding = store.binding(current.draft_id)
         latest = self.vikunja.latest_inbound(comment.task_id)
         if binding is None or not latest or binding[2] != latest:
             raise ValueError("inbound_changed")
         context = self.gmail.reply_context(latest)
         if context.recipient != binding[0] or context.thread_id != binding[1]:
             raise ValueError("draft_destination_changed")
+        digest = canonical_payload_hash(
+            body=current.body,
+            subject=context.subject,
+            recipient=binding[0],
+            thread_id=binding[1],
+            inbound_id=latest,
+            language=current.language,
+            in_reply_to=context.in_reply_to,
+            references=context.references,
+        )
+        challenge = store.challenge(current.draft_id, approval_comment_id=comment.comment_id)
+        if challenge is None or challenge[1] != digest:
+            raise ValueError("approval_context_missing")
+        ordered = sorted(
+            (
+                item
+                for item in self.vikunja.list_project_comments(self.project_id)
+                if item.task_id == comment.task_id
+            ),
+            key=lambda item: item.comment_id,
+        )
+        positions = [
+            index for index, item in enumerate(ordered) if item.comment_id == comment.comment_id
+        ]
+        if len(positions) != 1 or positions[0] == 0:
+            raise ValueError("approval_context_missing")
+        visible = ordered[positions[0] - 1]
+        if (
+            visible.comment_id != challenge[2]
+            or visible.actor_id != self.bot_user_id
+            or f"Event-Key: {challenge[0]}" not in visible.text.splitlines()
+        ):
+            raise ValueError("approval_context_missing")
         return PartnerSend(
             actor_id=comment.actor_id,
             task_id=comment.task_id,
             text=comment.text,
             draft_id=current.draft_id,
             approval_id=f"approval-{comment.comment_id}",
-            payload_hash=current.payload_hash,
-            approved_hash=current.payload_hash,
+            payload_hash=digest,
+            approved_hash=challenge[1],
             thread_id=binding[1],
             recipient=binding[0],
             subject=context.subject,
             body=current.body,
             in_reply_to=context.in_reply_to,
             references=context.references,
-            language="de",
+            language=current.language,
             inbound_id=latest,
             muted=False,
             inbound_changed=False,
         )
 
+    def _approval_challenge_visible(self, comment: RuntimeComment) -> bool:
+        current = DraftStore(self.database).current(comment.task_id)
+        if current is None:
+            return False
+        challenge = DraftStore(self.database).challenge(current.draft_id)
+        if challenge is None:
+            return False
+        ordered = sorted(
+            (
+                item
+                for item in self.vikunja.list_project_comments(self.project_id)
+                if item.task_id == comment.task_id
+            ),
+            key=lambda item: item.comment_id,
+        )
+        positions = [
+            index for index, item in enumerate(ordered) if item.comment_id == comment.comment_id
+        ]
+        if len(positions) != 1 or positions[0] == 0:
+            return False
+        previous = ordered[positions[0] - 1]
+        return (
+            previous.comment_id == challenge[2]
+            and previous.actor_id == self.bot_user_id
+            and f"Event-Key: {challenge[0]}" in previous.text.splitlines()
+        )
+
+    @staticmethod
+    def _draft_text(
+        request: str, current_body: str | None = None, current_language: str | None = None
+    ) -> tuple[str, str]:
+        lowered = request.casefold()
+        english = bool(
+            re.search(
+                r"\b(english|in englisch|decline|budget|follow-up|shorter|revise|please)\b", lowered
+            )
+        )
+        if current_body is not None and current_language in {"de", "en"}:
+            english = current_language == "en"
+        language = "en" if english else "de"
+        if "budget" in lowered:
+            body = (
+                "Thank you for reaching out. Could you please share the planned budget for this "
+                "cooperation?\n\nBest regards\nSascha"
+                if english
+                else "Vielen Dank für die Anfrage. Wie hoch ist das vorgesehene Budget für diese "
+                "Kooperation?\n\nViele Grüße\nSascha"
+            )
+        elif any(token in lowered for token in ("absag", "lehnen", "decline")):
+            capacity = "kapazität" in lowered or "capacity" in lowered
+            if english:
+                reason = " as we currently do not have the required capacity" if capacity else ""
+                body = (
+                    f"Thank you for the offer. Unfortunately, we have to decline{reason}."
+                    "\n\nBest regards\nSascha"
+                )
+            else:
+                reason = " da wir aktuell nicht die nötige Kapazität haben" if capacity else ""
+                body = (
+                    "Vielen Dank für das Angebot. Leider müssen wir die Kooperation "
+                    f"ablehnen{reason}.\n\nViele Grüße\nSascha"
+                )
+        elif "follow" in lowered or "nachfass" in lowered:
+            body = (
+                "I wanted to briefly follow up on my previous message. Is there any update?"
+                "\n\nBest regards\nSascha"
+                if english
+                else "Ich wollte kurz zu meiner letzten Nachricht nachfragen. Gibt es bereits "
+                "einen neuen Stand?\n\nViele Grüße\nSascha"
+            )
+        elif any(token in lowered for token in ("kürzer", "kuerzer", "shorter")) and current_body:
+            first = current_body.splitlines()[0].strip()
+            if ". " in first:
+                first = first.split(". ", 1)[0].rstrip(".") + "."
+            body = first + ("\n\nBest regards\nSascha" if english else "\n\nViele Grüße\nSascha")
+        elif any(token in lowered for token in ("entfern", "remove")) and current_body:
+            topic = (
+                "nutzungsrecht" if "nutzungsrecht" in lowered or "usage right" in lowered else ""
+            )
+            if not topic:
+                raise ValueError("draft_correction_topic_ambiguous")
+            paragraphs = current_body.split("\n\n")
+            sentences = re.split(r"(?<=[.!?])\s+", paragraphs[0])
+            kept = [sentence for sentence in sentences if topic not in sentence.casefold()]
+            if len(kept) == len(sentences):
+                raise ValueError("draft_correction_no_match")
+            body = " ".join(kept).strip() + "\n\n" + "\n\n".join(paragraphs[1:])
+        else:
+            body = (
+                "Thank you for your message. We are interested in discussing the cooperation. "
+                "Please send the remaining scope, timing and budget details. Please also describe "
+                "the intended usage rights.\n\nBest regards\nSascha"
+                if english
+                else "Vielen Dank für die Nachricht. Wir können uns die Kooperation grundsätzlich "
+                "vorstellen. Bitte senden Sie noch die offenen Angaben zu Umfang, Timing und "
+                "Budget. "
+                "Bitte nennen Sie außerdem die vorgesehenen Nutzungsrechte."
+                "\n\nViele Grüße\nSascha"
+            )
+        return language, body
+
+    @staticmethod
+    def _video_query(request: str) -> str:
+        quoted = re.search(r'[„“"]([^„“"]{2,160})[„“"]', request)
+        if quoted:
+            return quoted.group(1).strip()
+        match = re.search(
+            r"(?:video|integration)\s+(?:mit\s+|zu\s+|an\s+)?(.+?)(?:\s+verkn[uü]pfen|\s+anlegen|$)",
+            request,
+            re.I,
+        )
+        return (match.group(1) if match else request).strip()
+
+    def _present_draft(
+        self,
+        comment: RuntimeComment,
+        *,
+        body: str,
+        language: str,
+        context: Any,
+        inbound_id: str,
+    ) -> None:
+        store = DraftStore(self.database)
+        draft = store.save(
+            task_id=comment.task_id,
+            source_comment_id=comment.comment_id,
+            actor_id=comment.actor_id,
+            language=language,
+            body=body,
+        )
+        store.bind(
+            draft.draft_id,
+            recipient=str(context.recipient),
+            thread_id=str(context.thread_id),
+            inbound_id=inbound_id,
+        )
+        digest = canonical_payload_hash(
+            body=draft.body,
+            subject=str(context.subject),
+            recipient=str(context.recipient),
+            thread_id=str(context.thread_id),
+            inbound_id=inbound_id,
+            language=language,
+            in_reply_to=str(context.in_reply_to),
+            references=str(context.references),
+        )
+        event_key = f"dialog-draft:{draft.draft_id}"
+        existing = self.vikunja.comments_containing(comment.task_id, event_key)
+        question = (
+            "Soll ich genau diesen Entwurf jetzt im bestehenden Gmail-Thread senden?"
+            if language == "de"
+            else "Should I send exactly this draft now in the existing Gmail thread?"
+        )
+        expected = (
+            f"{draft.body}\n\n{question}\n\ndraft-id:{draft.draft_id}\nEvent-Key: {event_key}"
+        )
+        if len(existing) > 1:
+            raise ValueError("draft_presentation_ambiguous")
+        if existing:
+            matches = [
+                item
+                for item in self.vikunja.list_project_comments(self.project_id)
+                if item.task_id == comment.task_id
+                and item.actor_id == self.bot_user_id
+                and not item.imported
+                and item.text == expected
+            ]
+            if len(matches) != 1:
+                raise ValueError("draft_presentation_provenance_invalid")
+            presented = matches[0].comment_id
+        else:
+            self._assert_writable("vikunja")
+            presented = self.vikunja.post_comment(
+                comment.task_id,
+                expected,
+                event_key=event_key,
+            )
+        store.seal_challenge(
+            draft.draft_id, event_key=event_key, payload_hash=digest, comment_id=presented
+        )
+        self._assert_writable("vikunja")
+        self.vikunja.move_bucket(comment.task_id, 13)
+
     def _handle_intent(self, comment: RuntimeComment) -> bool:
+        video_kind = "unknown"
+        linked_video_due: str | None = None
+        try:
+            bound = self.bindings.require(comment.task_id)
+        except ValueError:
+            bound = None
+        if bound is not None:
+            video_kind = bound.delivery_kind
+            if bound.video_task_id is not None and self.tasks is not None:
+                linked_video_due = (
+                    str(self.tasks.read(bound.video_task_id).get("due_date") or "")[:10] or None
+                )
+        elif self.tasks is not None and re.search(
+            r"\b(integration|verkn[uü]pf)\w*\b", comment.text, re.I
+        ):
+            candidate = self.tasks.find_video(self._video_query(comment.text))
+            if candidate is not None:
+                linked_video_due = str(candidate.get("due_date") or "")[:10] or None
         decision = interpret(
             comment.text,
             current_draft=DraftStore(self.database).current(comment.task_id) is not None,
             muted=self._muted(comment.task_id),
             inbound_changed=False,
+            video_kind=video_kind,
+            linked_video_due=linked_video_due,
+            approval_challenge=self._approval_challenge_visible(comment),
         )
         if not decision.executable and decision.reason != "ambiguous":
             raise ValueError(decision.reason)
         if decision.intent == "draft" and decision.executable:
             if self.gmail is None or not hasattr(self.gmail, "reply_context"):
-                return True
+                raise ValueError("gmail_context_missing")
             inbound_id = self.vikunja.latest_inbound(comment.task_id)
             if not inbound_id:
-                return True
+                raise ValueError("inbound_missing")
             context = self.gmail.reply_context(inbound_id)
-            draft = DraftStore(self.database).save(
-                task_id=comment.task_id,
-                source_comment_id=comment.comment_id,
-                actor_id=comment.actor_id,
-                language="de",
-                body=f"Entwurf fuer Aufgabe {comment.task_id}.",
+            current = DraftStore(self.database).current(comment.task_id)
+            language, body = self._draft_text(
+                comment.text,
+                None if current is None else current.body,
+                None if current is None else current.language,
             )
-            event_key = f"dialog-draft:{draft.draft_id}"
-            if not self.vikunja.comments_containing(comment.task_id, event_key):
-                self.vikunja.post_comment(
-                    comment.task_id,
-                    f"{draft.body}\n\ndraft-id:{draft.draft_id}\nEvent-Key: {event_key}",
-                    event_key=event_key,
-                )
-            DraftStore(self.database).bind(
-                draft.draft_id,
-                recipient=context.recipient,
-                thread_id=context.thread_id,
+            self._present_draft(
+                comment,
+                body=body,
+                language=language,
+                context=context,
                 inbound_id=inbound_id,
             )
-            if hasattr(self.vikunja, "move_bucket"):
-                self.vikunja.move_bucket(comment.task_id, 13)
             return True
         if decision.intent == "set_due_date" and decision.executable and self.tasks is not None:
             binding = self._attest_case(comment.task_id)
@@ -723,57 +1232,169 @@ class DialogRuntime:
             if not inbound_id:
                 raise ValueError("inbound_missing")
             context = self.gmail.reply_context(inbound_id)
-            targets = [binding.coop_task_id, binding.video_task_id]
-            if binding.delivery_kind == "package_master" and binding.package_master_id is not None:
-                targets.append(binding.package_master_id)
-            for task_id in dict.fromkeys(targets):
-                self.tasks.update_due(task_id, due)
-                if self.tasks.read(task_id).get("due_date") != due:
-                    raise ValueError("vikunja_due_readback_failed")
+            if binding.delivery_kind == "package_master" or binding.video_task_id is None:
+                raise ValueError("package_master_due_forbidden")
+            targets = tuple(dict.fromkeys((binding.coop_task_id, binding.video_task_id)))
+            due_action = DueAction(
+                source_event=f"comment:{comment.comment_id}",
+                coop_task_id=comment.task_id,
+                due_date=due,
+                task_ids=targets,
+                calendar_id=self.calendar.calendar_id,
+                binding_attestation=binding.attestation,
+            )
+            due_ledger = DueActionLedger(self.database)
+            due_key = due_ledger.claim(due_action)
+            for task_id in targets:
+                leg = f"vikunja:{task_id}"
+                observed = str(self.tasks.read(task_id).get("due_date") or "")[:10]
+                if observed == due:
+                    if due_ledger.leg_status(
+                        due_key, leg
+                    ) == "RECORDED" and not due_ledger.begin_leg(due_key, leg):
+                        raise ValueError("due_action_claim_lost")
+                    due_ledger.verify_leg(due_key, leg, due)
+                    continue
+                if not due_ledger.begin_leg(due_key, leg):
+                    raise RuntimeError("DUE_WRITE_UNCERTAIN")
+                self._assert_writable("vikunja")
+                try:
+                    self.tasks.update_due(task_id, due)
+                except (TimeoutError, OSError) as error:
+                    _lost_ack = error
+                if str(self.tasks.read(task_id).get("due_date") or "")[:10] != due:
+                    raise RuntimeError("DUE_WRITE_UNCERTAIN")
+                due_ledger.verify_leg(due_key, leg, due)
             video = self.tasks.read(binding.video_task_id)
             title = str(video.get("title", "")).strip()
             if not title:
                 raise ValueError("video_title_missing")
-            self.calendar.project(
-                CalendarProjection(comment.task_id, binding.deliverable_key, due, title)
-            )
-            draft = DraftStore(self.database).save(
-                task_id=comment.task_id,
-                source_comment_id=comment.comment_id,
-                actor_id=comment.actor_id,
-                language="de",
+            calendar_status = due_ledger.leg_status(due_key, "calendar")
+            if calendar_status == "RECORDED" and not due_ledger.begin_leg(due_key, "calendar"):
+                raise RuntimeError("CALENDAR_CLAIM_LOST")
+            if calendar_status != "VERIFIED":
+                self._assert_writable("calendar")
+                event_id = self.calendar.project(
+                    CalendarProjection(comment.task_id, binding.deliverable_key, due, title)
+                )
+                due_ledger.verify_leg(due_key, "calendar", event_id)
+            draft_status = due_ledger.leg_status(due_key, "draft")
+            if draft_status == "RECORDED" and not due_ledger.begin_leg(due_key, "draft"):
+                raise RuntimeError("DUE_DRAFT_CLAIM_LOST")
+            if draft_status == "VERIFIED":
+                return True
+            self._present_draft(
+                comment,
                 body=f"Der Veröffentlichungstermin {due} ist bestätigt.",
-            )
-            DraftStore(self.database).bind(
-                draft.draft_id,
-                recipient=context.recipient,
-                thread_id=context.thread_id,
+                language="de",
+                context=context,
                 inbound_id=inbound_id,
             )
-            event_key = f"dialog-draft:{draft.draft_id}"
-            if not self.vikunja.comments_containing(comment.task_id, event_key):
-                self.vikunja.post_comment(
-                    comment.task_id,
-                    f"{draft.body}\n\ndraft-id:{draft.draft_id}\nEvent-Key: {event_key}",
-                    event_key=event_key,
-                )
-            self.vikunja.move_bucket(comment.task_id, 13)
+            due_ledger.verify_leg(due_key, "draft", f"draft:{comment.comment_id}")
             return True
         if decision.intent == "approve_send" and decision.executable and self.gmail is not None:
             send = self._fresh_partner_send(comment)
+            store = DraftStore(self.database)
+            store.claim_challenge(
+                send.draft_id, payload_hash=send.payload_hash, comment_id=comment.comment_id
+            )
             finalize_partner_send(
                 send,
                 self.gmail,
                 self.vikunja,
                 self.database,
                 lambda: self._fresh_partner_send(comment),
+                self._assert_writable,
             )
+            store.approve_challenge(send.draft_id, comment_id=comment.comment_id)
             return True
-        return decision.intent in {
-            "approve_send",
-            "draft",
-            "set_due_date",
-            "dedicated_video",
-            "integration_link",
-            "move_bucket",
-        }
+        if decision.intent == "archive_only":
+            self._assert_writable("vikunja")
+            self.vikunja.move_bucket(comment.task_id, 17)
+            if self.vikunja.task_bucket(comment.task_id) != 17:
+                raise ValueError("archive_readback_failed")
+            return True
+        if decision.intent in {"dedicated_video", "integration_link"}:
+            if self.tasks is None:
+                raise ValueError("task_client_missing")
+            coop = self.tasks.read(comment.task_id)
+            title = str(coop.get("title", "")).strip()
+            if not title:
+                raise ValueError("video_title_missing")
+            due_match = re.search(r"\b(20\d\d-\d\d-\d\d)\b", comment.text)
+            due = due_match.group(1) if due_match else str(coop.get("due_date") or "")[:10]
+            if not due:
+                raise ValueError("due_date_missing")
+            try:
+                existing_binding = self.bindings.require(comment.task_id)
+            except ValueError:
+                existing_binding = None
+            if existing_binding is not None:
+                if existing_binding.delivery_kind not in {
+                    "dedicated" if decision.intent == "dedicated_video" else "integration"
+                }:
+                    raise ValueError("binding_kind_conflict")
+                self._attest_case(comment.task_id)
+                return True
+            video = self.tasks.find_video(
+                self._video_query(comment.text) if decision.intent == "integration_link" else title
+            )
+            if video is None and decision.intent == "integration_link":
+                raise ValueError("integration_video_missing")
+            if video is None:
+                self._assert_writable("vikunja")
+                try:
+                    video = self.tasks.create_video(title, due)
+                except (TimeoutError, OSError):
+                    video = self.tasks.find_video(title)
+                    if video is None:
+                        raise RuntimeError("VIDEO_CREATE_UNCERTAIN") from None
+            video_id = video.get("id")
+            if not isinstance(video_id, int) or video_id <= 0:
+                raise ValueError("video_identity_invalid")
+            live_video = self.tasks.read(video_id)
+            live_coop = self.tasks.read(comment.task_id)
+            if not self._has_relation(
+                live_video, "subtask", comment.task_id
+            ) or not self._has_relation(live_coop, "parenttask", video_id):
+                self._assert_writable("vikunja")
+                with contextlib.suppress(TimeoutError, OSError):
+                    self.tasks.relate(video_id, comment.task_id)
+                live_video = self.tasks.read(video_id)
+                live_coop = self.tasks.read(comment.task_id)
+                if not self._has_relation(
+                    live_video, "subtask", comment.task_id
+                ) or not self._has_relation(live_coop, "parenttask", video_id):
+                    raise RuntimeError("VIDEO_RELATION_UNCERTAIN")
+            binding = CaseBinding(
+                comment.task_id,
+                f"task-{comment.task_id}",
+                video_id,
+                None,
+                "dedicated" if decision.intent == "dedicated_video" else "integration",
+            )
+            self.bindings.register(binding)
+            self._attest_case(comment.task_id)
+            return True
+        if decision.intent == "move_bucket":
+            lowered = comment.text.casefold()
+            choices = {
+                "entscheidung": 12,
+                "entwurf": 13,
+                "wartet": 14,
+                "umsetzung": 15,
+                "abgeschlossen": 17,
+                "archiv": 17,
+            }
+            matches = {bucket for token, bucket in choices.items() if token in lowered}
+            if len(matches) != 1:
+                raise ValueError("bucket_target_ambiguous")
+            target = matches.pop()
+            self._assert_writable("vikunja")
+            self.vikunja.move_bucket(comment.task_id, target)
+            if self.vikunja.task_bucket(comment.task_id) != target:
+                raise ValueError("bucket_readback_failed")
+            return True
+        if decision.intent in {"approve_send", "draft", "set_due_date"}:
+            raise ValueError(decision.reason)
+        return False

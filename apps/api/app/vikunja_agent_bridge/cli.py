@@ -57,6 +57,15 @@ class LiveVikunja:
                     or comment_id <= 0
                 ):
                     raise ValueError("vikunja_comment_inventory_invalid")
+                transport_prefix = text.startswith("[IN]") or text.startswith("[OUT]")
+                source_id = os.environ.get("GMAIL_SOURCE_ID", "")
+                bot_id = int(os.environ.get("DIALOG_BOT_USER_ID", "2"))
+                marker = re.compile(
+                    rf"^Event-Key: gmail:{re.escape(source_id)}:[^\s]+$", re.MULTILINE
+                )
+                provenance_valid = bool(
+                    transport_prefix and source_id and actor == bot_id and marker.search(text)
+                )
                 comments.append(
                     RuntimeComment(
                         project_id,
@@ -64,10 +73,29 @@ class LiveVikunja:
                         comment_id,
                         actor,
                         text,
-                        text.startswith("[IN]") or text.startswith("[OUT]"),
+                        transport_prefix,
+                        provenance_valid,
                     )
                 )
         return comments
+
+    def task_inventory(self, project_id: int) -> tuple[int, ...]:
+        if self.client is None:
+            raise ValueError("vikunja_client_missing")
+        client: Any = self.client
+        tasks = client.list_project_tasks(project_id)
+        identifiers = tuple(
+            int(item["id"])
+            for item in tasks
+            if isinstance(item, dict) and isinstance(item.get("id"), int)
+        )
+        if (
+            len(identifiers) != len(tasks)
+            or len(identifiers) != len(set(identifiers))
+            or any(item <= 0 for item in identifiers)
+        ):
+            raise ValueError("vikunja_task_inventory_invalid")
+        return identifiers
 
     def write_comment(self, task_id: int, body: str) -> int:
         request = urllib.request.Request(
@@ -126,17 +154,20 @@ class LiveVikunja:
 
     def latest_inbound(self, task_id: int) -> str:
         assert self.client is not None
-        fingerprint = os.environ.get("GMAIL_ACCOUNT_SHA256", "")
-        if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
-            raise ValueError("gmail_account_fingerprint_invalid")
+        source_id = os.environ.get("GMAIL_SOURCE_ID", "")
+        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", source_id) is None:
+            raise ValueError("gmail_source_id_invalid")
+        bot_id = int(os.environ.get("DIALOG_BOT_USER_ID", "2"))
         matches: list[tuple[int, str]] = []
-        marker = f"Event-Key: gmail:{fingerprint}:"
+        marker = f"Event-Key: gmail:{source_id}:"
         for row in self.client.list_comments(task_id):  # type: ignore[attr-defined]
             comment = row.get("comment")
             comment_id = row.get("id")
             if not isinstance(comment, str) or not isinstance(comment_id, int):
                 continue
-            if not comment.startswith("[IN]") or marker not in comment:
+            author = row.get("author")
+            actor_id = author.get("id") if isinstance(author, dict) else None
+            if not comment.startswith("[IN]") or marker not in comment or actor_id != bot_id:
                 continue
             message_id = comment.split(marker, 1)[1].splitlines()[0].strip()
             if message_id:
@@ -201,6 +232,7 @@ class LiveHermes(HermesProfileClient):
 def build_runtime(database: Path) -> DialogRuntime:
     from app.vikunja_agent_bridge.calendar_transport import CalendarWriter, GoogleCalendarClient
     from app.vikunja_agent_bridge.gmail_transport import HttpGmailTransport
+    from app.vikunja_agent_bridge.safety import RuntimeGate
     from app.vikunja_agent_bridge.service import actor_pins, actor_preflight
     from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 
@@ -234,11 +266,18 @@ def build_runtime(database: Path) -> DialogRuntime:
         gateway,
         LiveHermes(os.environ["HERMES_RUNS_URL"], os.environ["HERMES_API_KEY"]),
         project_id=int(os.environ.get("VIKUNJA_PROJECT_ID", "3")),
+        video_project_id=int(os.environ.get("VIKUNJA_VIDEO_PROJECT_ID", "2")),
         human_user_id=human,
         bot_user_id=bot,
         gmail=gmail,
         tasks=gateway,
         calendar=CalendarWriter(database, GoogleCalendarClient(gmail), calendar_id),
+        gate=RuntimeGate(
+            database,
+            os.environ["DIALOG_ACTIVATION_PATH"],
+            os.environ["DIALOG_QUARANTINE_PATH"],
+            os.environ["DIALOG_SOURCE_SHA"],
+        ),
     )
     runtime.bindings.import_json(bindings_path)
     return runtime

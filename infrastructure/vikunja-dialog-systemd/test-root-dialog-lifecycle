@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+root=${1:?sandbox required}
+sha=${2:?sha required}
+tree=${3:?tree required}
+manifest=${4:?manifest required}
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo=${DIALOG_REPOSITORY:-$(CDPATH='' cd -- "$here/../.." && pwd)}
+test "$(git -C "$repo" rev-parse "$sha^{tree}")" = "$tree"
+test "$(git -C "$repo" rev-parse "$sha:infrastructure/vikunja-dialog-systemd/expected-release.sha256")" = "$manifest"
+"$here/install-bundle" "$root" "$sha"
+base="$root/etc/coop-vikunja-dialog"
+: > "$base/runtime.env"
+printf '{}\n' > "$base/bindings.json"
+printf '{}\n' > "$base/gmail-authorized-user.json"
+chmod 0600 "$base/runtime.env" "$base/bindings.json" "$base/gmail-authorized-user.json"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-installation"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+test ! -e "$base/armed"
+test -f "$base/restore-quarantine"
+state="$root/var/lib/coop-vikunja-dialog/bridge.db"
+python3 - "$state" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE preserved(value TEXT NOT NULL)")
+    db.execute("INSERT INTO preserved VALUES ('root-lifecycle')")
+    db.execute("PRAGMA user_version=4")
+PY
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/migrate-state" >/dev/null
+python3 - "$state" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA user_version").fetchone() == (7,)
+    assert db.execute("SELECT value FROM preserved").fetchone() == ("root-lifecycle",)
+PY
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/rollback-state" >/dev/null
+python3 - "$state" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA user_version").fetchone() == (4,)
+    assert db.execute("SELECT value FROM preserved").fetchone() == ("root-lifecycle",)
+    assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {"preserved"}
+PY
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+test ! -e "$base/armed"
+printf '%s\n' DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS

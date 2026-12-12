@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+sha=${2:-}
+generation=${3:-}
+case "$sha" in (*[!0-9a-f]*|'') exit 2;; esac
+test ${#sha} -eq 40
+case "$generation" in (*[!0-9]*|'0'|'') exit 2;; esac
+base="$root/etc/coop-vikunja-dialog"
+test "$(tr -d '[:space:]' < "$base/source-sha")" = "$sha"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" verify
+python3 - "$base" "$sha" <<'PY'
+import json, pathlib, re, sys
+base=pathlib.Path(sys.argv[1]); sha=sys.argv[2]
+def load(name):
+    value=json.loads((base/name).read_text())
+    if not isinstance(value,dict): raise SystemExit(f"{name}: invalid")
+    return value
+migration=load("migration-receipt.json")
+if migration.get("schema") != 1 or migration.get("source_sha") != sha or migration.get("outcome") != "ok" or migration.get("to_version") != 7:
+    raise SystemExit("migration receipt invalid")
+baseline=load("baseline-receipt.json")
+if baseline.get("source_sha") != sha or baseline.get("state") != "SEALED" or any(baseline.get(k) != 0 for k in ("runs","drafts","approvals","outbox")):
+    raise SystemExit("baseline receipt invalid")
+if not isinstance(baseline.get("cutoff"),int) or not isinstance(baseline.get("denominator"),int):
+    raise SystemExit("baseline receipt incomplete")
+shadows=[load("shadow-a.json"),load("shadow-b.json")]
+for shadow in shadows:
+    if shadow.get("outcome") != "shadow" or shadow.get("writes") != 0 or shadow.get("submitted") != 0 or shadow.get("outbox") != 0:
+        raise SystemExit("shadow receipt invalid")
+if shadows[0] != shadows[1]: raise SystemExit("shadow receipts differ")
+review=load("review-b-pass.json")
+if review.get("source_sha") != sha or review.get("verdict") != "B-PASS":
+    raise SystemExit("review receipt invalid")
+health=load("health-receipt.json")
+checks=health.get("checks")
+if health.get("outcome") != "ok" or health.get("source_sha") != sha or not isinstance(checks,dict):
+    raise SystemExit("health receipt invalid")
+if any(checks.get(key) != "attested" for key in ("gmail","calendar","hermes")):
+    raise SystemExit("provider health receipt invalid")
+for key in ("inventory_digest","binding_inventory_digest"):
+    if not re.fullmatch(r"[0-9a-f]{64}",str(baseline.get(key,""))):
+        raise SystemExit("baseline digest invalid")
+PY
+tmp="$base/.activation.json.$$"
+printf '{"schema":1,"source_sha":"%s","generation":%s,"armed":true,"kill_switch":false,"max_external_writes_per_run":10,"max_partner_sends_per_run":1}\n' "$sha" "$generation" > "$tmp"
+chmod 0600 "$tmp"
+mv -f "$tmp" "$base/activation.json"
+rm -f "$base/restore-quarantine"
+printf '%s\n' armed > "$base/armed"
+chmod 0600 "$base/armed"
+echo "activation prepared; timer not started"

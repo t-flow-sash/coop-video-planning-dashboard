@@ -1,21 +1,36 @@
 #!/bin/sh
-# Run one dialog command from the pinned installed release. Never prints credentials.
+# Exact-release entrypoint. Runtime gates remain mandatory outside systemd.
 set -eu
 command=${1:-health}
 prefix=${DIALOG_INSTALL_ROOT:-}
-sha_file="${prefix}/etc/coop-vikunja-dialog/source-sha"
-if [ ! -f "$sha_file" ]; then
-  echo "source-sha not found" >&2
-  exit 1
-fi
+base="$prefix/etc/coop-vikunja-dialog"
+sha_file="$base/source-sha"
+test -f "$sha_file" && test ! -L "$sha_file" || { echo "source-sha not found" >&2; exit 1; }
 sha=$(tr -d '[:space:]' < "$sha_file")
-export PYTHONPATH="${prefix}/opt/coop-vikunja-dialog/releases/${sha}/apps/api${PYTHONPATH:+:$PYTHONPATH}"
+case "$sha" in (*[!0-9a-f]*|'') exit 1;; esac
+test ${#sha} -eq 40
+release="$prefix/opt/coop-vikunja-dialog/releases/$sha/apps/api"
+test -f "$release/runtime.sha256"
+(cd "$release" && sha256sum -c runtime.sha256 >/dev/null)
+export PYTHONPATH="$release"
+export PYTHONNOUSERSITE=1
 export DIALOG_SOURCE_SHA="$sha"
-credential="${CREDENTIALS_DIRECTORY:-}/runtime.env"
+export DIALOG_ACTIVATION_PATH="$base/activation.json"
+export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"
+export DIALOG_RUN_ID="${DIALOG_RUN_ID:-$$:$sha}"
+lock="$prefix/var/lib/coop-vikunja-dialog/worker.lock"
+install -d -m 0700 "$(dirname "$lock")"
+exec 9>"$lock"
+flock -n 9 || { echo "dialog worker already running" >&2; exit 3; }
+credential="${CREDENTIALS_DIRECTORY:-$base}/runtime.env"
 if [ -f "$credential" ]; then
+  test ! -L "$credential"
+  seen='|'
   while IFS='=' read -r key value; do
     case "$key" in
-      VIKUNJA_TOKEN|VIKUNJA_URL|VIKUNJA_PROJECT_ID|VIKUNJA_VIEW_ID|VIKUNJA_VIDEO_PROJECT_ID|VIKUNJA_VIDEO_VIEW_ID|VIKUNJA_VIDEO_BUCKET_ID|HERMES_RUNS_URL|HERMES_API_KEY|GMAIL_AUTHORIZED_USER_PATH|GMAIL_ACCOUNT_SHA256|GOOGLE_CALENDAR_ID|DIALOG_HUMAN_USER_ID|DIALOG_BOT_USER_ID)
+      VIKUNJA_TOKEN|VIKUNJA_URL|VIKUNJA_PROJECT_ID|VIKUNJA_VIEW_ID|VIKUNJA_VIDEO_PROJECT_ID|VIKUNJA_VIDEO_VIEW_ID|VIKUNJA_VIDEO_BUCKET_ID|VIKUNJA_MUTE_LABEL_ID|HERMES_RUNS_URL|HERMES_API_KEY|GMAIL_ACCOUNT_SHA256|GMAIL_SOURCE_ID|GOOGLE_CALENDAR_ID|DIALOG_HUMAN_USER_ID|DIALOG_BOT_USER_ID)
+        case "$seen" in (*"|$key|"*) echo "duplicate runtime credential key" >&2; exit 1;; esac
+        seen="$seen$key|"
         export "$key=$value"
         ;;
       ''|'#'*) ;;
@@ -23,12 +38,14 @@ if [ -f "$credential" ]; then
     esac
   done < "$credential"
 fi
-bindings="${CREDENTIALS_DIRECTORY:-}/bindings.json"
-if [ "$command" != health ]; then
-  if [ ! -f "$bindings" ]; then
-    echo "bindings credential missing" >&2
-    exit 1
-  fi
-  export DIALOG_BINDINGS_PATH="$bindings"
-fi
-exec python3 -m app.vikunja_agent_bridge.service "$command"
+bindings="${CREDENTIALS_DIRECTORY:-$base}/bindings.json"
+case "$command" in
+  migrate) ;;
+  *)
+    test -f "$bindings" && test ! -L "$bindings" || { echo "bindings credential missing" >&2; exit 1; }
+    gmail_credential="${CREDENTIALS_DIRECTORY:-$base}/gmail-authorized-user.json"
+    test -f "$gmail_credential" && test ! -L "$gmail_credential" || { echo "gmail credential missing" >&2; exit 1; }
+    export DIALOG_BINDINGS_PATH="$bindings" GMAIL_AUTHORIZED_USER_PATH="$gmail_credential"
+    ;;
+esac
+exec /usr/bin/python3 -m app.vikunja_agent_bridge.service "$command"

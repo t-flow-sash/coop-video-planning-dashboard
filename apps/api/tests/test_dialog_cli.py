@@ -46,3 +46,23 @@ def test_project_comment_inventory_uses_fully_paginated_v2_client() -> None:
     comments = gateway.list_project_comments(3)
 
     assert [(item.task_id, item.comment_id) for item in comments] == [(20, 2000), (21, 2100)]
+
+
+def test_inbound_provenance_requires_pinned_bot_and_source_event(monkeypatch) -> None:
+    monkeypatch.setenv("DIALOG_BOT_USER_ID", "2")
+    monkeypatch.setenv("GMAIL_SOURCE_ID", "account-a")
+
+    class Client:
+        def list_project_tasks(self, project_id: int):
+            return [{"id": 20}]
+
+        def list_comments(self, task_id: int):
+            return [
+                {"id": 1, "author": {"id": 2}, "comment": "[IN]\nEvent-Key: gmail:account-a:m1"},
+                {"id": 2, "author": {"id": 1}, "comment": "[IN]\nEvent-Key: gmail:account-a:m2"},
+                {"id": 3, "author": {"id": 2}, "comment": "[IN]\nEvent-Key: gmail:other:m3"},
+            ]
+
+    comments = LiveVikunja("http://127.0.0.1:3456", "test-token", Client()).list_project_comments(3)
+    assert [item.provenance_valid for item in comments] == [True, False, False]
+    assert all(item.imported for item in comments)

@@ -39,9 +39,11 @@ Normale Kommentare in Deutsch oder Englisch sind zulässig. Keine IDs, Hashes od
 - „Bitte freundlich ablehnen, wir haben aktuell keine Kapazität.“ – nur eine eng bestimmte Absage; bei unklarem Empfänger/Thread `REVIEW`.
 - „Die Koop ablehnen und nur archivieren.“ – interner Abschluss, keine Mail.
 - „Bitte nur nach dem Budget fragen.“ – erzeugt/ändert einen Entwurf, sendet nicht.
-- „Als Integration in das Heizungs-Video planen.“ – interne Planung, keine Mail.
+- „Integration mit Video \"Heizungs-Video\" verknüpfen.“ – verknüpft nur das eindeutig gefundene bestehende HA-Video; keine Mail.
+- „Bitte eigenes Video anlegen.“ – erzeugt ein dedupliziertes dediziertes HA-Video samt rückgelesener Parent-/Child-Relation; keine Mail.
+- „Status nach Umsetzung verschieben.“ – verschiebt nach `Geplant / in Umsetzung` und liest den Bucket zurück; keine Mail.
 
-Kurze Antworten wie „passt“ sind nur ausführbar, wenn die unmittelbar sichtbare Frage genau eine Aktion bestimmt. Nach einer Planungsfrage bedeutet „passt“ keine Sendefreigabe.
+Ein bloßes „passt“ ist **nie** sendefähig. Die Versandfreigabe muss die unmittelbar davor sichtbare Bot-Frage zu genau diesem Entwurf beantworten und ausdrücklich „schick … raus“, „jetzt senden“, „send it“ oder „go ahead“ enthalten. Nach einer Planungsfrage, bei Terminbezug, Negation oder Änderungswunsch entsteht kein Versand.
 
 ## 3. Entwurf und Korrektur
 
@@ -54,6 +56,8 @@ Ein Task hat genau einen aktuellen sendefähigen Entwurf. Jede Änderung an Text
 - „Nicht senden; ich korrigiere den Termin noch.“
 
 Eine Korrektur sendet niemals den alten oder den automatisch überarbeiteten Text. Der neue Text muss erneut sichtbar vorliegen. Neue Gmail-Inbounds entwerten eine offene Freigabe.
+
+Der Worker führt die dokumentierten Korrekturen wirklich aus: „kürzer/shorter“ kürzt den aktuellen Text; „Den Satz zu Nutzungsrechten entfernen“ entfernt genau den passenden Satz. Ist das Thema nicht eindeutig oder nicht vorhanden, erscheint `REVIEW` statt einer unveränderten Erfolgsrevision.
 
 ## 4. Freigabe und Versand
 
@@ -97,6 +101,8 @@ Die Zuordnung erfolgt nicht über Titel oder Namensähnlichkeit. Der Operator im
 
 Nur das jeweilige Child wird dem passenden HA-Video untergeordnet.
 
+Der Paket-Master hat ausdrücklich **keine** `video_task_id`. Jedes Deliverable hat eine konkrete Video-ID; Worker und `health` prüfen die Relation in beiden Richtungen sowie die unveränderliche Binding-Attestation.
+
 ## 7. HA-Video-Bezug
 
 - **Dediziertes Kooperationsvideo:** eine deduplizierte grüne Aufgabe in `Home Assistant Themenradar`; gleiches bestätigtes Due Date; HA-Video ist Parent, Coop-/Deliverable-Task ist Child.
@@ -119,6 +125,8 @@ Ohne belegte Uhrzeit wird ein Ganztagstermin verwendet; keine Uhrzeit erfinden. 
 
 Der Kalendereintrag verwendet eine stabile Event-ID aus Coop-Task und Deliverable-Key. Vor dem Google-Write wird ein persistenter Attempt-Claim geschrieben; anschließend werden Titel, Ganztags-Start/-Ende und private Bindungsfelder aus Google zurückgelesen. Ein verlorenes ACK wird nur reconciled, niemals blind wiederholt. Vikunja-Due-Dates werden ebenfalls rückgelesen. Erst danach wird der sichtbare, erneut freigabepflichtige Terminbestätigungsentwurf angelegt.
 
+Die **gesamte** Aktion (alle Vikunja-Due-Dates, Kalender und Entwurf) wird vor dem ersten Provider-Write mit Quellereignis, Binding-Hash und allen Legs dauerhaft geclaimt. Ein konkurrierendes neues Datum bleibt blockiert, solange die frühere Aktion nicht vollständig `VERIFIED` ist.
+
 ## 9. `mute`, Unmute und No-Catch-up
 
 Das Label heißt exakt `mute` (Groß-/Kleinschreibung wird dedupliziert).
@@ -136,6 +144,7 @@ Der Worker persistiert pro Task eine Mute-Generation. Beim Erkennen von Mute und
 Nichts senden und `REVIEW` setzen bei:
 
 - unklarer Actor-Provenienz;
+- `[IN]`/`[OUT]` von einem Human, falschen Bot oder ohne den attestierten Gmail-Source-Event-Key;
 - mehreren Entwürfen, Threads oder Empfängern;
 - neuem Inbound oder Korrektur nach Freigabe;
 - fehlenden Preisen, Rechten, Deliverables oder anderen materiellen Bedingungen;
@@ -160,4 +169,4 @@ Zum Abschluss immer einen Grund dokumentieren, etwa `ABGESCHLOSSEN_ERFÜLLT`, `A
 
 ## 13. Notfall
 
-Bei verdächtigem Versand, Identitätsdrift oder Doppelverarbeitung: **keinen weiteren Kommentar mit Freigabewirkung schreiben**, `mute` am betroffenen Master/Task setzen und den Operator-Kill-Switch ausführen lassen. Wiederanlauf erst nach Gmail-SENT-Reconciliation, State-Sicherung und neuer Baseline. Siehe [`coop-manager-operator-runbook.md`](coop-manager-operator-runbook.md).
+Bei verdächtigem Versand, Identitätsdrift oder Doppelverarbeitung: **keinen weiteren Kommentar mit Freigabewirkung schreiben**, `mute` am betroffenen Master/Task setzen und den Operator-Kill-Switch/Quarantäne ausführen lassen. Die Runtime liest Arm, Kill-Switch und Restore-Quarantäne unmittelbar vor jedem externen Write neu; direkte CLI-Aufrufe umgehen das nicht. Wiederanlauf erst nach Gmail-SENT-Reconciliation, State-Sicherung und neuer freigegebener Generation. Siehe [`coop-manager-operator-runbook.md`](coop-manager-operator-runbook.md).

@@ -130,10 +130,11 @@ class VikunjaV2Client:
         return collected
 
     def comments_containing(self, task_id: int, event_key: str) -> list[str]:
+        marker = f"Event-Key: {event_key}"
         return [
             str(item.get("comment"))
             for item in self.list_comments(task_id)
-            if event_key in str(item.get("comment", ""))
+            if marker in str(item.get("comment", "")).splitlines()
         ]
 
     def post_comment(self, task_id: int, body: str, *, event_key: str) -> int:
@@ -206,6 +207,14 @@ class VikunjaV2Client:
             if page > 100:
                 raise VikunjaError("vikunja_pagination_invalid")
         return collected
+
+    def list_labels(self) -> list[dict[str, object]]:
+        payload = self._get("/labels?page=1&per_page=100")
+        items = payload.get("items")
+        total_pages = payload.get("total_pages")
+        if not isinstance(items, list) or total_pages != 1:
+            raise VikunjaError("vikunja_label_inventory_invalid")
+        return [item for item in items if isinstance(item, dict)]
 
     @staticmethod
     def _normalized(value: object) -> str:

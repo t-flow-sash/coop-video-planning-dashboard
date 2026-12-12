@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+command=${1:-verify}
+root=${DIALOG_INSTALL_ROOT:-${2:-}}
+etc="$root/etc/coop-vikunja-dialog"
+marker="$etc/restore-quarantine"
+armed="$etc/armed"
+case "$command" in
+  set)
+    if [ -z "$root" ]; then
+      systemctl disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
+      systemctl stop coop-vikunja-dialog.service >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$armed"
+    install -d -m 0755 "$etc"
+    printf '%s\n' quarantined > "$marker"
+    chmod 0600 "$marker"
+    ;;
+  verify|disarmed)
+    test -f "$marker" || { echo "dialog quarantine missing" >&2; exit 1; }
+    test ! -e "$armed" || { echo "dialog remains armed" >&2; exit 1; }
+    if [ -z "$root" ]; then
+      test "$(systemctl is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)" = disabled
+      test "$(systemctl is-active coop-vikunja-dialog.timer 2>/dev/null || true)" = inactive
+      test "$(systemctl is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+    fi
+    ;;
+  *) echo "usage: quarantine set|verify" >&2; exit 2 ;;
+esac

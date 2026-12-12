@@ -13,7 +13,7 @@ from pathlib import Path
 class CaseBinding:
     coop_task_id: int
     deliverable_key: str
-    video_task_id: int
+    video_task_id: int | None
     package_master_id: int | None = None
     delivery_kind: str = "integration"
 
@@ -37,7 +37,7 @@ class BindingStore:
                 CREATE TABLE IF NOT EXISTS case_binding (
                     coop_task_id INTEGER PRIMARY KEY,
                     deliverable_key TEXT NOT NULL UNIQUE,
-                    video_task_id INTEGER NOT NULL,
+                    video_task_id INTEGER,
                     package_master_id INTEGER,
                     delivery_kind TEXT NOT NULL,
                     attestation TEXT NOT NULL,
@@ -49,10 +49,14 @@ class BindingStore:
     def register(self, binding: CaseBinding) -> None:
         if (
             binding.coop_task_id <= 0
-            or binding.video_task_id <= 0
             or not binding.deliverable_key
             or binding.delivery_kind not in {"integration", "dedicated", "package_master"}
         ):
+            raise ValueError("binding_invalid")
+        if binding.delivery_kind == "package_master":
+            if binding.video_task_id is not None or binding.package_master_id is not None:
+                raise ValueError("binding_invalid")
+        elif binding.video_task_id is None or binding.video_task_id <= 0:
             raise ValueError("binding_invalid")
         if binding.package_master_id is not None and binding.package_master_id <= 0:
             raise ValueError("binding_invalid")
@@ -89,7 +93,13 @@ class BindingStore:
             ).fetchone()
         if row is None:
             raise ValueError("binding_missing")
-        binding = CaseBinding(coop_task_id, str(row[0]), int(row[1]), row[2], str(row[3]))
+        binding = CaseBinding(
+            coop_task_id,
+            str(row[0]),
+            None if row[1] is None else int(row[1]),
+            None if row[2] is None else int(row[2]),
+            str(row[3]),
+        )
         if binding.attestation != row[4]:
             raise ValueError("binding_attestation_invalid")
         return binding

@@ -10,10 +10,16 @@ LOCK_NAME="coop-postgres-restore-lock"
 HOST_GMAIL_VIKUNJA_CONFIG="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_CONFIG:-/etc/coop-gmail-vikunja}"
 HOST_GMAIL_VIKUNJA_QUARANTINE="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_QUARANTINE:-/usr/local/libexec/coop-gmail-vikunja/quarantine}"
 HOST_GMAIL_VIKUNJA_VERIFY="${COOP_RESTORE_HOST_GMAIL_VIKUNJA_VERIFY:-/usr/local/libexec/coop-gmail-vikunja/verify}"
+HOST_DIALOG_CONFIG="${COOP_RESTORE_HOST_DIALOG_CONFIG:-/etc/coop-vikunja-dialog}"
+HOST_DIALOG_QUARANTINE="${COOP_RESTORE_HOST_DIALOG_QUARANTINE:-/usr/local/libexec/coop-vikunja-dialog/quarantine}"
+HOST_DIALOG_VERIFY="${COOP_RESTORE_HOST_DIALOG_VERIFY:-/usr/local/libexec/coop-vikunja-dialog/quarantine}"
 for host_path in \
   "$HOST_GMAIL_VIKUNJA_CONFIG" \
   "$HOST_GMAIL_VIKUNJA_QUARANTINE" \
-  "$HOST_GMAIL_VIKUNJA_VERIFY"; do
+  "$HOST_GMAIL_VIKUNJA_VERIFY" \
+  "$HOST_DIALOG_CONFIG" \
+  "$HOST_DIALOG_QUARANTINE" \
+  "$HOST_DIALOG_VERIFY"; do
   [[ "$host_path" == /* ]] || {
     echo "Host Gmail-Vikunja paths must be absolute." >&2
     exit 2
@@ -30,6 +36,14 @@ command -v curl >/dev/null || { echo "curl is required" >&2; exit 127; }
 
 # A host-local Slice A installation is an independent writer boundary. Quarantine
 # it before any Kubernetes/restore mutation and never clear it automatically.
+if [[ -e "$HOST_DIALOG_CONFIG" ]]; then
+  [[ -x "$HOST_DIALOG_QUARANTINE" && -x "$HOST_DIALOG_VERIFY" ]] || {
+    echo "Host dialog installation exists without quarantine helpers." >&2
+    exit 6
+  }
+  "$HOST_DIALOG_QUARANTINE" set
+  "$HOST_DIALOG_VERIFY" verify
+fi
 if [[ -e "$HOST_GMAIL_VIKUNJA_CONFIG" ]]; then
   [[ -x "$HOST_GMAIL_VIKUNJA_QUARANTINE" \
     && -x "$HOST_GMAIL_VIKUNJA_VERIFY" ]] || {

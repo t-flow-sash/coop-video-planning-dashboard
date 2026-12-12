@@ -1,7 +1,17 @@
-# Vikunja-Hermes-Dialog, Slice B
+# Vikunja-Hermes-Dialog – Exact-SHA-Bundle
 
-`install <root> <sha>` installiert den App-Code aus dem angegebenen Git-Commit unter `/opt/coop-vikunja-dialog/releases/<sha>/apps/api`, pinnt `/etc/coop-vikunja-dialog/source-sha`, installiert Unit, Timer und Runner und legt `restore-quarantine` an. Eine vorhandene `/var/lib/coop-vikunja-dialog/bridge.db` wird nicht ersetzt. Der Installer erzeugt keinen `armed`-Marker und startet oder aktiviert keine Unit.
+`install-bundle <root> <sha>` archiviert ausschließlich `apps/api/app` aus dem angegebenen Git-Commit nach `/opt/coop-vikunja-dialog/releases/<sha>/apps/api`, erzeugt dafür `runtime.sha256` und installiert die im `expected-release.sha256` gebundenen Units und Helfer. Eine vorhandene `/var/lib/coop-vikunja-dialog/bridge.db` wird nicht ersetzt. Installation endet immer dormant: Timer/Service werden nicht gestartet, `restore-quarantine` wird gesetzt und `activation.json` enthält `armed=false`, `kill_switch=true`.
 
-Produktivkonfiguration liegt root-owned mit Modus `0600` in `/etc/coop-vikunja-dialog/runtime.env`; die attestierte Paket-/Deliverable-Inventarliste liegt ebenso in `/etc/coop-vikunja-dialog/bindings.json`. Beide werden durch systemd als `LoadCredential` bereitgestellt. `runtime.env` benötigt neben den bisherigen Identity-/Providerwerten `GOOGLE_CALENDAR_ID`; `bindings.json` enthält keine Secrets. Der Timer führt explizit `poll-once` aus. Aktivierung ist ein separater, nach Review und zwei Shadows ausgeführter Operatorschritt; `restore-quarantine` wird vom Installer nie entfernt.
+Produktivkonfiguration liegt root-owned `0600` in `/etc/coop-vikunja-dialog/runtime.env`; die attestierte Paket-/Deliverable-Inventarliste liegt ebenso in `bindings.json`, das Gmail-Authorized-User-Credential getrennt in `gmail-authorized-user.json`. systemd reicht alle drei ausschließlich per `LoadCredential` an den Runner weiter; der Gmail-Pfad ist nicht über `runtime.env` überschreibbar. Das Binding enthält keine Secrets. Paket-Master haben keine `video_task_id`; Deliverables benötigen die konkrete Video-ID sowie die attestierte Relationsrichtung.
 
-Vollständige Baseline-, Shadow-, Aktivierungs-, Kill-Switch-, `SEND_UNCERTAIN`- und Rollback-Schritte stehen in [`../../docs/coop-manager-operator-runbook.md`](../../docs/coop-manager-operator-runbook.md). Der Installer allein autorisiert weder Merge noch Versand oder Discord-Cutover.
+Root-owned Exact-SHA-Evidence:
+
+- `expected-release.sha256`: alle installierten statischen Bundle-Bytes;
+- `expected-root-dialog-probe.sha256`: Root-Gate, Sudoers-Regel, Lifecycle, Negativmatrix, Installer und Release-Manifest;
+- `root-dialog-probe-gate`: akzeptiert nur das unabhängig allowlistete Commit-/Tree-/Manifest-Tupel;
+- `test-root-dialog-lifecycle`: Exact-SHA-Installation, Quarantäne, versionierte State-Migration, kompatibler Rollback und abschließender Dormant-State;
+- `test-negative-dialog-matrix`: malformed/dirty/abweichende Tupel fail-closed.
+
+`migrate-state` erstellt unter Quarantäne ein SQLite-API-Backup und ein gehashtes Receipt. `rollback-state` akzeptiert ausschließlich dieses Receipt. `activate` prüft Migration, versiegelte Baseline, zwei identische No-Send-Shadows, vollständiges Health-Receipt und externes B-PASS, schreibt die neue Activation-Generation atomar und startet weiterhin keinen Timer. `rollback` pinnt nur ein bereits vorhandenes Release und hinterlässt es disarmed/quarantänisiert.
+
+Die unabhängige Root-Policy-Rotation ist kein Repo-Writer-Schritt. Vollständige Baseline-, Shadow-, Health-, Aktivierungs-, Kill-Switch-, `SEND_UNCERTAIN`- und Rollback-Abläufe stehen in [`../../docs/coop-manager-operator-runbook.md`](../../docs/coop-manager-operator-runbook.md). Discord-Cutover bleibt separat nach B-PASS.

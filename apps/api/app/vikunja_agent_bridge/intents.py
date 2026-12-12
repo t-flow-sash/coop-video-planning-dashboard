@@ -3,22 +3,39 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
 _APPROVE = re.compile(
-    r"\b(passt|freigegeben|schick raus|senden|send|approve|approved|go ahead)\b", re.I
+    r"\b(?:schick(?:e)?(?:\s+das)?(?:\s+bitte)?(?:\s+so)?\s+raus|"
+    r"jetzt\s+senden|send(?:\s+it)?|approve(?:d)?|go\s+ahead)\b",
+    re.I,
 )
 _SEND_NEGATED = re.compile(
-    r"\b(?:nicht|noch nicht|erst einmal nicht|do not|don't|not yet)\b.{0,32}"
-    r"\b(?:senden|send|schicken|approve)\b",
+    r"\b(?:nicht|kein(?:e|en|er|es)?|noch\s+nicht|erst\s+einmal\s+nicht|"
+    r"nein|doch\s+nicht|do\s+not|don't|not\s+yet)\b",
+    re.I,
+)
+_NON_SEND_CONTEXT = re.compile(
+    r"\b(?:termin|planung|korrektur|änderung|aenderung|überarbeiten|ueberarbeiten|"
+    r"kürzer|kuerzer|budget\s+fragen|revision|revise|rewrite)\b",
     re.I,
 )
 _DUE = re.compile(r"\b(due date|faellig|fällig|termin)\b", re.I)
 _DUE_VALUE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
-_DRAFT = re.compile(r"\b(entwurf|draft|rewrite|formulier)\b", re.I)
+_DRAFT = re.compile(
+    r"\b(entwurf|draft|rewrite|formulier|kürzer|kuerzer|überarbeite|ueberarbeite|"
+    r"shorter|revise|correction|entfern\w*|remove|budget|freundlich\s+ab|lehnen\s+wir\s+ab|decline|"
+    r"follow[- ]?up)\b",
+    re.I,
+)
+_ARCHIVE_ONLY = re.compile(
+    r"\b(?:nur\s+archivieren|ohne\s+(?:antwort|mail)|archive\s+(?:this\s+)?without\s+reply)\b",
+    re.I,
+)
 _BUCKET = re.compile(r"\b(bucket|status|verschieb)\b", re.I)
 _DEDICATED = re.compile(r"\b(dedicated|eigenes video|eigene kachel)\b", re.I)
 _INTEGRATION = re.compile(r"\b(integration|einbindung|bestehendes video)\b", re.I)
@@ -37,9 +54,36 @@ class Draft:
     draft_id: str
     task_id: int
     revision: int
+    language: str
     body: str
     status: str
     payload_hash: str
+
+
+def canonical_payload_hash(
+    *,
+    body: str,
+    subject: str,
+    recipient: str,
+    thread_id: str,
+    inbound_id: str,
+    language: str,
+    in_reply_to: str,
+    references: str,
+) -> str:
+    value = {
+        "body": body,
+        "in_reply_to": in_reply_to,
+        "inbound_id": inbound_id,
+        "language": language,
+        "recipient": recipient,
+        "references": references,
+        "subject": subject,
+        "thread_id": thread_id,
+    }
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 class DraftStore:
@@ -62,6 +106,39 @@ class DraftStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approval_challenge (
+                    draft_id TEXT PRIMARY KEY, event_key TEXT NOT NULL UNIQUE,
+                    payload_hash TEXT NOT NULL, presentation_comment_id INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK(
+                        status IN ('OPEN','CLAIMED','APPROVED','SUPERSEDED')
+                    ),
+                    approval_comment_id INTEGER
+                )
+                """
+            )
+            challenge_sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_challenge'"
+            ).fetchone()
+            if challenge_sql is not None and "'CLAIMED'" not in str(challenge_sql[0]):
+                connection.executescript(
+                    """
+                    ALTER TABLE approval_challenge RENAME TO approval_challenge_legacy;
+                    CREATE TABLE approval_challenge (
+                        draft_id TEXT PRIMARY KEY, event_key TEXT NOT NULL UNIQUE,
+                        payload_hash TEXT NOT NULL, presentation_comment_id INTEGER NOT NULL,
+                        status TEXT NOT NULL CHECK(
+                            status IN ('OPEN','CLAIMED','APPROVED','SUPERSEDED')
+                        ), approval_comment_id INTEGER
+                    );
+                    INSERT INTO approval_challenge(
+                        draft_id,event_key,payload_hash,presentation_comment_id,status
+                    ) SELECT draft_id,event_key,payload_hash,presentation_comment_id,status
+                      FROM approval_challenge_legacy;
+                    DROP TABLE approval_challenge_legacy;
+                    """
+                )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database)
@@ -119,13 +196,16 @@ class DraftStore:
     def get(self, draft_id: str) -> Draft:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT draft_id, task_id, revision, body, status, payload_hash "
+                "SELECT draft_id, task_id, revision, language, body, status, payload_hash "
                 "FROM draft WHERE draft_id = ?",
                 (draft_id,),
             ).fetchone()
         if row is None:
             raise KeyError(draft_id)
-        return Draft(**dict(row))
+        draft = Draft(**dict(row))
+        if hashlib.sha256(draft.body.encode()).hexdigest() != draft.payload_hash:
+            raise ValueError("draft_payload_hash_invalid")
+        return draft
 
     def bind(self, draft_id: str, *, recipient: str, thread_id: str, inbound_id: str) -> None:
         desired = (recipient, thread_id, inbound_id)
@@ -158,12 +238,81 @@ class DraftStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT draft_id, task_id, revision, body, status, payload_hash
+                SELECT draft_id, task_id, revision, language, body, status, payload_hash
                 FROM draft WHERE task_id = ? AND status = 'current'
                 """,
                 (task_id,),
             ).fetchone()
-        return None if row is None else Draft(**dict(row))
+        if row is None:
+            return None
+        draft = Draft(**dict(row))
+        if hashlib.sha256(draft.body.encode()).hexdigest() != draft.payload_hash:
+            raise ValueError("draft_payload_hash_invalid")
+        return draft
+
+    def seal_challenge(
+        self, draft_id: str, *, event_key: str, payload_hash: str, comment_id: int
+    ) -> None:
+        if comment_id <= 0 or len(payload_hash) != 64:
+            raise ValueError("approval_challenge_invalid")
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE approval_challenge SET status='SUPERSEDED' "
+                "WHERE status='OPEN' AND draft_id != ?",
+                (draft_id,),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO approval_challenge("
+                "draft_id,event_key,payload_hash,presentation_comment_id,status) "
+                "VALUES (?,?,?,?,'OPEN')",
+                (draft_id, event_key, payload_hash, comment_id),
+            )
+            row = connection.execute(
+                "SELECT event_key,payload_hash,presentation_comment_id,status "
+                "FROM approval_challenge WHERE draft_id=?",
+                (draft_id,),
+            ).fetchone()
+            if row is None or tuple(row) != (event_key, payload_hash, comment_id, "OPEN"):
+                raise ValueError("approval_challenge_conflict")
+
+    def challenge(
+        self, draft_id: str, *, approval_comment_id: int | None = None
+    ) -> tuple[str, str, int] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT event_key,payload_hash,presentation_comment_id,status,approval_comment_id "
+                "FROM approval_challenge WHERE draft_id=? AND status IN ('OPEN','CLAIMED')",
+                (draft_id,),
+            ).fetchone()
+        if row is None or (row[3] == "CLAIMED" and row[4] != approval_comment_id):
+            return None
+        return str(row[0]), str(row[1]), int(row[2])
+
+    def claim_challenge(self, draft_id: str, *, payload_hash: str, comment_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE approval_challenge SET status='CLAIMED',approval_comment_id=? "
+                "WHERE draft_id=? AND payload_hash=? AND status='OPEN'",
+                (comment_id, draft_id, payload_hash),
+            )
+            row = connection.execute(
+                "SELECT payload_hash,status,approval_comment_id FROM approval_challenge "
+                "WHERE draft_id=?",
+                (draft_id,),
+            ).fetchone()
+            if row is None or tuple(row) != (payload_hash, "CLAIMED", comment_id):
+                raise ValueError("approval_challenge_claim_conflict")
+
+    def approve_challenge(self, draft_id: str, *, comment_id: int) -> None:
+        with self._connect() as connection:
+            changed = connection.execute(
+                "UPDATE approval_challenge SET status='APPROVED' "
+                "WHERE draft_id=? AND status='CLAIMED' AND approval_comment_id=?",
+                (draft_id, comment_id),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("approval_challenge_finalize_conflict")
 
 
 def interpret(
@@ -174,19 +323,26 @@ def interpret(
     inbound_changed: bool,
     video_kind: str = "unknown",
     linked_video_due: str | None = None,
+    approval_challenge: bool = True,
 ) -> IntentDecision:
     # Draft/revision requests and explicit negations outrank bare send tokens.
     if _SEND_NEGATED.search(text):
         return IntentDecision("review", False, "send_negated")
+    if _ARCHIVE_ONLY.search(text):
+        return IntentDecision("archive_only", True, "archive_without_send")
     if _DRAFT.search(text):
         return IntentDecision("draft", True, "draft_requested")
     if _APPROVE.search(text):
+        if _NON_SEND_CONTEXT.search(text):
+            return IntentDecision("review", False, "approval_context_ambiguous")
         if muted:
             return IntentDecision("approve_send", False, "muted")
         if inbound_changed:
             return IntentDecision("approve_send", False, "inbound_changed")
         if not current_draft:
             return IntentDecision("approve_send", False, "no_current_draft")
+        if not approval_challenge:
+            return IntentDecision("approve_send", False, "approval_context_missing")
         return IntentDecision("approve_send", True, "current_draft")
     due = _DUE.search(text)
     if due:

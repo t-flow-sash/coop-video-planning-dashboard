@@ -10,6 +10,7 @@ pytestmark = pytest.mark.no_db
 @pytest.fixture(autouse=True)
 def account_fingerprint(monkeypatch) -> None:
     monkeypatch.setenv("GMAIL_ACCOUNT_SHA256", "f" * 64)
+    monkeypatch.setenv("GMAIL_SOURCE_ID", "test-account")
 
 
 class FakeGmail:
@@ -83,7 +84,7 @@ def _send(**overrides: object) -> PartnerSend:
 
 
 def _finalize(send: PartnerSend, gmail: FakeGmail, vikunja: FakeVikunja, database):
-    return finalize_partner_send(send, gmail, vikunja, database, lambda: send)
+    return finalize_partner_send(send, gmail, vikunja, database, lambda: send, lambda action: None)
 
 
 def test_bucket_14_only_after_sent_evidence(tmp_path) -> None:
@@ -161,6 +162,7 @@ def test_changed_final_source_snapshot_blocks_provider_write(tmp_path) -> None:
             vikunja,
             tmp_path / "send.db",
             lambda: _send(muted=True),
+            lambda action: None,
         )
 
     assert gmail.sends == 0

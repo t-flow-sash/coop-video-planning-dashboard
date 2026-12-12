@@ -40,6 +40,19 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with: { fetch-depth: 0 }
+      - name: Run exact root dialog lifecycle gate
+        run: |
+          set -Eeuo pipefail
+          commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          manifest="$(git rev-parse --verify 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$manifest" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git cat-file -t "$manifest")" == blob ]]
+          printf 'commit=%s\ntree=%s\nmanifest=%s\n' "$commit" "$tree" "$manifest" \
+            | sudo -n /usr/local/libexec/coop-vikunja-dialog-probe/gate
+          printf 'ROOT_DIALOG_LIFECYCLE_PASS\n'
       - name: Run exact root systemd lifecycle gate
         run: |
           set -Eeuo pipefail
@@ -97,9 +110,13 @@ jobs:
         run: |
           uv run --project apps/api ruff format --check scripts/tests/test_vikunja_dialog_systemd.py
           uv run --project apps/api ruff check scripts/tests/test_vikunja_dialog_systemd.py
-          uv run --project apps/api pytest -q apps/api/tests/test_dialog_*.py scripts/tests/test_vikunja_dialog_systemd.py
-          shellcheck infrastructure/vikunja-dialog-systemd/install infrastructure/vikunja-dialog-systemd/install-bundle infrastructure/vikunja-dialog-systemd/run infrastructure/vikunja-dialog-systemd/verify
-          sh -n infrastructure/vikunja-dialog-systemd/install infrastructure/vikunja-dialog-systemd/install-bundle infrastructure/vikunja-dialog-systemd/run infrastructure/vikunja-dialog-systemd/verify
+          uv run --project apps/api pytest -q apps/api/tests/test_dialog_*.py apps/api/tests/test_vikunja_dialog_worker.py scripts/tests/test_vikunja_dialog_systemd.py
+          infrastructure/vikunja-dialog-systemd/update-release-manifest
+          infrastructure/vikunja-dialog-systemd/update-root-dialog-probe-manifest
+          python3 infrastructure/vikunja-dialog-systemd/test-negative-dialog-matrix
+          dialog_scripts=(install-bundle run quarantine verify-installation activate rollback migrate-state rollback-state test-root-dialog-lifecycle)
+          shellcheck "${dialog_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
+          sh -n "${dialog_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
       - name: Attest PostgreSQL service address
         env:
           POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}

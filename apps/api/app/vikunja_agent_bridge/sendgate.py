@@ -16,6 +16,7 @@ class SendRequest:
     muted: bool
     inbound_changed: bool
     thread_id: str
+    approval_challenge: bool
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ def prepare_send(request: SendRequest) -> PreparedSend:
         current_draft=True,
         muted=request.muted,
         inbound_changed=request.inbound_changed,
+        approval_challenge=request.approval_challenge,
     )
     if decision.intent != "approve_send" or not decision.executable:
         raise ValueError(decision.reason)
