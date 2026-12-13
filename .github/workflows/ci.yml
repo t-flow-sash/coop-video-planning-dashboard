@@ -142,6 +142,7 @@ jobs:
           infrastructure/vikunja-dialog-systemd/update-release-manifest
           infrastructure/vikunja-dialog-systemd/update-root-dialog-probe-manifest
           dialog_bundle_parent=$(mktemp -d "$RUNNER_TEMP/dialog-private-bundle.XXXXXX")
+          trap 'rm -rf -- "$dialog_bundle_parent"' EXIT
           dialog_bundle="$dialog_bundle_parent/bundle"
           infrastructure/vikunja-dialog-systemd/build-root-dialog-probe-bundle "$dialog_bundle"
           dialog_commit=$(git rev-parse HEAD)
@@ -149,6 +150,17 @@ jobs:
           dialog_root_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256')
           dialog_release_manifest=$(git rev-parse 'HEAD:infrastructure/vikunja-dialog-systemd/expected-release.sha256')
           dialog_env=(env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1)
+          dialog_install_root="$dialog_bundle_parent/install-root"
+          dialog_test_marker="$dialog_install_root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+          mkdir -p "$(dirname -- "$dialog_test_marker")"
+          printf 'staged-helper-failpoints-v1\n' > "$dialog_test_marker"
+          chmod 0600 "$dialog_test_marker"
+          test ! -L "$dialog_test_marker"
+          test "$(stat -c '%u:%g:%a:%h' "$dialog_test_marker")" = "$(id -u):$(id -g):600:1"
+          dialog_fakeroot_state="$dialog_bundle_parent/.install-root.isolated-root.fakeroot"
+          (umask 077; : > "$dialog_fakeroot_state")
+          test ! -L "$dialog_fakeroot_state"
+          test "$(stat -c '%u:%g:%a:%h' "$dialog_fakeroot_state")" = "$(id -u):$(id -g):600:1"
           "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"
           "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/test-negative-dialog-matrix"
           "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"
@@ -158,7 +170,7 @@ jobs:
             DIALOG_EXPECTED_ROOT_MANIFEST="$dialog_root_manifest" \
             DIALOG_EXPECTED_RELEASE_MANIFEST="$dialog_release_manifest" \
             "$dialog_bundle/test-root-dialog-lifecycle" \
-            --install-root "$dialog_bundle_parent/install-root" \
+            --install-root "$dialog_install_root" \
             --commit "$dialog_commit" --tree "$dialog_tree" \
             --root-manifest "$dialog_root_manifest" --release-manifest "$dialog_release_manifest"
           "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"

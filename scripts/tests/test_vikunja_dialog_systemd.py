@@ -161,6 +161,33 @@ def test_root_semantic_subprocess_inventory_uses_only_central_wrappers() -> None
     }
 
 
+def test_ci_workflow_provisions_standalone_lifecycle_test_root() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    provision = workflow.index(
+        'dialog_install_root="$dialog_bundle_parent/install-root"'
+    )
+    marker = workflow.index(
+        'dialog_test_marker="$dialog_install_root/var/lib/coop-vikunja-dialog/'
+        '.staged-helper-failpoints-v1"'
+    )
+    exact_content = workflow.index(
+        "printf 'staged-helper-failpoints-v1\\n' > \"$dialog_test_marker\""
+    )
+    metadata = workflow.index(
+        'test "$(stat -c \'%u:%g:%a:%h\' "$dialog_test_marker")" = '
+        '"$(id -u):$(id -g):600:1"'
+    )
+    state = workflow.index(
+        'dialog_fakeroot_state="$dialog_bundle_parent/'
+        '.install-root.isolated-root.fakeroot"'
+    )
+    lifecycle = workflow.index('"$dialog_bundle/test-root-dialog-lifecycle"')
+    cleanup = workflow.index("trap 'rm -rf -- \"$dialog_bundle_parent\"' EXIT")
+    assert cleanup < provision < marker < exact_content < metadata < state < lifecycle
+    assert '--install-root "$dialog_install_root"' in workflow
+    assert "--install-root /" not in workflow
+
+
 def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
     combined = (BASE / "activate").read_text()
     register = (BASE / "register-activation-generation").read_text()
