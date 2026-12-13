@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+base="$root/etc/coop-vikunja-dialog"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+test ! -e "$base/armed"
+test ! -e "$base/arm-receipt.json"
+test ! -e "$base/timer-enable-receipt.json"
+if [ -f "$base/activation-smoke-receipt.json" ]; then
+  test ! -L "$base/activation-smoke-receipt.json"
+  test "$(stat -c '%u:%g:%a:%h' "$base/activation-smoke-receipt.json")" = "0:0:600:1"
+  /usr/bin/python3 -I -B - "$base" <<'PY'
+import hashlib,json,pathlib,sys
+base=pathlib.Path(sys.argv[1]); activation=(base/"activation.json").read_bytes(); receipt=json.loads((base/"activation-smoke-receipt.json").read_bytes())
+if receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("command")!="activation-smoke" or receipt.get("execution_id")!=f'{receipt.get("ceremony_id")}:{receipt.get("generation")}:activation-smoke:1': raise SystemExit("smoke replay mismatch")
+zero=("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
+if any(receipt.get(key)!=0 or isinstance(receipt.get(key),bool) for key in zero): raise SystemExit("smoke replay mismatch")
+PY
+  echo "activation smoke already passed exactly once; zero-write receipt unchanged"
+  exit 0
+fi
+output=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-smoke)
+/usr/bin/python3 -I -B - "$base" "$output" <<'PY'
+import hashlib,json,os,pathlib,re,sys
+base=pathlib.Path(sys.argv[1]); result=json.loads(sys.argv[2])
+required={"schema","outcome","command","ceremony_id","generation","source_sha","source_tree","activation_sha256","outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"}
+if not isinstance(result,dict) or set(result)!=required or result["schema"]!=1 or result["outcome"]!="ok" or result["command"]!="activation-smoke":
+    raise SystemExit("smoke result invalid")
+for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"):
+    if isinstance(result[key],bool) or not isinstance(result[key],int) or result[key]!=0: raise SystemExit("smoke attempted write")
+if not re.fullmatch(r"[0-9a-f]{40}",str(result["source_sha"])) or not re.fullmatch(r"[0-9a-f]{40}",str(result["source_tree"])) or not re.fullmatch(r"[0-9a-f]{64}",str(result["activation_sha256"])):
+    raise SystemExit("smoke identity invalid")
+activation=(base/"activation.json").read_bytes()
+if hashlib.sha256(activation).hexdigest()!=result["activation_sha256"]: raise SystemExit("smoke activation mismatch")
+result["execution_id"]=f'{result["ceremony_id"]}:{result["generation"]}:activation-smoke:1'
+result["supervised"]=True
+payload=(json.dumps(result,sort_keys=True,separators=(",",":"))+"\n").encode()
+target=base/"activation-smoke-receipt.json"
+if target.exists():
+    if target.read_bytes()!=payload: raise SystemExit("smoke replay mismatch")
+    raise SystemExit(0)
+tmp=base/f".activation-smoke-receipt.json.{os.getpid()}"
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+os.replace(tmp,target)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+test -f "$base/restore-quarantine"
+test ! -e "$base/armed"
+echo "activation smoke passed; zero writes; quarantine retained; timer disabled"

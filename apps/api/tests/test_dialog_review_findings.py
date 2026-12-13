@@ -286,16 +286,15 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
         activation_owner_uid=os.getuid(),
         activation_owner_gid=os.getgid(),
     )
-    with pytest.raises(ValueError, match="activation_generation_not_monotone"):
-        register_activation(
-            state,
-            activation,
-            bindings,
-            expected_source_sha="a" * 40,
-            environment=environment,
-            activation_owner_uid=os.getuid(),
-            activation_owner_gid=os.getgid(),
-        )
+    register_activation(
+        state,
+        activation,
+        bindings,
+        expected_source_sha="a" * 40,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
+    )
     gate = RuntimeGate(
         state,
         activation,

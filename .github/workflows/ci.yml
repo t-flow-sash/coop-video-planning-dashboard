@@ -162,7 +162,7 @@ jobs:
             --commit "$dialog_commit" --tree "$dialog_tree" \
             --root-manifest "$dialog_root_manifest" --release-manifest "$dialog_release_manifest"
           "${dialog_env[@]}" /usr/bin/python3 -I -B "$dialog_bundle/verify-private-bundle" "$dialog_bundle"
-          dialog_shell_scripts=(install-bundle run quarantine verify-installation activate rollback migrate-state rollback-state test-root-dialog-lifecycle)
+          dialog_shell_scripts=(install-bundle run quarantine verify-installation activate register-activation-generation activation-smoke arm enable-timer rollback migrate-state rollback-state test-root-dialog-lifecycle)
           shellcheck "${dialog_shell_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
           sh -n "${dialog_shell_scripts[@]/#/infrastructure/vikunja-dialog-systemd/}"
           /usr/bin/python3 -I -B - <<'PY'

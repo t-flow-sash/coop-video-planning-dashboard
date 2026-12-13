@@ -11,5 +11,8 @@ printf '%s\n' "$previous" > "$root/etc/coop-vikunja-dialog/source-sha.new"
 chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha.new"
 mv -f "$root/etc/coop-vikunja-dialog/source-sha.new" "$root/etc/coop-vikunja-dialog/source-sha"
 rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
+  "$root/etc/coop-vikunja-dialog/activation-smoke-receipt.json" \
+  "$root/etc/coop-vikunja-dialog/arm-receipt.json" \
+  "$root/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
   "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
 echo "rolled back dormant to $previous; state preserved"

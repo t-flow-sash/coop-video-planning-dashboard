@@ -22,6 +22,24 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
+def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
+    combined = (BASE / "activate").read_text()
+    register = (BASE / "register-activation-generation").read_text()
+    smoke = (BASE / "activation-smoke").read_text()
+    arm = (BASE / "arm").read_text()
+    enable = (BASE / "enable-timer").read_text()
+    timer = (BASE / "coop-vikunja-dialog.timer").read_text()
+    assert "exit 2" in combined
+    assert '"armed":False' in register and '"kill_switch":True' in register
+    assert 'rm -f "$base/restore-quarantine"' not in register
+    assert 'rm -f -- "$base/restore-quarantine"' not in smoke
+    assert "systemctl" not in arm
+    assert "enable --now coop-vikunja-dialog.timer" in enable
+    assert "coop-vikunja-dialog.service" in enable
+    assert "Persistent=false" in timer
+    assert '"catch_up":False' in enable
+
+
 def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
     result: list[tuple[str, str, int]] = []
     if not root.exists():
@@ -779,7 +797,9 @@ def test_root_probe_manifest_installs_canonical_quarantine_verifier() -> None:
         "migrate-state",
         "rollback",
         "rollback-state",
-        "activate",
+        "register-activation-generation",
+        "activation-smoke",
+        "arm",
     ):
         assert "verify-quarantine" in (BASE / script).read_text(), script
 

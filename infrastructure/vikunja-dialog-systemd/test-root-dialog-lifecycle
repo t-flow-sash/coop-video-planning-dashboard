@@ -35,7 +35,7 @@ actual=hashlib.sha1(b"blob " + str(len(payload)).encode() + b"\0" + payload).hex
 assert actual == sys.argv[2]
 PY
 verify_bundle
-"$here/install-bundle" "$root" "$sha"
+"$here/install-bundle" "$root" "$sha" "$tree"
 verify_bundle
 base="$root/etc/coop-vikunja-dialog"
 : > "$base/runtime.env"

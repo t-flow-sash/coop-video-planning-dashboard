@@ -737,6 +737,58 @@ def dispatch(argv: list[str]) -> str:
             environment=dict(os.environ),
         )
         return json.dumps({"outcome": "ok", "command": command, "ceremony_id": ceremony_id})
+    if command == "activation-smoke":
+        from app.vikunja_agent_bridge.cli import build_runtime
+        from app.vikunja_agent_bridge.safety import RuntimeGate
+
+        gate = RuntimeGate(
+            database,
+            os.environ["DIALOG_ACTIVATION_PATH"],
+            os.environ["DIALOG_QUARANTINE_PATH"],
+            os.environ["DIALOG_SOURCE_SHA"],
+            bindings_path=os.environ["DIALOG_BINDINGS_PATH"],
+            environment=dict(os.environ),
+            activation_owner_uid=os.geteuid(),
+            activation_owner_gid=os.getegid(),
+            receipt_directory=os.environ.get("DIALOG_RECEIPT_DIR"),
+            evidence_mode=int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8),
+        )
+        registered = gate.assert_registered_quarantined()
+        before = sqlite_state_digest(database)
+        result = build_runtime(database).shadow()
+        zero_fields = (
+            "outbox",
+            "send_ready",
+            "send_uncertain",
+            "writes",
+            "submitted",
+            "approvals",
+            "transitions",
+        )
+        if sqlite_state_digest(database) != before:
+            raise ValueError("activation_smoke_database_mutated")
+        if any(result.get(key) != 0 for key in zero_fields):
+            raise ValueError("activation_smoke_write_attempt")
+        return json.dumps(
+            {
+                "schema": 1,
+                "outcome": "ok",
+                "command": command,
+                "ceremony_id": ceremony_id,
+                **registered,
+                "outbox": 0,
+                "send_ready": 0,
+                "send_uncertain": 0,
+                "writes": 0,
+                "provider_mutations": 0,
+                "calendar_writes": 0,
+                "vikunja_writes": 0,
+                "hermes_writes": 0,
+                "gmail_business_writes": 0,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
     if command in {"health", "preflight"}:
         from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 

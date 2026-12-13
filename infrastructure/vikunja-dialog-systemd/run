@@ -18,6 +18,14 @@ test -f "$release/runtime.sha256"
 export PYTHONPATH="$release"
 export PYTHONNOUSERSITE=1
 export DIALOG_SOURCE_SHA="$sha"
+tree_file="$base/source-tree"
+if [ -f "$tree_file" ]; then
+  test ! -L "$tree_file"
+  DIALOG_SOURCE_TREE=$(tr -d '[:space:]' < "$tree_file")
+  case "$DIALOG_SOURCE_TREE" in (*[!0-9a-f]*|'') exit 1;; esac
+  test ${#DIALOG_SOURCE_TREE} -eq 40
+  export DIALOG_SOURCE_TREE
+fi
 export DIALOG_STATE_DB="${DIALOG_STATE_DB:-$prefix/var/lib/coop-vikunja-dialog/bridge.db}"
 evidence_base="${CREDENTIALS_DIRECTORY:-$base}"
 export DIALOG_ACTIVATION_PATH="$evidence_base/activation.json"

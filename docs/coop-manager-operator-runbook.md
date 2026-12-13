@@ -158,16 +158,21 @@ sudo chmod 0600 /etc/coop-vikunja-dialog/health-receipt.json
 
 `preflight` prüft ohne sendefähige Activation State-/Schemaversion, exakt eine versiegelte Baseline, `RECORDED`-/Uncertain-/REVIEW-Ledger, offene Admissions, undeliverte Hermes-Runs, Human-/Bot-Pins, Coop- und Video-Projekt, `mute`-Label, jedes persistierte Binding, die vollständig paginierte Topologie in allen Relationsrichtungen, Gmail-Profil, Kalender-ID sowie Hermes-Durable-Idempotency. Nach registrierter Activation führt `health` dieselben Prüfungen plus exakte SHA-, Ceremony-, State-, Binding-, Credential- und Budget-Bindung aus.
 
-## Aktivierung nach Reviewer-PASS
+## Gestufte Aktivierung nach Reviewer-PASS
 
 Erst nach unabhängigem PASS für denselben SHA/Tree/Image-Digest:
 
 1. State erneut sichern und Gmail/Vikunja neu lesen.
 2. Outbox `0`, `SEND_READY=0`, keine geerbte Approval belegen.
 3. Externes `review-b-pass.json` mit `source_sha`, `verdict=B-PASS` und derselben Ceremony-ID root-owned `0600` ablegen. Migration, Baseline, beide Shadows und Preflight müssen ebenfalls exakt diese ID tragen.
-4. `sudo /usr/local/libexec/coop-vikunja-dialog/activate / <EXACT_SHA> <NEUE_GENERATION>` ausführen. Das Script validiert alle Receipts, bindet deren Bundle-Hash, logischen SQLite-Control-Digest, Binding-Digest, Credential-Fingerprint und Exact-SHA an eine einmalige Ceremony-ID und registriert eine strikt höhere Generation atomar in SQLite. Es startet **keinen** Timer.
-5. Timer erst in einer getrennten, protokollierten Aktivierung einschalten und genau einen ersten no-send Lauf beobachten.
-6. Unit-/Timer-Zustand, JSON-Journal, SQLite-Integrität und Provider-Write-Zähler rücklesen.
+4. Für jede Stufe eine eigene kanonische, root-owned `0600` Approval-Datei anlegen. Schema: `schema=1`, exakter `stage`-Name, `platform=discord`, unveränderte Discord-`message_id`, exakter Freigabetext und dessen SHA-256. Die Nachricht darf nicht zwischen Stufen wiederverwendet werden.
+5. **Generation registrieren:** `sudo register-activation-generation / <EXACT_SHA> <EXACT_TREE> <NEUE_GENERATION> <REGISTER_APPROVAL_JSON>`. Die Generation bindet Commit, Git-Tree, Ceremony, unveränderliches Receipt-Bundle, State/Bindings/Credentials und die exakte Benutzerfreigabe. Danach bleiben Quarantäne und Kill-Switch aktiv, `armed` fehlt und der Timer bleibt disabled/inactive. Exakte Wiederholung ist idempotent; jede abweichende Wiederholung blockiert. Rollback: `sudo rollback / <AKTUELLER_EXACT_SHA>`; danach `verify-quarantine`.
+6. **Einmaliger No-send-Smoke:** `sudo activation-smoke /`. Er führt genau einen überwachten periodischen Shadow-Pfad aus und schreibt ein unveränderliches Execution-Receipt. `outbox`, `SEND_READY`, `SEND_UNCERTAIN`, Provider-Mutationen sowie Vikunja-, Calendar-, Hermes- und Gmail-Business-Writes müssen alle `0` sein. Quarantäne, Disarm und disabled Timer bleiben unverändert. Rollback wie in Stufe 5; ein zweiter abweichender Smoke ist verboten.
+7. **Armen:** Mit einer neuen Discord-Freigabe `sudo arm / <ARM_APPROVAL_JSON>`. Nur ein exakt gebundener erfolgreicher Smoke ist zulässig. Die Stufe schreibt Receipt und Arm-Marker, entfernt danach die Quarantäne, startet/aktiviert aber weder Timer noch Service. Rollback: zuerst `sudo quarantine set`, dann `sudo rollback / <AKTUELLER_EXACT_SHA>` und `verify-quarantine`.
+8. **Timer freigeben:** Mit einer dritten frischen Freigabe `sudo enable-timer / <TIMER_APPROVAL_JSON>`. Die Stufe verlangt Arm- und Smoke-Receipt, `disabled/inactive`, aktiviert ausschließlich `coop-vikunja-dialog.timer`, liest `enabled/active` zurück und belegt `Persistent=false`/kein Catch-up. Der Service muss unmittelbar danach inactive bleiben. Rollback: `sudo systemctl disable --now coop-vikunja-dialog.timer`, `sudo quarantine set`, `sudo rollback / <AKTUELLER_EXACT_SHA>`.
+9. Unit-/Timer-Zustand, JSON-Journal, SQLite-Integrität und alle Write-Zähler rücklesen.
+
+`activate` ist absichtlich fail-closed stillgelegt. Keine der drei Lifecycle-Freigaben ist eine Partner-Mail-, Kalender- oder sonstige Business-Write-Freigabe. Für jeden einzelnen Versand gilt weiterhin der bestehende aktuelle, nachrichtenbezogene Approval-Vertrag; eine pauschale Aktivierungsfreigabe darf ihn nie ersetzen.
 
 Keine synthetische Partner-Mail senden. Ein echter Versandsmoke braucht eine neue, eindeutige Sascha-Freigabe an einen realen aktuellen Fall und sofortigen Gmail-SENT-Read-back; andernfalls bei Draft/No-send bleiben.
 
@@ -198,9 +203,9 @@ Quarantäne, Activation und Kill-Switch werden unmittelbar vor **jedem einzelnen
 
 Rollback pinnt die zuletzt attestierte Release, nicht einen beliebigen Checkout:
 
-1. Timer/Service stoppen und Arm-Marker entfernen.
+1. Timer/Service stoppen, Quarantäne setzen und Arm-Marker entfernen.
 2. Aktuellen State unverändert sichern – Outbox-/Uncertain-Daten nie verwerfen.
-3. Mit `rollback / <PREVIOUS_EXACT_SHA>` den vorhandenen attestierten Release dormant pinnen; Activation und Arm-Marker bleiben entfernt, die Quarantäne bleibt aktiv.
+3. Mit `rollback / <PREVIOUS_EXACT_SHA>` den vorhandenen attestierten Release dormant pinnen; Activation, Smoke-, Arm- und Timer-Receipts sowie Arm-Marker werden entfernt, die Quarantäne bleibt aktiv. Derselbe Ablauf ist nach jeder Aktivierungsstufe zulässig.
 4. Datenbank nur mit `rollback-state /` aus dem gehashten Migrations-Receipt zurückrollen. Ohne kompatibles Receipt Code vorwärts reparieren.
 5. `health`, Identity, Schema und read-only Reconciliation ausführen.
 6. neue No-Catch-up-Baseline und zwei Shadows; kein Catch-up.

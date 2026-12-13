@@ -1,0 +1,71 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+approval_file=${2:-}
+base="$root/etc/coop-vikunja-dialog"
+test -n "$approval_file"
+if [ -f "$base/arm-receipt.json" ]; then
+  test ! -L "$base/arm-receipt.json" && test ! -L "$approval_file"
+  test "$(stat -c '%u:%g:%a:%h' "$base/arm-receipt.json")" = "0:0:600:1"
+  test "$(stat -c '%u:%g:%a:%h' "$approval_file")" = "0:0:600:1"
+  test ! -e "$base/restore-quarantine" && test -f "$base/armed"
+  /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
+import hashlib,json,pathlib,sys
+base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); arm=json.loads((base/"arm-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); smoke=(base/"activation-smoke-receipt.json").read_bytes()
+if supplied!=(json.dumps(arm.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or arm.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke).hexdigest(): raise SystemExit("arm replay mismatch")
+PY
+  echo "generation already armed with identical approval; timer unchanged"
+  exit 0
+fi
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+test -f "$base/activation-smoke-receipt.json"
+test ! -e "$base/armed"
+test ! -e "$base/arm-receipt.json"
+/usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
+import hashlib,json,os,pathlib,re,stat,sys
+base=pathlib.Path(sys.argv[1]); approval_path=pathlib.Path(sys.argv[2])
+def secure(path,maximum=1048576):
+    fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
+    try:
+        before=os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_uid!=0 or before.st_gid!=0 or before.st_nlink!=1 or stat.S_IMODE(before.st_mode)!=0o600 or not 1<=before.st_size<=maximum: raise SystemExit("evidence metadata invalid")
+        data=b""
+        while chunk:=os.read(fd,65536): data+=chunk
+        after=os.fstat(fd)
+        if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns): raise SystemExit("evidence changed")
+        return data
+    finally: os.close(fd)
+def approval(path,stage):
+    raw=secure(path,4096); value=json.loads(raw); keys={"schema","stage","platform","message_id","text","text_sha256"}
+    if not isinstance(value,dict) or set(value)!=keys or raw!=(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode() or value.get("schema")!=1 or value.get("stage")!=stage or value.get("platform")!="discord": raise SystemExit("approval invalid")
+    text=value.get("text"); mid=value.get("message_id")
+    if not isinstance(text,str) or not 1<=len(text.encode())<=1000 or not re.fullmatch(r"[1-9][0-9]{5,119}",str(mid)) or hashlib.sha256(text.encode()).hexdigest()!=value.get("text_sha256"): raise SystemExit("approval invalid")
+    return value
+activation_raw=secure(base/"activation.json"); activation=json.loads(activation_raw)
+smoke_raw=secure(base/"activation-smoke-receipt.json"); smoke=json.loads(smoke_raw)
+approval_value=approval(approval_path,"arm")
+if activation.get("schema")!=3 or activation.get("armed") is not False or activation.get("kill_switch") is not True: raise SystemExit("staged activation required")
+if int(approval_value["message_id"])<=int(activation["approval"]["message_id"]): raise SystemExit("fresh approval required")
+activation_sha=hashlib.sha256(activation_raw).hexdigest()
+if smoke.get("activation_sha256")!=activation_sha or smoke.get("generation")!=activation.get("generation") or smoke.get("source_tree")!=activation.get("source_tree") or smoke.get("supervised") is not True: raise SystemExit("smoke receipt mismatch")
+zero=("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
+if any(smoke.get(key)!=0 or isinstance(smoke.get(key),bool) for key in zero): raise SystemExit("smoke not zero-write")
+receipt={"schema":1,"stage":"arm","source_sha":activation["source_sha"],"source_tree":activation["source_tree"],"generation":activation["generation"],"ceremony_id":activation["ceremony_id"],"activation_sha256":activation_sha,"smoke_receipt_sha256":hashlib.sha256(smoke_raw).hexdigest(),"approval":approval_value}
+payload=(json.dumps(receipt,sort_keys=True,separators=(",",":"))+"\n").encode(); target=base/"arm-receipt.json"; tmp=base/f".arm-receipt.json.{os.getpid()}"
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+os.replace(tmp,target)
+marker=base/"armed"; fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+rm -f -- "$base/restore-quarantine"
+/usr/bin/python3 -I -B - "$base" <<'PY'
+import os,pathlib,sys
+base=pathlib.Path(sys.argv[1]); fd=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
+PY
+echo "generation armed; quarantine removed; timer remains disabled"
