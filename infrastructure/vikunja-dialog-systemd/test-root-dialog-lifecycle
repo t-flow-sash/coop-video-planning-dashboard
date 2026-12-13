@@ -192,6 +192,8 @@ run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$
   "$staged/usr/local/libexec/coop-vikunja-dialog/activation-smoke" "$staged" >/dev/null
 test "$(cat "$staged/etc/coop-vikunja-dialog/smoke-executions")" = 1
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test "$(stat -c '%u:%g:%a:%h' "$staged/etc/coop-vikunja-dialog/restore-quarantine")" = "0:0:600:1"
+test "$(cat "$staged/etc/coop-vikunja-dialog/restore-quarantine")" = quarantined
 test ! -e "$staged/etc/coop-vikunja-dialog/armed"
 if run_root env DIALOG_STAGED_TEST_FAIL_AT=arm-after-receipt DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null; then exit 1; else test "$?" -eq 86; fi
@@ -214,6 +216,8 @@ if run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE
 test "$(cat "$staged/systemctl-state/enabled")" = disabled
 test "$(cat "$staged/systemctl-state/active")" = inactive
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test "$(stat -c '%u:%g:%a:%h' "$staged/etc/coop-vikunja-dialog/restore-quarantine")" = "0:0:600:1"
+test "$(cat "$staged/etc/coop-vikunja-dialog/restore-quarantine")" = quarantined
 test ! -e "$staged/etc/coop-vikunja-dialog/armed"
 test -f "$staged/etc/coop-vikunja-dialog/timer-enable.pending"
 run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
@@ -241,6 +245,8 @@ control_before=$(sha256sum "$staged/etc/coop-vikunja-dialog/source-sha" "$staged
 if run_root env DIALOG_ISOLATED_ROOT="$staged" DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/rollback" / >/dev/null 2>&1; then exit 1; fi
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test "$(stat -c '%u:%g:%a:%h' "$staged/etc/coop-vikunja-dialog/restore-quarantine")" = "0:0:600:1"
+test "$(cat "$staged/etc/coop-vikunja-dialog/restore-quarantine")" = quarantined
 test ! -e "$staged/etc/coop-vikunja-dialog/armed"
 test ! -e "$staged/etc/coop-vikunja-dialog/rollback-tombstone"
 test "$(cat "$staged/systemctl-state/enabled")" = disabled

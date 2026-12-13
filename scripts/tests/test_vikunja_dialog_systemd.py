@@ -37,6 +37,16 @@ def _assert_root_evidence(path: Path) -> None:
     assert completed.stdout == "0:0:600:1\n"
 
 
+def _isolated_root_contract_command(root: Path, *command: object) -> list[str]:
+    marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    assert marker.is_file() and not marker.is_symlink()
+    assert marker.read_text() == "staged-helper-failpoints-v1\n"
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    assert marker.stat().st_nlink == 1
+    _assert_root_evidence(marker)
+    return _root_contract_command(*command)
+
+
 def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
     combined = (BASE / "activate").read_text()
     register = (BASE / "register-activation-generation").read_text()
@@ -434,17 +444,14 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
     base = root / "etc/coop-vikunja-dialog"
     helpers = root / "usr/local/libexec/coop-vikunja-dialog"
     state = root / "systemctl-state"
-    for directory in (base, helpers, state):
+    marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    for directory in (base, helpers, state, marker.parent):
         directory.mkdir(parents=True)
-    for helper in ("enable-timer", "run"):
+    for helper in ("enable-timer", "run", "quarantine"):
         (helpers / helper).write_bytes((BASE / helper).read_bytes())
         (helpers / helper).chmod(0o555)
-    (helpers / "quarantine").write_text(
-        "#!/bin/sh\nset -eu\nbase=$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog\n"
-        'rm -f -- "$base/armed"\nprintf \'quarantined\\n\' > "$base/restore-quarantine"\n'
-        'chmod 0600 "$base/restore-quarantine"\n'
-    )
-    (helpers / "quarantine").chmod(0o555)
+    marker.write_text("staged-helper-failpoints-v1\n")
+    marker.chmod(0o600)
     text = "Approve enable-timer compensation regression"
     approval = {
         "schema": 1,
@@ -512,20 +519,37 @@ else: raise SystemExit(2)
 """
     )
     fake.chmod(0o555)
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "DIALOG_SYSTEMCTL": str(fake),
+        "DIALOG_SYSTEMCTL_STATE": str(state),
+    }
+    if os.geteuid() != 0:
+        unprivileged = subprocess.run(
+            [helpers / "enable-timer", root, approval_path],
+            check=False,
+            text=True,
+            capture_output=True,
+            env=environment,
+        )
+        assert unprivileged.returncode != 0
+        assert unprivileged.stderr == "enable-timer requires root\n"
+        assert not (base / "restore-quarantine").exists()
+        assert (base / "armed").exists()
+        assert not (state / "did-enable").exists()
     completed = subprocess.run(
-        [helpers / "enable-timer", root, approval_path],
+        _isolated_root_contract_command(
+            root, helpers / "enable-timer", root, approval_path
+        ),
         check=False,
         text=True,
         capture_output=True,
-        env={
-            "PATH": "/usr/bin:/bin",
-            "DIALOG_SYSTEMCTL": str(fake),
-            "DIALOG_SYSTEMCTL_STATE": str(state),
-        },
+        env=environment,
     )
     assert completed.returncode != 0
     assert (base / "timer-enable-receipt.json").exists()
     assert (base / "restore-quarantine").read_text() == "quarantined\n"
+    _assert_root_evidence(base / "restore-quarantine")
     assert not (base / "armed").exists()
     assert (
         'export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"'
@@ -547,6 +571,35 @@ else: raise SystemExit(2)
     assert final_state == ("disabled", "inactive", "inactive") or (
         "compensation unverified; quarantine retained" in completed.stderr
     )
+
+
+def test_quarantine_is_published_before_disarm_failure(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helper_dir = root / "usr/local/libexec/coop-vikunja-dialog"
+    marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    for directory in (base, helper_dir, marker.parent):
+        directory.mkdir(parents=True)
+    helper = helper_dir / "quarantine"
+    helper.write_bytes((BASE / "quarantine").read_bytes())
+    helper.chmod(0o555)
+    marker.write_text("staged-helper-failpoints-v1\n")
+    marker.chmod(0o600)
+    (base / "armed").mkdir()
+    completed = subprocess.run(
+        _isolated_root_contract_command(
+            root, "env", f"DIALOG_INSTALL_ROOT={root}", helper, "set"
+        ),
+        check=False,
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert completed.returncode != 0
+    quarantine = base / "restore-quarantine"
+    assert quarantine.read_text() == "quarantined\n"
+    _assert_root_evidence(quarantine)
+    assert (base / "armed").is_dir()
 
 
 def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:

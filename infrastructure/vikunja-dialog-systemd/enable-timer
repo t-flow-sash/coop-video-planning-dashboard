@@ -6,6 +6,10 @@ root=${DIALOG_INSTALL_ROOT:-${1:-}}
 approval_file=${2:-}
 systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
 base="$root/etc/coop-vikunja-dialog"
+if [ "$(id -u)" -ne 0 ]; then
+  echo "enable-timer requires root" >&2
+  exit 1
+fi
 test ! -e "$base/rollback-tombstone"
 failpoint() {
   test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
