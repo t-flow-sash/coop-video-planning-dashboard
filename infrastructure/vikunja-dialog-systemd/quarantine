@@ -9,10 +9,6 @@ etc="$root/etc/coop-vikunja-dialog"
 armed="$etc/armed"
 case "$command" in
   set)
-    if [ -z "$root" ]; then
-      systemctl disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
-      systemctl stop coop-vikunja-dialog.service >/dev/null 2>&1 || true
-    fi
     rm -f -- "$armed"
     install -d -m 0755 "$etc"
     /usr/bin/python3 -I -B - "$etc" <<'PY'

@@ -203,12 +203,13 @@ Quarantäne, Activation und Kill-Switch werden unmittelbar vor **jedem einzelnen
 
 Rollback akzeptiert bewusst keine vom Aufrufer behauptete SHA-/Tree-Identität. Er setzt den Worker dormant und erzwingt anschließend den attestierten Neuinstallationspfad:
 
-1. Timer/Service stoppen, Quarantäne setzen und Arm-Marker entfernen.
-2. Aktuellen State unverändert sichern – Outbox-/Uncertain-Daten nie verwerfen.
-3. Mit `rollback /` Activation, Smoke-, Arm- und Timer-Receipts, Arm-Marker sowie beide lokalen SHA-/Tree-Attestierungen entfernen; die Quarantäne bleibt aktiv. Derselbe Ablauf ist nach jeder Aktivierungsstufe zulässig. Anschließend ausschließlich mit `install-bundle / <PREVIOUS_EXACT_SHA> <PREVIOUS_EXACT_TREE>` aus dem attestierten Release neu installieren; erst dieser Pfad publiziert wieder das verifizierte Paar.
-4. Datenbank nur mit `rollback-state /` aus dem gehashten Migrations-Receipt zurückrollen. Ohne kompatibles Receipt Code vorwärts reparieren.
-5. `health`, Identity, Schema und read-only Reconciliation ausführen.
-6. neue No-Catch-up-Baseline und zwei Shadows; kein Catch-up.
+1. Timer deaktivieren/stoppen und Service stoppen; Befehlsfehler sind fatal, die Quarantäne wird trotzdem gesetzt und bleibt erhalten.
+2. Quarantäne setzen, Arm-Marker entfernen und mit zwei stabilen realen systemd-Reads den dormanten Zustand verifizieren. Vor erfolgreicher Verifikation bleibt jede Activation-/Receipt-/SHA-/Tree-Datei unverändert.
+3. Aktuellen State unverändert sichern – Outbox-/Uncertain-Daten nie verwerfen.
+4. Mit `rollback /` atomar einen fail-closed Rollback-Tombstone veröffentlichen und erst danach Activation, Pending-Smoke-Ergebnis, Smoke-, Arm- und Timer-Receipts, Arm-Marker sowie beide lokalen SHA-/Tree-Attestierungen entfernen; die Quarantäne und der Tombstone bleiben aktiv. Derselbe Ablauf ist nach jeder Aktivierungsstufe zulässig. Anschließend ausschließlich mit `install-bundle / <PREVIOUS_EXACT_SHA> <PREVIOUS_EXACT_TREE>` aus dem attestierten Release neu installieren; erst dieser Pfad entfernt den Tombstone und publiziert wieder das verifizierte Paar.
+5. Datenbank nur mit `rollback-state /` aus dem gehashten Migrations-Receipt zurückrollen. Ohne kompatibles Receipt Code vorwärts reparieren.
+6. `health`, Identity, Schema und read-only Reconciliation ausführen.
+7. neue No-Catch-up-Baseline und zwei Shadows; kein Catch-up.
 
 ## `SEND_UNCERTAIN`-Recovery
 

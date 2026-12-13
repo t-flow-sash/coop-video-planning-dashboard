@@ -135,9 +135,11 @@ fi
 rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
   "$root/etc/coop-vikunja-dialog/activation-smoke-receipt.json" \
   "$root/etc/coop-vikunja-dialog/activation-smoke.pending" \
+  "$root/etc/coop-vikunja-dialog/activation-smoke-result.pending" \
   "$root/etc/coop-vikunja-dialog/arm-receipt.json" \
   "$root/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
-  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
+  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id" \
+  "$root/etc/coop-vikunja-dialog/rollback-tombstone"
 failpoint before-quarantine
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"

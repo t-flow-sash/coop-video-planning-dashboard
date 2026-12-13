@@ -4,20 +4,68 @@ if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
   echo "usage: rollback <root>" >&2
   exit 2
 fi
-root=$1
-systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
+requested_root=$1
+root=$requested_root
+if [ "$requested_root" = "/" ] && [ -n "${DIALOG_ISOLATED_ROOT:-}" ]; then
+  root=$DIALOG_ISOLATED_ROOT
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test "$root" != "/" && test -n "$root"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+fi
+case "$root" in (/*) :;; (*) exit 2;; esac
+if [ "$root" = "/" ]; then
+  test -z "${DIALOG_SYSTEMCTL:-}"
+  systemctl_bin=/bin/systemctl
+else
+  systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
+fi
+base="$root/etc/coop-vikunja-dialog"
+rc=0
+"$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || rc=1
+"$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || rc=1
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-"$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
-"$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || true
-# A two-file SHA/tree update cannot be atomic. Remove both attestations and
-# require install-bundle to publish a verified pair for a selected release.
-rm -f -- "$root/etc/coop-vikunja-dialog/source-sha" \
-  "$root/etc/coop-vikunja-dialog/source-tree"
-rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
-  "$root/etc/coop-vikunja-dialog/activation-smoke-receipt.json" \
-  "$root/etc/coop-vikunja-dialog/activation-smoke.pending" \
-  "$root/etc/coop-vikunja-dialog/arm-receipt.json" \
-  "$root/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
-  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
-echo "rollback quarantined; reinstall required to publish an attested SHA/tree pair"
+if [ "$rc" -ne 0 ]; then
+  echo "rollback unit stop failed; quarantine retained" >&2
+  exit 1
+fi
+DIALOG_INSTALL_ROOT="$root" DIALOG_SYSTEMCTL="${DIALOG_SYSTEMCTL:-}" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+/usr/bin/python3 -I -B - "$base" <<'PY'
+import os,pathlib,stat,sys
+base=pathlib.Path(sys.argv[1]); tombstone=base/"rollback-tombstone"
+payload=b"rollback-invalidated-v1\n"
+directory=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
+try:
+    try:
+        fd=os.open("rollback-tombstone",os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,dir_fd=directory)
+    except FileNotFoundError:
+        temporary=f".rollback-tombstone.{os.getpid()}"
+        fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory)
+        try:
+            os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+        finally: os.close(fd)
+        os.rename(temporary,"rollback-tombstone",src_dir_fd=directory,dst_dir_fd=directory)
+        os.fsync(directory)
+        fd=os.open("rollback-tombstone",os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,dir_fd=directory)
+    try:
+        metadata=os.fstat(fd); actual=os.read(fd,len(payload)+1)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid!=0 or metadata.st_gid!=0 or metadata.st_nlink!=1 or stat.S_IMODE(metadata.st_mode)!=0o600 or actual!=payload:
+            raise PermissionError("rollback tombstone invalid")
+    finally: os.close(fd)
+    for name in (
+        "source-sha","source-tree","activation.json","activation.pending",
+        "activation-smoke-receipt.json","activation-smoke.pending",
+        "activation-smoke-result.pending","arm-receipt.json",
+        "timer-enable-receipt.json","armed","ceremony-id",
+    ):
+        try: os.unlink(name,dir_fd=directory)
+        except FileNotFoundError: pass
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
+DIALOG_INSTALL_ROOT="$root" DIALOG_SYSTEMCTL="${DIALOG_SYSTEMCTL:-}" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+echo "rollback quarantined and dormant; activation evidence invalidated atomically; reinstall required to publish an attested SHA/tree pair"

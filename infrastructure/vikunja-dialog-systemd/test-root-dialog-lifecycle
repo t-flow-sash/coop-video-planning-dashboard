@@ -92,22 +92,10 @@ staged="$root/var/lib/coop-vikunja-dialog/staged-lifecycle"
 rm -rf -- "$staged"
 mkdir -p "$staged/etc/coop-vikunja-dialog" "$staged/usr/local/libexec/coop-vikunja-dialog" \
   "$staged/var/lib/coop-vikunja-dialog" "$staged/systemctl-state"
-for helper in register-activation-generation activation-smoke arm enable-timer rollback; do
+for helper in register-activation-generation activation-smoke arm enable-timer rollback quarantine verify-quarantine; do
   cp "$root/usr/local/libexec/coop-vikunja-dialog/$helper" \
     "$staged/usr/local/libexec/coop-vikunja-dialog/$helper"
 done
-cat > "$staged/usr/local/libexec/coop-vikunja-dialog/quarantine" <<'SH'
-#!/bin/sh
-set -eu
-mkdir -p "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog"
-printf 'quarantined\n' > "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/restore-quarantine"
-chmod 0600 "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/restore-quarantine"
-SH
-cat > "$staged/usr/local/libexec/coop-vikunja-dialog/verify-quarantine" <<'SH'
-#!/bin/sh
-set -eu
-test -f "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/restore-quarantine"
-SH
 cat > "$staged/usr/local/libexec/coop-vikunja-dialog/run" <<'PY'
 #!/usr/bin/python3 -IB
 import hashlib,json,os,pathlib,sys
@@ -115,8 +103,13 @@ base=pathlib.Path(os.environ["DIALOG_INSTALL_ROOT"])/"etc/coop-vikunja-dialog"
 if sys.argv[1]=="activation-context":
  print(json.dumps({"outcome":"ok","ceremony_id":"ceremony-root-stage-0001","baseline_instance_key":"root-stage","baseline_generation":1,"state_digest":"c"*64,"binding_digest":"d"*64,"watermark_digest":"e"*64,"credential_fingerprint":"f"*64},sort_keys=True,separators=(",",":")))
 elif sys.argv[1]=="register-activation":
+ db=pathlib.Path(os.environ["DIALOG_STATE_DB"]); accepted=db.with_suffix(".generation")
+ if accepted.exists(): assert accepted.read_text()==(base/"activation.pending").read_text()
+ else: accepted.write_text((base/"activation.pending").read_text())
+ calls=db.with_suffix(".register-calls"); calls.write_text(str(int(calls.read_text())+1) if calls.exists() else "1")
  raise SystemExit(0)
 elif sys.argv[1]=="activation-smoke":
+ count=base/"smoke-executions"; count.write_text(str(int(count.read_text())+1) if count.exists() else "1")
  activation=json.loads((base/"activation.json").read_text())
  raw=(base/"activation.json").read_bytes()
  value={"schema":1,"outcome":"ok","command":"activation-smoke","ceremony_id":activation["ceremony_id"],"generation":activation["generation"],"source_sha":activation["source_sha"],"source_tree":activation["source_tree"],"activation_sha256":hashlib.sha256(raw).hexdigest()}
@@ -128,12 +121,28 @@ cat > "$staged/fake-systemctl" <<'SH'
 #!/bin/sh
 set -eu
 state=${DIALOG_SYSTEMCTL_STATE:?}
+printf '%s\n' "$*" >> "$state/operations"
 case "$1" in
- enable) printf enabled > "$state/enabled"; printf active > "$state/active";;
+ enable)
+  printf enabled > "$state/enabled"; printf active > "$state/active"
+  if [ -e "$state/fail-enable-once" ]; then rm -f "$state/fail-enable-once"; exit 1; fi
+  ;;
  disable) printf disabled > "$state/enabled"; printf inactive > "$state/active";;
- stop) printf inactive > "$state/service";;
+ stop)
+  if [ -e "$state/fail-stop-once" ]; then rm -f "$state/fail-stop-once"; exit 1; fi
+  printf inactive > "$state/service"
+  ;;
  is-enabled) cat "$state/enabled" 2>/dev/null || printf disabled;;
  is-active) case "$2" in (*timer) cat "$state/active" 2>/dev/null || printf inactive;; (*) cat "$state/service" 2>/dev/null || printf inactive;; esac;;
+ show)
+  unit=$2
+  case "$unit" in
+   *timer) active=$(cat "$state/active"); enabled=$(cat "$state/enabled"); fragment=/etc/systemd/system/coop-vikunja-dialog.timer;;
+   *) active=$(cat "$state/service"); enabled=static; fragment=/etc/systemd/system/coop-vikunja-dialog.service;;
+  esac
+  sub=dead; test "$active" = inactive || sub=running
+  printf 'LoadState=loaded\nActiveState=%s\nSubState=%s\nFragmentPath=%s\nUnitFileState=%s\nTransient=no\n' "$active" "$sub" "$fragment" "$enabled"
+  ;;
  *) exit 2;;
 esac
 SH
@@ -141,6 +150,9 @@ chmod 0555 "$staged/usr/local/libexec/coop-vikunja-dialog/"* "$staged/fake-syste
 printf disabled > "$staged/systemctl-state/enabled"
 printf inactive > "$staged/systemctl-state/active"
 printf inactive > "$staged/systemctl-state/service"
+: > "$staged/systemctl-state/operations"
+printf 'staged-helper-failpoints-v1\n' > "$staged/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+chmod 0600 "$staged/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
 hermetic_python - "$staged" "$sha" "$tree" <<'PY'
 import hashlib,json,pathlib,sys
 root=pathlib.Path(sys.argv[1]); sha=sys.argv[2]; tree=sys.argv[3]; base=root/"etc/coop-vikunja-dialog"; ceremony="ceremony-root-stage-0001"
@@ -159,19 +171,54 @@ for number,stage in enumerate(("register-activation-generation","arm","enable-ti
  text=f"Approve {stage} in isolated root lifecycle"
  put(f"{stage}.approval.json",{"schema":1,"stage":stage,"platform":"discord","message_id":f"131234567890123456{number}","text":text,"text_sha256":hashlib.sha256(text.encode()).hexdigest()})
 PY
+if run_root env DIALOG_STAGED_TEST_FAIL_AT=register-after-db-accept DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/register-activation-generation" "$staged" "$sha" "$tree" 1 "$staged/etc/coop-vikunja-dialog/register-activation-generation.approval.json" >/dev/null; then exit 1; else test "$?" -eq 86; fi
+test -f "$staged/etc/coop-vikunja-dialog/activation.pending"
+test ! -e "$staged/etc/coop-vikunja-dialog/activation.json"
 run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/register-activation-generation" "$staged" "$sha" "$tree" 1 "$staged/etc/coop-vikunja-dialog/register-activation-generation.approval.json" >/dev/null
+test "$(cat "$staged/var/lib/coop-vikunja-dialog/bridge.register-calls")" = 2
+activation_before=$(sha256sum "$staged/etc/coop-vikunja-dialog/activation.json")
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/register-activation-generation" "$staged" "$sha" "$tree" 1 "$staged/etc/coop-vikunja-dialog/register-activation-generation.approval.json" >/dev/null
+test "$activation_before" = "$(sha256sum "$staged/etc/coop-vikunja-dialog/activation.json")"
+test "$(cat "$staged/var/lib/coop-vikunja-dialog/bridge.register-calls")" = 3
+if run_root env DIALOG_STAGED_TEST_FAIL_AT=smoke-after-execution DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/activation-smoke" "$staged" >/dev/null; then exit 1; else test "$?" -eq 86; fi
+test -f "$staged/etc/coop-vikunja-dialog/activation-smoke.pending"
+test -f "$staged/etc/coop-vikunja-dialog/activation-smoke-result.pending"
+test ! -e "$staged/etc/coop-vikunja-dialog/activation-smoke-receipt.json"
 run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/activation-smoke" "$staged" >/dev/null
+test "$(cat "$staged/etc/coop-vikunja-dialog/smoke-executions")" = 1
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
 test ! -e "$staged/etc/coop-vikunja-dialog/armed"
+if run_root env DIALOG_STAGED_TEST_FAIL_AT=arm-after-receipt DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null; then exit 1; else test "$?" -eq 86; fi
+test -f "$staged/etc/coop-vikunja-dialog/arm-receipt.json"
+test ! -e "$staged/etc/coop-vikunja-dialog/armed"
+test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
 run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null
 test -f "$staged/etc/coop-vikunja-dialog/armed"
 test ! -e "$staged/etc/coop-vikunja-dialog/restore-quarantine"
 test "$(cat "$staged/systemctl-state/enabled")" = disabled
+if run_root env DIALOG_STAGED_TEST_FAIL_AT=timer-after-receipt DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null; then exit 1; else test "$?" -eq 86; fi
+test -f "$staged/etc/coop-vikunja-dialog/timer-enable-receipt.json"
+test "$(cat "$staged/systemctl-state/enabled")" = disabled
+test "$(cat "$staged/systemctl-state/active")" = inactive
+: > "$staged/systemctl-state/fail-enable-once"
+if run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null; then exit 1; fi
+test "$(cat "$staged/systemctl-state/enabled")" = disabled
+test "$(cat "$staged/systemctl-state/active")" = inactive
 run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null
+enable_count=$(grep -c '^enable --now coop-vikunja-dialog.timer$' "$staged/systemctl-state/operations")
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null
+test "$(grep -c '^enable --now coop-vikunja-dialog.timer$' "$staged/systemctl-state/operations")" = "$enable_count"
 test "$(cat "$staged/systemctl-state/enabled")" = enabled
 test "$(cat "$staged/systemctl-state/active")" = active
 run_root env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
@@ -181,11 +228,39 @@ import json,pathlib,sys
 value=json.loads(pathlib.Path(sys.argv[1]).read_text())
 for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"): assert value[key]==0
 PY
-run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
-  "$staged/usr/local/libexec/coop-vikunja-dialog/rollback" "$staged" >/dev/null
+control_before=$(sha256sum "$staged/etc/coop-vikunja-dialog/source-sha" "$staged/etc/coop-vikunja-dialog/source-tree" \
+  "$staged/etc/coop-vikunja-dialog/activation.json" "$staged/etc/coop-vikunja-dialog/activation-smoke-receipt.json" \
+  "$staged/etc/coop-vikunja-dialog/arm-receipt.json" "$staged/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
+  "$staged/etc/coop-vikunja-dialog/ceremony-id")
+: > "$staged/systemctl-state/fail-stop-once"
+if run_root env DIALOG_ISOLATED_ROOT="$staged" DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/rollback" / >/dev/null 2>&1; then exit 1; fi
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test ! -e "$staged/etc/coop-vikunja-dialog/armed"
+test ! -e "$staged/etc/coop-vikunja-dialog/rollback-tombstone"
 test "$(cat "$staged/systemctl-state/enabled")" = disabled
 test "$(cat "$staged/systemctl-state/active")" = inactive
-for artifact in activation.json activation-smoke-receipt.json arm-receipt.json timer-enable-receipt.json armed source-sha source-tree; do test ! -e "$staged/etc/coop-vikunja-dialog/$artifact"; done
+test "$control_before" = "$(sha256sum "$staged/etc/coop-vikunja-dialog/source-sha" "$staged/etc/coop-vikunja-dialog/source-tree" \
+  "$staged/etc/coop-vikunja-dialog/activation.json" "$staged/etc/coop-vikunja-dialog/activation-smoke-receipt.json" \
+  "$staged/etc/coop-vikunja-dialog/arm-receipt.json" "$staged/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
+  "$staged/etc/coop-vikunja-dialog/ceremony-id")"
+printf 'armed\n' > "$staged/etc/coop-vikunja-dialog/armed"
+chmod 0600 "$staged/etc/coop-vikunja-dialog/armed"
+rm -f -- "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+printf enabled > "$staged/systemctl-state/enabled"
+printf active > "$staged/systemctl-state/active"
+rollback_log_start=$(wc -l < "$staged/systemctl-state/operations")
+rollback_output=$(run_root env DIALOG_ISOLATED_ROOT="$staged" DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/rollback" /)
+printf '%s\n' "$rollback_output" | grep -q 'dialog quarantine verified unit_pair=installed_dormant'
+tail -n "+$((rollback_log_start + 1))" "$staged/systemctl-state/operations" > "$staged/systemctl-state/rollback-operations"
+test "$(sed -n '1p' "$staged/systemctl-state/rollback-operations")" = 'disable --now coop-vikunja-dialog.timer'
+test "$(sed -n '2p' "$staged/systemctl-state/rollback-operations")" = 'stop coop-vikunja-dialog.service'
+test "$(sed -n '3p' "$staged/systemctl-state/rollback-operations" | cut -d' ' -f1-3)" = 'show coop-vikunja-dialog.timer --property=LoadState,ActiveState,SubState,FragmentPath,UnitFileState,Transient'
+test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test -f "$staged/etc/coop-vikunja-dialog/rollback-tombstone"
+test "$(cat "$staged/systemctl-state/enabled")" = disabled
+test "$(cat "$staged/systemctl-state/active")" = inactive
+for artifact in activation.json activation.pending activation-smoke-receipt.json activation-smoke.pending activation-smoke-result.pending arm-receipt.json timer-enable-receipt.json armed source-sha source-tree ceremony-id; do test ! -e "$staged/etc/coop-vikunja-dialog/$artifact"; done
 verify_bundle
 printf '%s\n' DIALOG_STAGED_LIFECYCLE_REGISTER_SMOKE_ARM_TIMER_ROLLBACK_DORMANT_PASS

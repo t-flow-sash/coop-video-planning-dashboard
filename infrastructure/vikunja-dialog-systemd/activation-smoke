@@ -4,6 +4,23 @@ unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 base="$root/etc/coop-vikunja-dialog"
+test ! -e "$base/rollback-tombstone"
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|smoke-after-execution) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 test ! -e "$base/armed"
 test ! -e "$base/arm-receipt.json"
@@ -18,12 +35,17 @@ if receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or r
 zero=("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
 if any(receipt.get(key)!=0 or isinstance(receipt.get(key),bool) for key in zero): raise SystemExit("smoke replay mismatch")
 PY
-  rm -f -- "$base/activation-smoke.pending"
+  rm -f -- "$base/activation-smoke.pending" "$base/activation-smoke-result.pending"
   echo "activation smoke already passed exactly once; zero-write receipt unchanged"
   exit 0
 fi
-test ! -e "$base/activation-smoke.pending"
-/usr/bin/python3 -I -B - "$base" <<'PY'
+if [ -e "$base/activation-smoke.pending" ] && [ ! -e "$base/activation-smoke-result.pending" ]; then
+  echo "activation smoke execution uncertain; rollback and register a new generation" >&2
+  exit 1
+fi
+if [ ! -e "$base/activation-smoke.pending" ]; then
+  test ! -e "$base/activation-smoke-result.pending"
+  /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
 base=pathlib.Path(sys.argv[1]); pending=base/"activation-smoke.pending"
 fd=os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -31,11 +53,27 @@ try: os.write(fd,b"pending\n"); os.fsync(fd)
 finally: os.close(fd)
 d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
 PY
-output=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
-  "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-smoke)
-/usr/bin/python3 -I -B - "$base" "$output" <<'PY'
-import hashlib,json,os,pathlib,re,sys
-base=pathlib.Path(sys.argv[1]); result=json.loads(sys.argv[2])
+  output=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
+    "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-smoke)
+  /usr/bin/python3 -I -B - "$base" "$output" <<'PY'
+import os,pathlib,sys
+base=pathlib.Path(sys.argv[1]); payload=(sys.argv[2]+"\n").encode()
+if not 1 <= len(payload) <= 1048576: raise SystemExit("smoke result size invalid")
+target=base/"activation-smoke-result.pending"
+fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+fi
+failpoint smoke-after-execution
+/usr/bin/python3 -I -B - "$base" <<'PY'
+import hashlib,json,os,pathlib,re,stat,sys
+base=pathlib.Path(sys.argv[1]); pending=base/"activation-smoke-result.pending"
+if pending.is_symlink(): raise SystemExit("smoke result metadata invalid")
+metadata=pending.stat()
+if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid!=0 or metadata.st_gid!=0 or metadata.st_nlink!=1 or stat.S_IMODE(metadata.st_mode)!=0o600 or not 1<=metadata.st_size<=1048576: raise SystemExit("smoke result metadata invalid")
+result=json.loads(pending.read_bytes())
 required={"schema","outcome","command","ceremony_id","generation","source_sha","source_tree","activation_sha256","outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"}
 if not isinstance(result,dict) or set(result)!=required or result["schema"]!=1 or result["outcome"]!="ok" or result["command"]!="activation-smoke":
     raise SystemExit("smoke result invalid")
@@ -59,7 +97,7 @@ finally: os.close(fd)
 os.replace(tmp,target)
 d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
 PY
-rm -f -- "$base/activation-smoke.pending"
+rm -f -- "$base/activation-smoke.pending" "$base/activation-smoke-result.pending"
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,sys
 fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)

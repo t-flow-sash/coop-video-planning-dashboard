@@ -7,6 +7,7 @@ command=${1:-health}
 prefix=${DIALOG_INSTALL_ROOT:-}
 case "$prefix" in (/) prefix=;; esac
 base="$prefix/etc/coop-vikunja-dialog"
+test ! -e "$base/rollback-tombstone" || { echo "rollback tombstone present; exact reinstall required" >&2; exit 1; }
 sha_file="$base/source-sha"
 test -f "$sha_file" && test ! -L "$sha_file" || { echo "source-sha not found" >&2; exit 1; }
 sha=$(tr -d '[:space:]' < "$sha_file")

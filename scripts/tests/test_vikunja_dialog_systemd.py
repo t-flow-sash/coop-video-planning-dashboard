@@ -76,8 +76,64 @@ def test_install_requires_exact_sha_tree_and_rollback_requires_reinstall_only() 
     assert "usage: rollback <root>" in rollback
     assert "previous=" not in rollback
     assert "previous_tree=" not in rollback
-    assert '"$root/etc/coop-vikunja-dialog/source-tree"' in rollback
+    assert '"source-sha","source-tree"' in rollback
+    assert "rollback-tombstone" in rollback
     assert "reinstall required" in rollback
+
+
+def test_rollback_stops_units_before_real_quarantine_verification() -> None:
+    rollback = (BASE / "rollback").read_text()
+    disable = rollback.index("disable --now coop-vikunja-dialog.timer")
+    stop = rollback.index("stop coop-vikunja-dialog.service")
+    quarantine = rollback.index('quarantine" set')
+    verify = rollback.index('verify-quarantine"')
+    invalidate = rollback.index("rollback-tombstone")
+    assert disable < stop < quarantine < verify < invalidate
+    assert (
+        "disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true"
+        not in rollback
+    )
+    assert "stop coop-vikunja-dialog.service >/dev/null 2>&1 || true" not in rollback
+
+
+def test_staged_helpers_expose_only_isolated_failpoints() -> None:
+    expected = {
+        "register-activation-generation": "register-after-db-accept",
+        "activation-smoke": "smoke-after-execution",
+        "arm": "arm-after-receipt",
+        "enable-timer": "timer-after-receipt",
+    }
+    for helper, failpoint in expected.items():
+        source = (BASE / helper).read_text()
+        assert ".staged-helper-failpoints-v1" in source
+        assert failpoint in source
+        assert 'test "$root" != "/"' in source
+
+
+@pytest.mark.parametrize(
+    ("helper", "failpoint", "arguments"),
+    (
+        ("register-activation-generation", "register-after-db-accept", ("x",) * 5),
+        ("activation-smoke", "smoke-after-execution", ("x",)),
+        ("arm", "arm-after-receipt", ("x", "x")),
+        ("enable-timer", "timer-after-receipt", ("x", "x")),
+    ),
+)
+def test_staged_failpoints_are_rejected_for_production_root(
+    helper: str, failpoint: str, arguments: tuple[str, ...]
+) -> None:
+    completed = subprocess.run(
+        [BASE / helper, *arguments],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "DIALOG_INSTALL_ROOT": "/",
+            "DIALOG_STAGED_TEST_FAIL_AT": failpoint,
+        },
+    )
+    assert completed.returncode != 0
 
 
 def test_registration_publishes_only_after_database_acceptance() -> None:
@@ -324,8 +380,40 @@ def test_smoke_and_arm_are_crash_recoverable() -> None:
     assert smoke.index("activation-smoke.pending") < smoke.index(
         'run" activation-smoke'
     )
-    assert 'if [ ! -e "$base/armed" ]' in arm
+    assert 'marker=base/"armed"' in arm
+    assert "arm-after-receipt" in arm
     assert 'rm -f -- "$base/restore-quarantine"' in arm
+
+
+def test_smoke_pending_without_durable_result_requires_new_generation(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    (helpers / "activation-smoke").write_bytes((BASE / "activation-smoke").read_bytes())
+    (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
+    for helper in (helpers / "activation-smoke", helpers / "verify-quarantine"):
+        helper.chmod(0o555)
+    (base / "restore-quarantine").write_text("quarantined\n")
+    (base / "activation-smoke.pending").write_text("pending\n")
+    for artifact in (base / "restore-quarantine", base / "activation-smoke.pending"):
+        artifact.chmod(0o600)
+    completed = subprocess.run(
+        [helpers / "activation-smoke", root],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode != 0
+    assert (
+        completed.stderr
+        == "activation smoke execution uncertain; rollback and register a new generation\n"
+    )
+    assert (base / "activation-smoke.pending").read_text() == "pending\n"
+    assert not (base / "activation-smoke-receipt.json").exists()
 
 
 def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:

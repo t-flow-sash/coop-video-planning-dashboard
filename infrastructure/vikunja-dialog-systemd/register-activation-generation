@@ -7,12 +7,29 @@ sha=${2:-}
 tree=${3:-}
 generation=${4:-}
 approval_file=${5:-}
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|register-after-db-accept) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
 case "$sha" in (*[!0-9a-f]*|'') exit 2;; esac
 test ${#sha} -eq 40
 case "$tree" in (*[!0-9a-f]*|'') exit 2;; esac
 test ${#tree} -eq 40
 case "$generation" in (*[!0-9]*|'0'|'') exit 2;; esac
 base="$root/etc/coop-vikunja-dialog"
+test ! -e "$base/rollback-tombstone"
 test "$(tr -d '[:space:]' < "$base/source-sha")" = "$sha"
 test -f "$base/source-tree" && test ! -L "$base/source-tree"
 test "$(tr -d '[:space:]' < "$base/source-tree")" = "$tree"
@@ -169,6 +186,7 @@ if ! DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dia
   rm -f "$base/activation.pending"
   exit 1
 fi
+failpoint register-after-db-accept
 mv -T -- "$base/activation.pending" "$base/activation.json"
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,sys

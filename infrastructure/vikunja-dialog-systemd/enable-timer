@@ -6,6 +6,43 @@ root=${DIALOG_INSTALL_ROOT:-${1:-}}
 approval_file=${2:-}
 systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
 base="$root/etc/coop-vikunja-dialog"
+test ! -e "$base/rollback-tombstone"
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|timer-after-receipt) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
+ensure_timer() {
+  enabled=$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)
+  active=$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null || true)
+  service=$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)
+  if [ "$enabled:$active:$service" = "enabled:active:inactive" ]; then return 0; fi
+  if [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
+    "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
+    return 1
+  fi
+  if ! "$systemctl_bin" enable --now coop-vikunja-dialog.timer; then
+    "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
+    test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)" = disabled
+    test "$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null || true)" = inactive
+    test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+    return 1
+  fi
+  test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
+  test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
+  test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+}
 test -n "$approval_file"
 if [ -f "$base/timer-enable-receipt.json" ]; then
   test ! -L "$base/timer-enable-receipt.json" && test ! -L "$approval_file"
@@ -16,10 +53,7 @@ import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); receipt=json.loads((base/"timer-enable-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); arm=(base/"arm-receipt.json").read_bytes()
 if supplied!=(json.dumps(receipt.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
 PY
-  "$systemctl_bin" enable --now coop-vikunja-dialog.timer
-  test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
-  test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
-  test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+  ensure_timer
   echo "timer already enabled with identical approval; no replay"
   exit 0
 fi
@@ -62,21 +96,11 @@ finally: os.close(fd)
 print(tmp)
 PY
 )
-cleanup() {
-  rc=$?
-  if [ "$rc" -ne 0 ]; then "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true; fi
-  rm -f -- "$tmp_receipt"
-  exit "$rc"
-}
-trap cleanup EXIT HUP INT TERM
 mv -T -- "$tmp_receipt" "$base/timer-enable-receipt.json"
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
 fd=os.open(pathlib.Path(sys.argv[1]),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
 PY
-"$systemctl_bin" enable --now coop-vikunja-dialog.timer
-test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
-test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
-test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
-trap - EXIT HUP INT TERM
+failpoint timer-after-receipt
+ensure_timer
 echo "timer enabled and active; no catch-up; service remains inactive"

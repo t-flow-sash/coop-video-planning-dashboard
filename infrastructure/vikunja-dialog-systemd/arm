@@ -5,6 +5,23 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 approval_file=${2:-}
 base="$root/etc/coop-vikunja-dialog"
+test ! -e "$base/rollback-tombstone"
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|arm-after-receipt|arm-after-marker) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
 test -n "$approval_file"
 if [ -f "$base/arm-receipt.json" ]; then
   test ! -L "$base/arm-receipt.json" && test ! -L "$approval_file"
@@ -15,9 +32,15 @@ import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); arm=json.loads((base/"arm-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); smoke=(base/"activation-smoke-receipt.json").read_bytes()
 if supplied!=(json.dumps(arm.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or arm.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke).hexdigest(): raise SystemExit("arm replay mismatch")
 PY
-  if [ ! -e "$base/armed" ]; then
-    (umask 077; printf 'armed\n' > "$base/armed")
-  fi
+  /usr/bin/python3 -I -B - "$base" <<'PY'
+import os,pathlib,sys
+base=pathlib.Path(sys.argv[1]); marker=base/"armed"
+if not marker.exists():
+ fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+ try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
+ finally: os.close(fd)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
   test ! -L "$base/armed"
   test "$(stat -c '%u:%g:%a:%h' "$base/armed")" = "0:0:600:1"
   test "$(cat "$base/armed")" = armed
@@ -68,11 +91,19 @@ fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
 try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
 finally: os.close(fd)
 os.replace(tmp,target)
-marker=base/"armed"; fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
-finally: os.close(fd)
 d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
 PY
+failpoint arm-after-receipt
+/usr/bin/python3 -I -B - "$base" <<'PY'
+import os,pathlib,sys
+base=pathlib.Path(sys.argv[1]); marker=base/"armed"
+if not marker.exists():
+ fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+ try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
+ finally: os.close(fd)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+failpoint arm-after-marker
 rm -f -- "$base/restore-quarantine"
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
