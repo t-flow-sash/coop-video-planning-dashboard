@@ -49,6 +49,7 @@ def test_binding_inventory_requires_exact_schema(tmp_path) -> None:
         ),
         encoding="utf-8",
     )
+    path.chmod(0o600)
 
     assert BindingStore(tmp_path / "state.db").import_json(path) == 1
 

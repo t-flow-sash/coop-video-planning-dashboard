@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,29 @@ from typing import Any
 RUNTIME_PREFIX = "runtime/apps/api/app/"
 RENAME_EXCHANGE = 2
 AT_FDCWD = -100
+
+
+def require_lifecycle_lock() -> None:
+    lock_root = os.environ.get("DIALOG_LIFECYCLE_LOCK_ROOT", "")
+    if os.environ.get("DIALOG_LIFECYCLE_LOCK_FD") != "198" or not lock_root.startswith("/"):
+        raise ValueError("lifecycle_lock_required")
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(Path(__file__).with_name("lifecycle-lock")),
+            "assert",
+            lock_root,
+        ],
+        check=True,
+        pass_fds=(198,),
+        env={
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        },
+    )
 
 
 def failpoint(name: str) -> None:
@@ -327,6 +351,8 @@ def main() -> int:
         if len(sys.argv) < 3:
             raise ValueError("usage_invalid")
         command = sys.argv[1]
+        if command in {"stage", "publish", "rollback-publish", "remove-staging"}:
+            require_lifecycle_lock()
         if command == "stage" and len(sys.argv) == 4:
             stage(Path(sys.argv[2]), Path(sys.argv[3]))
         elif command == "validate-existing" and len(sys.argv) == 3:

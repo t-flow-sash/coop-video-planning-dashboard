@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -41,6 +42,7 @@ RECEIPT_NAMES = (
     "review-b-pass.json",
     "health-receipt.json",
 )
+_SECURE_READ_RACE_HOOK: Callable[[Path, str], None] | None = None
 SHADOW_RECEIPT_KEYS = {
     "schema",
     "outcome",
@@ -180,11 +182,27 @@ def _shadow_context(database: Path, activation: dict[str, Any]) -> dict[str, obj
 
 
 def _secure_bytes(
-    path: Path, *, expected_uid: int = 0, expected_gid: int = 0, expected_mode: int = 0o600
+    path: Path,
+    *,
+    expected_uid: int = 0,
+    expected_gid: int = 0,
+    expected_mode: int = 0o600,
+    maximum: int = 1_048_576,
 ) -> bytes:
+    directory_fd = -1
+    descriptor = -1
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        directory_fd = os.open(
+            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=directory_fd,
+        )
     except OSError as error:
+        if directory_fd >= 0:
+            os.close(directory_fd)
         raise ValueError("activation_invalid") from error
     try:
         before = os.fstat(descriptor)
@@ -194,23 +212,44 @@ def _secure_bytes(
             or before.st_gid != expected_gid
             or before.st_nlink != 1
             or stat.S_IMODE(before.st_mode) != expected_mode
-            or not 1 <= before.st_size <= 1_048_576
+            or not 1 <= before.st_size <= maximum
         ):
             raise ValueError("activation_invalid")
         payload = b""
         while chunk := os.read(descriptor, 65536):
             payload += chunk
+        if _SECURE_READ_RACE_HOOK is not None:
+            _SECURE_READ_RACE_HOOK(path, "after-read")
         after = os.fstat(descriptor)
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
+        try:
+            current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        except OSError as error:
+            raise ValueError("activation_changed_during_read") from error
+
+        def identity(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+            return (
+                value.st_dev,
+                value.st_ino,
+                value.st_mode,
+                value.st_uid,
+                value.st_gid,
+                value.st_nlink,
+            )
+
+        if (
+            identity(before) != identity(after)
+            or identity(after) != identity(current)
+            or (
+                before.st_size,
+                before.st_mtime_ns,
+            )
+            != (after.st_size, after.st_mtime_ns)
         ):
             raise ValueError("activation_changed_during_read")
         return payload
     finally:
         os.close(descriptor)
+        os.close(directory_fd)
 
 
 def validate_stage_approval(
@@ -353,12 +392,28 @@ def receipt_bundle_digest(
                 payload = b""
                 while chunk := os.read(descriptor, 65536):
                     payload += chunk
+                if _SECURE_READ_RACE_HOOK is not None:
+                    _SECURE_READ_RACE_HOOK(directory / name, "after-read")
                 after = os.fstat(descriptor)
-                if (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != (
-                    after.st_dev,
-                    after.st_ino,
-                    after.st_size,
-                    after.st_mtime_ns,
+                try:
+                    current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError as error:
+                    raise ValueError("receipt_bundle_changed") from error
+
+                def identity(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+                    return (
+                        value.st_dev,
+                        value.st_ino,
+                        value.st_mode,
+                        value.st_uid,
+                        value.st_gid,
+                        value.st_nlink,
+                    )
+
+                if (
+                    identity(item) != identity(after)
+                    or identity(after) != identity(current)
+                    or (item.st_size, item.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
                 ):
                     raise ValueError("receipt_bundle_changed")
                 hashes[name] = _sha256(payload)
@@ -380,13 +435,41 @@ def receipt_bundle_digest(
         os.close(directory_fd)
 
 
-def binding_digest(path: Path) -> str:
+def load_binding_inventory(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_gid: int | None = None,
+    expected_mode: int | None = None,
+) -> list[Any]:
+    """Read the immutable binding evidence through its current directory entry."""
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    gid = os.getegid() if expected_gid is None else expected_gid
+    if expected_mode is None:
+        try:
+            mode = int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8)
+        except ValueError as error:
+            raise ValueError("binding_inventory_invalid") from error
+    else:
+        mode = expected_mode
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        payload = json.loads(
+            _secure_bytes(
+                path,
+                expected_uid=uid,
+                expected_gid=gid,
+                expected_mode=mode,
+            )
+        )
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("binding_inventory_invalid") from error
     if not isinstance(payload, list):
         raise ValueError("binding_inventory_invalid")
+    return payload
+
+
+def binding_digest(path: Path) -> str:
+    payload = load_binding_inventory(path)
     return _sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
 
@@ -424,33 +507,15 @@ def _gmail_credential_identity(values: dict[str, str]) -> str:
     if expected_mode not in {0o400, 0o600} or not raw_path:
         raise ValueError("credential_fingerprint_invalid")
     try:
-        descriptor = os.open(raw_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError as error:
+        payload = _secure_bytes(
+            Path(raw_path),
+            expected_uid=os.geteuid(),
+            expected_gid=os.getegid(),
+            expected_mode=expected_mode,
+            maximum=131_072,
+        )
+    except ValueError as error:
         raise ValueError("credential_fingerprint_invalid") from error
-    try:
-        before = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_uid != os.geteuid()
-            or before.st_gid != os.getegid()
-            or before.st_nlink != 1
-            or stat.S_IMODE(before.st_mode) != expected_mode
-            or not 1 <= before.st_size <= 131_072
-        ):
-            raise ValueError("credential_fingerprint_invalid")
-        payload = b""
-        while chunk := os.read(descriptor, 65536):
-            payload += chunk
-        after = os.fstat(descriptor)
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-        ):
-            raise ValueError("credential_fingerprint_invalid")
-    finally:
-        os.close(descriptor)
     try:
         loaded = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:

@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pwd
+import re
 import sqlite3
 import stat
 import subprocess
@@ -26,7 +27,11 @@ BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 def _helper_capabilities() -> dict[str, dict[str, object]]:
     value = json.loads((BASE / "helper-capabilities.json").read_text())
-    assert value["schema"] == 1
+    assert value["schema"] == 2
+    assert (
+        value["claim"]
+        == "source-derived mutation primitive coverage; not behavioral completeness"
+    )
     return value["helpers"]
 
 
@@ -46,10 +51,30 @@ def _discovered_mutator_capabilities(source: str) -> set[str]:
         if f'"$evidence" {action} ' in source:
             capabilities.add(f"evidence:{action}")
     scans = {
+        "filesystem:create": ("O_CREAT", "os.mkdir(", ".mkdir(", "install -d "),
         "filesystem:replace": ("os.replace(", "os.rename(", "renameat2(", "mv -"),
-        "filesystem:remove": ("os.unlink(", "rm -", "unlink()"),
+        "filesystem:remove": (
+            "os.unlink(",
+            "shutil.rmtree(",
+            "rm -",
+            "rmdir ",
+            "unlink()",
+        ),
+        "filesystem:metadata": (
+            "os.chmod(",
+            ".chmod(",
+            "os.fchmod(",
+            "os.chown(",
+            "os.fchown(",
+            "chmod ",
+            "chown ",
+            "install -m ",
+            "install -d ",
+        ),
         "sqlite:write": (
             "sqlite3.connect(temporary",
+            "sqlite3.connect(sys.argv[2])",
+            "sqlite3.connect(target",
             'run" migrate',
             'coop-vikunja-dialog/run" register-activation',
         ),
@@ -58,6 +83,16 @@ def _discovered_mutator_capabilities(source: str) -> set[str]:
     for capability, patterns in scans.items():
         if any(pattern in source for pattern in patterns):
             capabilities.add(capability)
+    redirections = (
+        line
+        for line in source.splitlines()
+        if ">" in line and "/dev/null" not in line and ">&2" not in line
+    )
+    if any(
+        re.search(r"(?:^|[^0-9])>{1,2}\s*\"?\$|exec\s+[0-9]+>", line)
+        for line in redirections
+    ):
+        capabilities.add("shell:redirection")
     return capabilities
 
 
@@ -68,21 +103,33 @@ def test_helper_capabilities_are_complete_and_every_mutator_holds_global_lock() 
         for line in (BASE / "expected-release.sha256").read_text().splitlines()
         if "usr/local/libexec/coop-vikunja-dialog/" in line
     }
-    assert set(capabilities) == installed
+    bundle_control_plane = {"install-bundle", "release-tree", "gate"}
+    assert set(capabilities) == installed | bundle_control_plane
     for name, declaration in sorted(capabilities.items()):
-        source = (BASE / name).read_text()
+        source_name = "root-dialog-probe-gate" if name == "gate" else name
+        source = (BASE / source_name).read_text()
         discovered = _discovered_mutator_capabilities(source)
         assert set(declaration["mutates"]) == discovered, name
+        lock_policy = declaration["lock"]
         if discovered:
-            if declaration["lock"] == "acquire-assert":
+            if lock_policy == "acquire-assert":
                 assert "lifecycle-lock" in source, name
                 assert " acquire " in source and " assert " in source, name
-            elif declaration["lock"] == "assert":
+            elif lock_policy == "assert":
                 assert "require_mutation_lock" in source, name
+            elif lock_policy == "inherited":
+                assert "DIALOG_LIFECYCLE_LOCK_FD" in source, name
+            elif lock_policy == "bootstrap-exception":
+                assert declaration["scope"] in {
+                    "lifecycle-lock-bootstrap",
+                    "runtime-control-plane-bootstrap",
+                    "root-probe-control-plane",
+                }
+                assert declaration["exception"]
             else:
                 pytest.fail(f"{name}: mutator has no lock capability")
         else:
-            assert declaration["lock"] == "none", name
+            assert lock_policy == "none", name
 
 
 def test_mutating_shell_helpers_separate_prefix_from_canonical_lock_root() -> None:

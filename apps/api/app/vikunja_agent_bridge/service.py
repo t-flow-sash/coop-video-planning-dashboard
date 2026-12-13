@@ -458,7 +458,9 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
     if len(mute) != 1:
         raise ValueError("mute_label_identity_mismatch")
     bindings_path = Path(os.environ["DIALOG_BINDINGS_PATH"])
-    inventory = json.loads(bindings_path.read_text(encoding="utf-8"))
+    from app.vikunja_agent_bridge.safety import load_binding_inventory
+
+    inventory = load_binding_inventory(bindings_path)
     if not isinstance(inventory, list) or not inventory:
         raise ValueError("binding_inventory_invalid")
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:

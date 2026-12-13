@@ -9,7 +9,7 @@ Activation und Runtime verwenden denselben versionierten kanonischen Fingerprint
 Root-owned Exact-SHA-Evidence:
 
 - `expected-release.sha256`: alle installierten statischen Bundle-Bytes;
-- `helper-capabilities.json`: vollständige maschinenlesbare Deklaration der Mutations- und Lock-Fähigkeit jedes installierten Helpers; CI gleicht sie gegen Bundle-Inventar sowie Shell-/Python-Mutationsscans ab;
+- `helper-capabilities.json`: maschinenlesbares, durch Source-Scans abgeglichenes Inventar der Lifecycle-State-, Installer-, Release-Tree- und Root-Probe-Mutationsprimitive samt Lock-Klasse und Scope. Es ist ausdrücklich kein Beweis semantischer oder verhaltensbezogener Vollständigkeit; CI scannt zusätzlich `O_CREAT`, Python-/Shell-Erzeugung und -Austausch, Shell-Redirection, `install`/`chmod`/`chown`, SQLite-Writes und systemd-Mutationen;
 - `private-bundle.json`: kanonisches vollständiges Source-Inventar mit Repository-Quellpfad, Root-Owner/-Gruppe, Modus und SHA-256 pro Runtime-, Release- und Doku-Artefakt;
 - `expected-root-dialog-probe.sha256`: kanonische Installationsziele und Hashes aller Einträge aus `private-bundle.json` sowie Root-Gate, Sudoers-Regel und privatem Bundle-Manifest;
 - `verify-quarantine`: eigenständige argumentlose read-only Attestation von regulärem, einlinkigem Marker, Modus, Owner, Disarm und dormant Units. Vor Installation sind für Timer und Service ausschließlich `not-found/inactive/dead` zulässig. Nach Installation gilt für den Timer exakt `loaded/disabled/inactive/dead`, für den statischen Service exakt `loaded/static/inactive/dead`; Pfad und `Transient=no` sind gebunden. Aktive, aktivierende, fehlgeschlagene, aktivierte oder manipulierte Zustände blockieren;
@@ -21,7 +21,16 @@ Root-owned Exact-SHA-Evidence:
 
 Alle zustandsändernden Lifecycle-Helfer teilen sich eine nichtblockierende globale `flock`-Sperre; Konkurrenz endet fail-closed mit Exit 75, verschachtelte Quarantäne übernimmt den bereits validierten Lock-FD. Sicherheitsartefakte werden descriptor-relativ als root:root, regulär, `0600`, Linkzahl 1 und mit exaktem Payload bzw. kanonischem Schema geprüft, bevor sie atomar ausgetauscht oder entfernt werden. Manuelle Manipulation durch root im selben State-Verzeichnis während einer Operation liegt außerhalb des Kooperationsmodells, wird aber an jeder Veröffentlichungs-/Entfernungsgrenze erneut validiert und darf nicht stillschweigend bereinigt werden.
 
-`DIALOG_INSTALL_ROOT` ist ausschließlich der Dateisystem-Präfix (`''` für Produktion), während `DIALOG_LIFECYCLE_LOCK_ROOT` immer die kanonische absolute Lock-Wurzel (`/` für Produktion) enthält. Jeder verschachtelte Helper erbt beide Werte und weist Abweichungen zurück. Der Root-Test darf die exakte Produktionsdarstellung ausschließlich über `DIALOG_PRODUCTION_PREFIX_ADAPTER` in eine kanonische, markergebundene isolierte Wurzel projizieren; der Lock bleibt dabei logisch an `/` gebunden und kein Produktionspfad wird verändert. Read-only Safety-Evidence benötigt keinen Lifecycle-Lock, wird aber per `O_NOFOLLOW` und stabiler Descriptor-/Pfadidentität als root:root, regulär, einlinkig und exakt `0444` (SHA/Tree) beziehungsweise `0600` (JSON/Ceremony) verifiziert.
+`DIALOG_INSTALL_ROOT` ist ausschließlich der Dateisystem-Präfix (`''` für Produktion), während `DIALOG_LIFECYCLE_LOCK_ROOT` immer die kanonische absolute Lock-Wurzel (`/` für Produktion) enthält. Jeder verschachtelte Helper erbt beide Werte und weist Abweichungen zurück. Der Root-Test darf die exakte Produktionsdarstellung ausschließlich über `DIALOG_PRODUCTION_PREFIX_ADAPTER` in eine kanonische, markergebundene isolierte Wurzel projizieren; der Lock bleibt dabei logisch an `/` gebunden und kein Produktionspfad wird verändert. Read-only Safety-Evidence benötigt keinen Lifecycle-Lock, wird aber per
+`openat`/`O_NOFOLLOW` bei bis zum Abschluss gehaltenem Verzeichnis-FD gelesen.
+Nach `read` und `fstat` wird der aktuelle Eintrag descriptor-relativ und ohne
+Symlink-Folge erneut geprüft; Device, Inode, Typ/Mode, UID, GID und Linkzahl
+müssen dem offenen FD entsprechen. Das gilt für Activation, Smoke, Arm,
+`armed`, Timer, jedes Bundle-Receipt, Binding-Inventar und Authorized-User-JSON;
+fehlender, ersetzter, entlinkter oder symlinkender Eintrag blockiert, selbst
+wenn der alte offene FD noch vertrauenswürdig aussehende Bytes liefert. Owner
+und Modus bleiben root:root `0444` (SHA/Tree) beziehungsweise `0600` in der
+Lifecycle-Control-Plane und `0400` in systemd-Credentials.
 
 Alle Python-Aufrufe des privilegierten Gates, der Negativmatrix, des Installers und des Lifecycles laufen mit `-B` und `PYTHONDONTWRITEBYTECODE=1`. Python-Pfad-, Home-, User-Site- und Cache-Umgebungsvariablen werden entfernt oder durch einen vollständig definierten Minimal-Environment ersetzt. Das private Bundle und sämtliche Unterverzeichnisse sind nach Aufbau nicht schreibbar. Die autoritative Reihenfolge ist `verify-private-bundle` → Negativmatrix → erneute Bundle-Verifikation → Lifecycle → abschließende Bundle-Verifikation. Nach jedem Schritt müssen Inventar, Modi und Digests bytegleich sein; `__pycache__`, `.pyc`, temporäre Dateien, Cache-, Coverage- oder Logdateien blockieren als zusätzliche Artefakte.
 
@@ -32,7 +41,15 @@ Die unprivilegierte CI-Suite führt positive Aufrufe root-semantischer Helfer au
 Alle zustandsändernden Lifecycle-Helfer (`install-bundle`, `migrate-state`,
 `rollback-state`, Registrierung, Smoke, Arm, Timer-Freigabe, Quarantäne und
 Rollback) serialisieren sich über genau ein
-root-eigenes `lifecycle.lock`. Der Lock wird nichtblockierend vor dem ersten
+root-eigenes `lifecycle.lock`. `release-tree` akzeptiert mutierende Unterbefehle
+nur mit dem geerbten und erneut geprüften Lifecycle-Lock. Zwei enge
+Control-Plane-Bootstrap-Ausnahmen sind im Inventar explizit klassifiziert:
+`lifecycle-lock` darf sein eigenes Verzeichnis und seine `O_EXCL`-Lockdatei vor
+dem Lock-Erwerb erzeugen; `run` darf ausschließlich Verzeichnis und Flock-Datei
+des Worker-Einzellaufs erzeugen. Das Root-Probe-Gate serialisiert seine
+separate root-eigene Policy-/Evidence-Control-Plane und mutiert Produktzustand
+nur durch den gelockten Installer in einer isolierten Probe-Wurzel. Der Lock
+wird nichtblockierend vor dem ersten
 State-Read erworben und bis nach Publication, `fsync` und Removal gehalten;
 Parallelaufrufe enden fail-closed mit `dialog lifecycle busy`. Verschachtelte
 Quarantäne-Aufrufe übernehmen den validierten Lock-Deskriptor und deadlocken
