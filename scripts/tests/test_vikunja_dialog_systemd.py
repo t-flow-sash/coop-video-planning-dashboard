@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,14 +23,24 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
-def _root_contract_command(*command: object) -> list[str]:
+def _fakeroot_state(root: Path) -> Path:
+    return root.parent / f".{root.name}.isolated-root.fakeroot"
+
+
+def _root_contract_command(root: Path, *command: object) -> list[str]:
     values = [str(value) for value in command]
-    return values if os.geteuid() == 0 else ["fakeroot", "--", *values]
+    if os.geteuid() == 0:
+        return values
+    state = _fakeroot_state(root)
+    arguments = ["fakeroot"]
+    if state.exists():
+        arguments.extend(("-i", str(state)))
+    return [*arguments, "-s", str(state), "--", *values]
 
 
-def _assert_root_evidence(path: Path) -> None:
+def _assert_root_evidence(root: Path, path: Path) -> None:
     completed = subprocess.run(
-        _root_contract_command("stat", "-c", "%u:%g:%a:%h", path),
+        _root_contract_command(root, "stat", "-c", "%u:%g:%a:%h", path),
         check=True,
         text=True,
         capture_output=True,
@@ -37,14 +48,108 @@ def _assert_root_evidence(path: Path) -> None:
     assert completed.stdout == "0:0:600:1\n"
 
 
-def _isolated_root_contract_command(root: Path, *command: object) -> list[str]:
+def _prepare_isolated_root_marker(root: Path) -> Path:
     marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.parent.chmod(0o700)
+    if not marker.exists():
+        marker.write_text("staged-helper-failpoints-v1\n")
+        marker.chmod(0o600)
     assert marker.is_file() and not marker.is_symlink()
     assert marker.read_text() == "staged-helper-failpoints-v1\n"
     assert stat.S_IMODE(marker.stat().st_mode) == 0o600
     assert marker.stat().st_nlink == 1
-    _assert_root_evidence(marker)
-    return _root_contract_command(*command)
+    _assert_root_evidence(root, marker)
+    return marker
+
+
+def _run_isolated_root(
+    root: Path, *command: object, check: bool = False, **kwargs: Any
+) -> subprocess.CompletedProcess[str]:
+    _prepare_isolated_root_marker(root)
+    completed = subprocess.run(
+        _root_contract_command(root, *command), check=check, **kwargs
+    )
+    if os.geteuid() != 0:
+        _fakeroot_state(root).chmod(0o600)
+    return completed
+
+
+def _run_unprivileged_negative(
+    *command: object, check: bool = False, **kwargs: Any
+) -> subprocess.CompletedProcess[str]:
+    assert os.geteuid() != 0, (
+        "raw negative helper requires an unprivileged test account"
+    )
+    return subprocess.run([str(value) for value in command], check=check, **kwargs)
+
+
+def test_root_contract_does_not_wrap_real_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert _root_contract_command(tmp_path, "id", "-u") == ["id", "-u"]
+
+
+def test_root_semantic_subprocess_inventory_uses_only_central_wrappers() -> None:
+    tree = ast.parse(Path(__file__).read_text())
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    def owner(node: ast.AST) -> str:
+        current = node
+        while current in parents:
+            current = parents[current]
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return current.name
+        return "<module>"
+
+    low_level_callers = {
+        owner(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_root_contract_command"
+    }
+    assert low_level_callers == {
+        "_assert_root_evidence",
+        "_run_isolated_root",
+        "test_root_contract_does_not_wrap_real_root",
+    }
+
+    root_semantic_helpers = {
+        "activation-smoke",
+        "arm",
+        "enable-timer",
+        "install-bundle",
+        "quarantine",
+        "register-activation-generation",
+        "rollback",
+        "rollback-state",
+        "test-root-dialog-lifecycle",
+        "verify-quarantine",
+    }
+    direct_bypasses: list[tuple[str, int, list[str]]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if (
+            not isinstance(node.func.value, ast.Name)
+            or node.func.value.id != "subprocess"
+            or node.func.attr != "run"
+        ):
+            continue
+        values = {
+            value.value
+            for value in ast.walk(node)
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+        }
+        helpers = sorted(values & root_semantic_helpers)
+        if helpers:
+            direct_bypasses.append((owner(node), node.lineno, helpers))
+    assert direct_bypasses == []
 
 
 def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
@@ -132,8 +237,9 @@ def test_staged_helpers_expose_only_isolated_failpoints() -> None:
 def test_staged_failpoints_are_rejected_for_production_root(
     helper: str, failpoint: str, arguments: tuple[str, ...]
 ) -> None:
-    completed = subprocess.run(
-        [BASE / helper, *arguments],
+    completed = _run_unprivileged_negative(
+        BASE / helper,
+        *arguments,
         check=False,
         text=True,
         capture_output=True,
@@ -296,7 +402,7 @@ def _registration_sandbox(
     )
     approval_path.chmod(0o600)
     for path in (approval_path, *(base / name for name in receipts)):
-        _assert_root_evidence(path)
+        _assert_root_evidence(root, path)
     return root, sha, tree, approval_path
 
 
@@ -311,8 +417,8 @@ def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) ->
         str(approval),
     ]
     if os.geteuid() != 0:
-        unprivileged = subprocess.run(
-            raw_command,
+        unprivileged = _run_unprivileged_negative(
+            *raw_command,
             check=False,
             text=True,
             capture_output=True,
@@ -320,8 +426,9 @@ def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) ->
         assert unprivileged.returncode != 0
         assert unprivileged.stderr == "approval metadata invalid\n"
         assert not (root / "etc/coop-vikunja-dialog/activation.json").exists()
-    result = subprocess.run(
-        _root_contract_command(*raw_command),
+    result = _run_isolated_root(
+        root,
+        *raw_command,
         check=False,
         text=True,
         capture_output=True,
@@ -353,10 +460,14 @@ def test_registration_fixture_approval_is_exact_and_metadata_drift_fails(
     assert value["message_id"] == "1312345678901234567"
     assert value["text_sha256"] == hashlib.sha256(value["text"].encode()).hexdigest()
     subprocess.run(["chmod", "0644", str(approval)], check=True)
-    result = subprocess.run(
-        _root_contract_command(
-            BASE / "register-activation-generation", root, sha, tree, "1", approval
-        ),
+    result = _run_isolated_root(
+        root,
+        BASE / "register-activation-generation",
+        root,
+        sha,
+        tree,
+        "1",
+        approval,
         check=False,
         text=True,
         capture_output=True,
@@ -371,10 +482,14 @@ def test_registration_rejects_missing_or_extra_shadow_fields(
     tmp_path: Path, change: tuple[str, object]
 ) -> None:
     root, sha, tree, approval = _registration_sandbox(tmp_path, change)
-    result = subprocess.run(
-        _root_contract_command(
-            BASE / "register-activation-generation", root, sha, tree, "1", approval
-        ),
+    result = _run_isolated_root(
+        root,
+        BASE / "register-activation-generation",
+        root,
+        sha,
+        tree,
+        "1",
+        approval,
         check=False,
         text=True,
         capture_output=True,
@@ -411,8 +526,10 @@ def test_smoke_pending_without_durable_result_requires_new_generation(
     (base / "activation-smoke.pending").write_text("pending\n")
     for artifact in (base / "restore-quarantine", base / "activation-smoke.pending"):
         artifact.chmod(0o600)
-    completed = subprocess.run(
-        [helpers / "activation-smoke", root],
+    completed = _run_isolated_root(
+        root,
+        helpers / "activation-smoke",
+        root,
         check=False,
         text=True,
         capture_output=True,
@@ -525,8 +642,10 @@ else: raise SystemExit(2)
         "DIALOG_SYSTEMCTL_STATE": str(state),
     }
     if os.geteuid() != 0:
-        unprivileged = subprocess.run(
-            [helpers / "enable-timer", root, approval_path],
+        unprivileged = _run_unprivileged_negative(
+            helpers / "enable-timer",
+            root,
+            approval_path,
             check=False,
             text=True,
             capture_output=True,
@@ -537,10 +656,11 @@ else: raise SystemExit(2)
         assert not (base / "restore-quarantine").exists()
         assert (base / "armed").exists()
         assert not (state / "did-enable").exists()
-    completed = subprocess.run(
-        _isolated_root_contract_command(
-            root, helpers / "enable-timer", root, approval_path
-        ),
+    completed = _run_isolated_root(
+        root,
+        helpers / "enable-timer",
+        root,
+        approval_path,
         check=False,
         text=True,
         capture_output=True,
@@ -549,7 +669,7 @@ else: raise SystemExit(2)
     assert completed.returncode != 0
     assert (base / "timer-enable-receipt.json").exists()
     assert (base / "restore-quarantine").read_text() == "quarantined\n"
-    _assert_root_evidence(base / "restore-quarantine")
+    _assert_root_evidence(root, base / "restore-quarantine")
     assert not (base / "armed").exists()
     assert (
         'export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"'
@@ -586,10 +706,12 @@ def test_quarantine_is_published_before_disarm_failure(tmp_path: Path) -> None:
     marker.write_text("staged-helper-failpoints-v1\n")
     marker.chmod(0o600)
     (base / "armed").mkdir()
-    completed = subprocess.run(
-        _isolated_root_contract_command(
-            root, "env", f"DIALOG_INSTALL_ROOT={root}", helper, "set"
-        ),
+    completed = _run_isolated_root(
+        root,
+        "env",
+        f"DIALOG_INSTALL_ROOT={root}",
+        helper,
+        "set",
         check=False,
         text=True,
         capture_output=True,
@@ -598,11 +720,27 @@ def test_quarantine_is_published_before_disarm_failure(tmp_path: Path) -> None:
     assert completed.returncode != 0
     quarantine = base / "restore-quarantine"
     assert quarantine.read_text() == "quarantined\n"
-    _assert_root_evidence(quarantine)
+    _assert_root_evidence(root, quarantine)
     assert (base / "armed").is_dir()
 
 
-def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
+def _isolated_mode(root: Path, path: Path) -> int:
+    completed = _run_isolated_root(
+        root,
+        "stat",
+        "-c",
+        "%a",
+        path,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return int(completed.stdout.strip(), 8)
+
+
+def _tree_mode_hash_snapshot(
+    root: Path, *, isolated_root: bool = False
+) -> tuple[tuple[str, str, int], ...]:
     result: list[tuple[str, str, int]] = []
     if not root.exists():
         return ()
@@ -615,7 +753,12 @@ def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
             value = "directory"
         else:
             value = hashlib.sha256(path.read_bytes()).hexdigest()
-        result.append((relative, value, stat.S_IMODE(metadata.st_mode)))
+        mode = (
+            _isolated_mode(root, path)
+            if isolated_root
+            else stat.S_IMODE(metadata.st_mode)
+        )
+        result.append((relative, value, mode))
     return tuple(result)
 
 
@@ -665,9 +808,14 @@ def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
         reverse=True,
     ):
         directory.chmod(0o555)
-    before = _tree_mode_hash_snapshot(root)
-    result = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
+    _prepare_isolated_root_marker(root)
+    before = _tree_mode_hash_snapshot(root, isolated_root=True)
+    result = _run_isolated_root(
+        root,
+        bundle / "install-bundle",
+        root,
+        sha,
+        "b" * 40,
         cwd=ROOT,
         check=False,
         text=True,
@@ -675,7 +823,7 @@ def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
         env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
     )
     assert result.returncode == 97
-    assert _tree_mode_hash_snapshot(root) == before
+    assert _tree_mode_hash_snapshot(root, isolated_root=True) == before
     assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
     assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-backup-*"))
 
@@ -699,17 +847,22 @@ def test_install_bundle_internal_interruptions_restore_immutable_target_without_
         reverse=True,
     ):
         directory.chmod(0o555)
-    before = _tree_mode_hash_snapshot(root)
+    _prepare_isolated_root_marker(root)
+    before = _tree_mode_hash_snapshot(root, isolated_root=True)
     bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{fault}")
-    result = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
+    result = _run_isolated_root(
+        root,
+        bundle / "install-bundle",
+        root,
+        sha,
+        "b" * 40,
         check=False,
         text=True,
         capture_output=True,
         env={**os.environ, "DIALOG_INSTALL_FAIL_AT": fault},
     )
     assert result.returncode == 97, result.stderr
-    assert _tree_mode_hash_snapshot(root) == before
+    assert _tree_mode_hash_snapshot(root, isolated_root=True) == before
     assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
 
 
@@ -731,8 +884,12 @@ def test_install_bundle_atomically_replaces_existing_immutable_release(
         directory.chmod(0o555)
     bundle = _build_private_root_probe_bundle(tmp_path / "bundle-immutable-reinstall")
     bundle_before = _private_bundle_snapshot(bundle)
-    completed = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
+    completed = _run_isolated_root(
+        root,
+        bundle / "install-bundle",
+        root,
+        sha,
+        "b" * 40,
         check=False,
         text=True,
         capture_output=True,
@@ -743,9 +900,9 @@ def test_install_bundle_atomically_replaces_existing_immutable_release(
     for path in (target, *target.rglob("*")):
         assert not path.is_symlink()
         if path.is_dir():
-            assert stat.S_IMODE(path.stat().st_mode) == 0o555
+            assert _isolated_mode(root, path) == 0o555
         else:
-            assert stat.S_IMODE(path.stat().st_mode) == 0o444
+            assert _isolated_mode(root, path) == 0o444
     assert _private_bundle_snapshot(bundle) == bundle_before
     assert not list((root / "opt/coop-vikunja-dialog/releases").glob(".install-*"))
     assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
@@ -780,15 +937,20 @@ def test_install_bundle_rejects_symlink_and_type_collisions_without_writes(
                 target.symlink_to(root / "outside")
             else:
                 target.write_text("collision\n")
-    before = _tree_mode_hash_snapshot(root)
-    result = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
+    _prepare_isolated_root_marker(root)
+    before = _tree_mode_hash_snapshot(root, isolated_root=True)
+    result = _run_isolated_root(
+        root,
+        bundle / "install-bundle",
+        root,
+        sha,
+        "b" * 40,
         check=False,
         text=True,
         capture_output=True,
     )
     assert result.returncode != 0
-    assert _tree_mode_hash_snapshot(root) == before
+    assert _tree_mode_hash_snapshot(root, isolated_root=True) == before
     assert not list((root / "var/lib/coop-vikunja-dialog").glob(".install-*"))
 
 
@@ -834,8 +996,10 @@ def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
             }
         )
     )
-    failed = subprocess.run(
-        [str(helper / "rollback-state"), str(root)],
+    failed = _run_isolated_root(
+        root,
+        helper / "rollback-state",
+        root,
         check=False,
         text=True,
         capture_output=True,
@@ -845,8 +1009,10 @@ def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
     with sqlite3.connect(current) as connection:
         assert connection.execute("SELECT value FROM marker").fetchone() == ("current",)
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-    completed = subprocess.run(
-        [str(helper / "rollback-state"), str(root)],
+    completed = _run_isolated_root(
+        root,
+        helper / "rollback-state",
+        root,
         check=True,
         text=True,
         capture_output=True,
@@ -953,8 +1119,8 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
     bundle = _build_private_root_probe_bundle(tmp_path / "runtime-bundle")
     script = bundle / "install-bundle"
     assert script.exists()
-    completed = __import__("subprocess").run(
-        [str(script), str(root), sha, tree], check=True, text=True, capture_output=True
+    completed = _run_isolated_root(
+        root, script, root, sha, tree, check=True, text=True, capture_output=True
     )
     assert "installed dormant" in completed.stdout
     with __import__("sqlite3").connect(database) as connection:
@@ -967,8 +1133,8 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
         "PATH": "/usr/bin:/bin",
     }
     run = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "run"
-    migration = __import__("subprocess").run(
-        [str(run), "migrate"], check=False, text=True, capture_output=True, env=env
+    migration = _run_isolated_root(
+        root, run, "migrate", check=False, text=True, capture_output=True, env=env
     )
     assert migration.returncode == 0
     assert '"command": "migrate"' in migration.stdout
@@ -1112,20 +1278,19 @@ def test_private_root_probe_bundle_is_complete_and_checkout_independent(
         "HEAD:infrastructure/vikunja-dialog-systemd/expected-root-dialog-probe.sha256"
     )
     release_manifest = _git_blob_id(bundle / "expected-release.sha256")
-    completed = subprocess.run(
-        [
-            str(bundle / "test-root-dialog-lifecycle"),
-            "--install-root",
-            str(install_root),
-            "--commit",
-            commit,
-            "--tree",
-            tree,
-            "--root-manifest",
-            root_manifest,
-            "--release-manifest",
-            release_manifest,
-        ],
+    completed = _run_isolated_root(
+        install_root,
+        bundle / "test-root-dialog-lifecycle",
+        "--install-root",
+        install_root,
+        "--commit",
+        commit,
+        "--tree",
+        tree,
+        "--root-manifest",
+        root_manifest,
+        "--release-manifest",
+        release_manifest,
         cwd=tmp_path,
         check=False,
         text=True,
@@ -1193,14 +1358,25 @@ def test_private_bundle_authoritative_sequence_is_immutable_under_malicious_pyth
         "DIALOG_EXPECTED_RELEASE_MANIFEST": release_manifest,
     }
     for index, command in enumerate(commands):
-        completed = subprocess.run(
-            command,
-            cwd=tmp_path,
-            check=False,
-            text=True,
-            capture_output=True,
-            env=lifecycle_env if index == 3 else env,
-        )
+        if index == 3:
+            completed = _run_isolated_root(
+                tmp_path / "authoritative-install-root",
+                *command,
+                cwd=tmp_path,
+                check=False,
+                text=True,
+                capture_output=True,
+                env=lifecycle_env,
+            )
+        else:
+            completed = subprocess.run(
+                command,
+                cwd=tmp_path,
+                check=False,
+                text=True,
+                capture_output=True,
+                env=env,
+            )
         assert completed.returncode == 0, (command, completed.stdout, completed.stderr)
         assert _private_bundle_snapshot(bundle) == expected
 
@@ -1239,8 +1415,10 @@ def test_private_root_probe_bundle_rejects_artifact_drift_before_install(
     else:
         target.write_text("manipulated\n")
     install_root = tmp_path / f"{kind}-{mutation}" / "install-root"
-    rejected = subprocess.run(
-        [str(bundle / "install-bundle"), str(install_root), "a" * 40],
+    rejected = _run_unprivileged_negative(
+        bundle / "install-bundle",
+        install_root,
+        "a" * 40,
         check=False,
         text=True,
         capture_output=True,
@@ -1479,20 +1657,20 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         capture_output=True,
     ).stdout.strip()
     bundle = _build_private_root_probe_bundle(tmp_path / "positive-bundle")
-    result = subprocess.run(
-        [
-            str(bundle / "test-root-dialog-lifecycle"),
-            "--install-root",
-            str(tmp_path / "root"),
-            "--commit",
-            commit,
-            "--tree",
-            tree,
-            "--root-manifest",
-            root_manifest,
-            "--release-manifest",
-            release_manifest,
-        ],
+    lifecycle_root = tmp_path / "root"
+    result = _run_isolated_root(
+        lifecycle_root,
+        bundle / "test-root-dialog-lifecycle",
+        "--install-root",
+        lifecycle_root,
+        "--commit",
+        commit,
+        "--tree",
+        tree,
+        "--root-manifest",
+        root_manifest,
+        "--release-manifest",
+        release_manifest,
         check=False,
         text=True,
         capture_output=True,
@@ -1566,17 +1744,15 @@ def test_exact_root_lifecycle_rejects_manifest_id_mismatch(
     elif arguments == "manipulated-release":
         manifest_args[3] = "f" * 40
     bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{case}")
-    result = subprocess.run(
-        [
-            str(bundle / "test-root-dialog-lifecycle"),
-            "--install-root",
-            str(tmp_path / case),
-            "--commit",
-            commit,
-            "--tree",
-            tree,
-            *manifest_args,
-        ],
+    result = _run_unprivileged_negative(
+        bundle / "test-root-dialog-lifecycle",
+        "--install-root",
+        tmp_path / case,
+        "--commit",
+        commit,
+        "--tree",
+        tree,
+        *manifest_args,
         check=False,
         text=True,
         capture_output=True,
@@ -1600,8 +1776,8 @@ def test_dialog_quarantine_is_persistent_and_activation_is_separate(
     base = ROOT / "infrastructure" / "vikunja-dialog-systemd"
     root = tmp_path / "root"
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
-    subprocess.run([str(base / "quarantine"), "set"], check=True, env=env)
-    subprocess.run([str(base / "verify-quarantine")], check=True, env=env)
+    _run_isolated_root(root, base / "quarantine", "set", check=True, env=env)
+    _run_isolated_root(root, base / "verify-quarantine", check=True, env=env)
     assert (root / "etc/coop-vikunja-dialog/restore-quarantine").exists()
     assert not (root / "etc/coop-vikunja-dialog/armed").exists()
 
@@ -1613,17 +1789,17 @@ def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
     marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
     armed = root / "etc/coop-vikunja-dialog/armed"
-    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
-    subprocess.run([str(BASE / "verify-quarantine")], check=True, env=env)
+    _run_isolated_root(root, BASE / "quarantine", "set", check=True, env=env)
+    _run_isolated_root(root, BASE / "verify-quarantine", check=True, env=env)
 
-    marker.chmod(0o644)
-    mode = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
+    _run_isolated_root(root, "chmod", "0644", marker, check=True)
+    mode = _run_isolated_root(root, BASE / "verify-quarantine", check=False, env=env)
     assert mode.returncode != 0
-    marker.chmod(0o600)
+    _run_isolated_root(root, "chmod", "0600", marker, check=True)
 
     armed.write_text("armed\n")
-    armed_failure = subprocess.run(
-        [str(BASE / "verify-quarantine")], check=False, env=env
+    armed_failure = _run_isolated_root(
+        root, BASE / "verify-quarantine", check=False, env=env
     )
     assert armed_failure.returncode != 0
     armed.unlink()
@@ -1633,7 +1809,7 @@ def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
     target.chmod(0o600)
     marker.unlink()
     marker.symlink_to(target)
-    symlink = subprocess.run([str(BASE / "verify-quarantine")], check=False, env=env)
+    symlink = _run_isolated_root(root, BASE / "verify-quarantine", check=False, env=env)
     assert symlink.returncode != 0
 
 
@@ -1643,17 +1819,19 @@ def test_quarantine_setter_idempotently_enforces_0600_without_following_symlinks
     root = tmp_path / "root"
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
     marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
-    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
-    marker.chmod(0o644)
-    subprocess.run([str(BASE / "quarantine"), "set"], check=True, env=env)
+    _run_isolated_root(root, BASE / "quarantine", "set", check=True, env=env)
+    _run_isolated_root(root, "chmod", "0644", marker, check=True)
+    _run_isolated_root(root, BASE / "quarantine", "set", check=True, env=env)
     assert marker.read_bytes() == b"quarantined\n"
-    assert marker.stat().st_mode & 0o777 == 0o600
+    assert _isolated_mode(root, marker) == 0o600
 
     victim = tmp_path / "victim"
     victim.write_bytes(b"do-not-touch\n")
     marker.unlink()
     marker.symlink_to(victim)
-    rejected = subprocess.run([str(BASE / "quarantine"), "set"], check=False, env=env)
+    rejected = _run_isolated_root(
+        root, BASE / "quarantine", "set", check=False, env=env
+    )
     assert rejected.returncode != 0
     assert victim.read_bytes() == b"do-not-touch\n"
 
