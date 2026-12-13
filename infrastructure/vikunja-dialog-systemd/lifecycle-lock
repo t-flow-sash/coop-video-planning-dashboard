@@ -1,0 +1,138 @@
+#!/usr/bin/python3 -IB
+"""Acquire and validate the single per-root lifecycle lock."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import stat
+import sys
+from pathlib import Path
+
+LOCK_FD_ENV = "DIALOG_LIFECYCLE_LOCK_FD"
+LOCK_FD = 198
+
+
+def fail(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def canonical_root(raw: str) -> Path:
+    root = Path(raw)
+    if not root.is_absolute():
+        fail("dialog lifecycle root invalid")
+    resolved = root.resolve(strict=True)
+    if root != resolved:
+        fail("dialog lifecycle root noncanonical")
+    return resolved
+
+
+def lock_path(root: Path) -> Path:
+    return root / "var/lib/coop-vikunja-dialog/lifecycle.lock"
+
+
+def validate(metadata: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or metadata.st_nlink != 1
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+    ):
+        fail("dialog lifecycle lock metadata invalid")
+
+
+def open_lock(root: Path) -> int:
+    parent = lock_path(root).parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        parent_metadata = os.fstat(directory)
+        if (
+            not stat.S_ISDIR(parent_metadata.st_mode)
+            or parent_metadata.st_uid != 0
+            or parent_metadata.st_gid != 0
+            or stat.S_IMODE(parent_metadata.st_mode) & 0o022
+        ):
+            fail("dialog lifecycle lock directory invalid")
+        try:
+            descriptor = os.open(
+                "lifecycle.lock",
+                os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+                dir_fd=directory,
+            )
+        except FileNotFoundError:
+            descriptor = os.open(
+                "lifecycle.lock",
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory,
+            )
+            os.fchown(descriptor, 0, 0)
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+            os.fsync(directory)
+        validate(os.fstat(descriptor))
+        current = os.stat("lifecycle.lock", dir_fd=directory, follow_symlinks=False)
+        opened = os.fstat(descriptor)
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            os.close(descriptor)
+            fail("dialog lifecycle lock identity invalid")
+        return descriptor
+    finally:
+        os.close(directory)
+
+
+def acquire(root: Path, command: list[str]) -> None:
+    if not command:
+        fail("lifecycle-lock command missing", 2)
+    descriptor = open_lock(root)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        fail("dialog lifecycle busy", 75)
+    if descriptor != LOCK_FD:
+        os.dup2(descriptor, LOCK_FD, inheritable=True)
+        os.close(descriptor)
+    else:
+        os.set_inheritable(LOCK_FD, True)
+    environment = os.environ.copy()
+    environment[LOCK_FD_ENV] = str(LOCK_FD)
+    os.execvpe(command[0], command, environment)
+
+
+def assert_held(root: Path) -> None:
+    raw_fd = os.environ.get(LOCK_FD_ENV, "")
+    if raw_fd != str(LOCK_FD):
+        fail("dialog lifecycle lock not inherited")
+    try:
+        metadata = os.fstat(LOCK_FD)
+    except OSError:
+        fail("dialog lifecycle lock descriptor invalid")
+    validate(metadata)
+    path_metadata = os.stat(lock_path(root), follow_symlinks=False)
+    if (metadata.st_dev, metadata.st_ino) != (path_metadata.st_dev, path_metadata.st_ino):
+        fail("dialog lifecycle lock identity invalid")
+    try:
+        fcntl.flock(LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail("dialog lifecycle lock ownership invalid")
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        fail("usage: lifecycle-lock acquire|assert ROOT [COMMAND ...]", 2)
+    action = sys.argv[1]
+    root = canonical_root(sys.argv[2])
+    if action == "acquire":
+        acquire(root, sys.argv[3:])
+    elif action == "assert" and len(sys.argv) == 3:
+        assert_held(root)
+    else:
+        fail("lifecycle-lock action invalid", 2)
+
+
+if __name__ == "__main__":
+    main()

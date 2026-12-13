@@ -7,10 +7,13 @@ approval_file=${2:-}
 systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
 base="$root/etc/coop-vikunja-dialog"
 evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
 if [ "$(id -u)" -ne 0 ]; then
   echo "enable-timer requires root" >&2
   exit 1
 fi
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
+"$lock" assert "$root"
 "$evidence" absent "$base" rollback-tombstone
 failpoint() {
   test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
@@ -85,8 +88,8 @@ ensure_timer() {
   fi
 }
 test -n "$approval_file"
-if [ -f "$base/timer-enable-receipt.json" ]; then
-  test ! -L "$base/timer-enable-receipt.json" && test ! -L "$approval_file"
+if ! "$evidence" absent "$base" timer-enable-receipt.json 2>/dev/null; then
+  test ! -L "$approval_file"
   test "$(stat -c '%u:%g:%a:%h' "$base/timer-enable-receipt.json")" = "0:0:600:1"
   test "$(stat -c '%u:%g:%a:%h' "$approval_file")" = "0:0:600:1"
   /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
@@ -94,7 +97,7 @@ import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); receipt=json.loads((base/"timer-enable-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); arm=(base/"arm-receipt.json").read_bytes()
 if supplied!=(json.dumps(receipt.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
 PY
-  test -f "$base/armed" && test ! -L "$base/armed"
+  "$evidence" verify "$base" armed armed
   "$evidence" absent "$base" restore-quarantine
   publish_pending
   ensure_timer
@@ -102,9 +105,9 @@ PY
   echo "timer already enabled with identical approval; no replay"
   exit 0
 fi
-test -f "$base/armed" && test ! -L "$base/armed"
+"$evidence" verify "$base" armed armed
 "$evidence" absent "$base" restore-quarantine
-test -f "$base/arm-receipt.json" && test ! -L "$base/arm-receipt.json"
+"$evidence" absent "$base" arm-receipt.json 2>/dev/null && exit 1
 "$evidence" absent "$base" timer-enable-receipt.json
 if ! read_states || [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
   fail_closed "timer state inconsistent before receipt publication"

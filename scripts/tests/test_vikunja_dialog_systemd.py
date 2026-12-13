@@ -23,6 +23,76 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
+def test_all_lifecycle_mutators_use_one_global_lock() -> None:
+    for name in (
+        "register-activation-generation",
+        "activation-smoke",
+        "arm",
+        "enable-timer",
+        "rollback",
+        "quarantine",
+        "install-bundle",
+    ):
+        source = (BASE / name).read_text()
+        assert "lifecycle-lock" in source, name
+        assert " acquire " in source or " assert " in source, name
+
+
+def test_global_lifecycle_lock_is_nonblocking_and_nested_safe(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    lock = BASE / "lifecycle-lock"
+    completed = _run_isolated_root(
+        root,
+        lock,
+        "acquire",
+        root,
+        "/bin/sh",
+        "-c",
+        '"$1" assert "$2" && env -u DIALOG_LIFECYCLE_LOCK_FD '
+        '"$1" acquire "$2" /usr/bin/touch "$3"',
+        "sh",
+        lock,
+        root,
+        root / "mutated",
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 75
+    assert completed.stderr == "dialog lifecycle busy\n"
+    assert not (root / "mutated").exists()
+
+
+def test_lifecycle_evidence_helpers_have_no_raw_safety_removal() -> None:
+    for name in (
+        "activation-smoke",
+        "arm",
+        "enable-timer",
+        "register-activation-generation",
+        "quarantine",
+        "rollback",
+    ):
+        source = (BASE / name).read_text()
+        assert 'rm -f -- "$base/' not in source, name
+        assert 'rm -f "$base/' not in source, name
+
+
+def test_evidence_contract_includes_all_fixed_lifecycle_markers() -> None:
+    loader = importlib.machinery.SourceFileLoader(
+        "dialog_evidence", str(BASE / "evidence-file")
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    assert module.PAYLOADS == {
+        "pending": b"pending\n",
+        "armed": b"armed\n",
+        "quarantine": b"quarantined\n",
+        "tombstone": b"rollback-invalidated-v1\n",
+    }
+
+
 def _fakeroot_state(root: Path) -> Path:
     return root.parent / f".{root.name}.isolated-root.fakeroot"
 
@@ -322,7 +392,10 @@ def test_install_requires_exact_sha_tree_and_rollback_requires_reinstall_only() 
     assert "usage: rollback <root>" in rollback
     assert "previous=" not in rollback
     assert "previous_tree=" not in rollback
-    assert '"source-sha","source-tree"' in rollback
+    assert "remove_text_if_present source-sha sha" in rollback
+    assert "remove_text_if_present source-tree sha" in rollback
+    assert "remove-current" not in rollback
+    assert "remove-current" not in install
     assert "rollback-tombstone" in rollback
     assert "reinstall required" in rollback
 
@@ -389,7 +462,7 @@ def test_registration_publishes_only_after_database_acceptance() -> None:
     assert script.index('run" register-activation') < script.index(
         'mv -T -- "$base/activation.pending" "$base/activation.json"'
     )
-    assert 'rm -f "$base/activation.pending"' in script
+    assert 'remove-digest "$base" activation.pending' in script
     assert 'rm -f "$base/activation.json"' not in script
 
 
@@ -405,6 +478,8 @@ def _registration_sandbox(
     state.mkdir(parents=True)
     (helpers / "evidence-file").write_bytes((BASE / "evidence-file").read_bytes())
     (helpers / "evidence-file").chmod(0o555)
+    (helpers / "lifecycle-lock").write_bytes((BASE / "lifecycle-lock").read_bytes())
+    (helpers / "lifecycle-lock").chmod(0o555)
     sha, tree = "a" * 40, "b" * 40
     ceremony = "ceremony-roundtrip-0001"
     digests = {
@@ -438,6 +513,7 @@ def _registration_sandbox(
     (base / "source-tree").write_text(tree + "\n")
     (base / "ceremony-id").write_text(ceremony + "\n")
     (base / "restore-quarantine").write_text("quarantined\n")
+    (base / "restore-quarantine").chmod(0o600)
     receipts = {
         "migration-receipt.json": {
             "schema": 1,
@@ -557,10 +633,7 @@ def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) ->
             capture_output=True,
         )
         assert unprivileged.returncode != 0
-        assert (
-            unprivileged.stderr
-            == "evidence-file: evidence directory metadata invalid\n"
-        )
+        assert unprivileged.stderr == "dialog lifecycle lock directory invalid\n"
         assert not (root / "etc/coop-vikunja-dialog/activation.json").exists()
     result = _run_isolated_root(
         root,
@@ -641,9 +714,9 @@ def test_smoke_and_arm_are_crash_recoverable() -> None:
     assert smoke.index("activation-smoke.pending") < smoke.index(
         'run" activation-smoke'
     )
-    assert 'marker=base/"armed"' in arm
+    assert 'ensure "$base" armed armed' in arm
     assert "arm-after-receipt" in arm
-    assert 'rm -f -- "$base/restore-quarantine"' in arm
+    assert 'remove "$base" restore-quarantine quarantine' in arm
 
 
 def test_smoke_pending_without_durable_result_requires_new_generation(
@@ -656,14 +729,17 @@ def test_smoke_pending_without_durable_result_requires_new_generation(
     helpers.mkdir(parents=True)
     (helpers / "activation-smoke").write_bytes((BASE / "activation-smoke").read_bytes())
     (helpers / "evidence-file").write_bytes((BASE / "evidence-file").read_bytes())
+    (helpers / "lifecycle-lock").write_bytes((BASE / "lifecycle-lock").read_bytes())
     (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
     for helper in (
         helpers / "activation-smoke",
         helpers / "evidence-file",
+        helpers / "lifecycle-lock",
         helpers / "verify-quarantine",
     ):
         helper.chmod(0o555)
     (base / "restore-quarantine").write_text("quarantined\n")
+    (base / "restore-quarantine").chmod(0o600)
     (base / "activation-smoke.pending").write_text("pending\n")
     for artifact in (base / "restore-quarantine", base / "activation-smoke.pending"):
         artifact.chmod(0o600)
@@ -682,6 +758,181 @@ def test_smoke_pending_without_durable_result_requires_new_generation(
     )
     assert (base / "activation-smoke.pending").read_text() == "pending\n"
     assert not (base / "activation-smoke-receipt.json").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "dangling-symlink",
+        "valid-symlink",
+        "hardlink",
+        "fifo",
+        "directory",
+        "mode",
+        "owner",
+        "payload",
+    ),
+)
+def test_smoke_never_executes_with_any_invalid_receipt_entry(
+    tmp_path: Path, case: str
+) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    for name in ("activation-smoke", "evidence-file", "lifecycle-lock"):
+        target = helpers / name
+        target.write_bytes((BASE / name).read_bytes())
+        target.chmod(0o555)
+    (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
+    (helpers / "verify-quarantine").chmod(0o555)
+    count = base / "smoke-executions"
+    (helpers / "run").write_text(
+        '#!/bin/sh\nprintf 1 > "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/smoke-executions"\nexit 99\n'
+    )
+    (helpers / "run").chmod(0o555)
+    (base / "activation.json").write_text("{}\n")
+    (base / "activation.json").chmod(0o600)
+    receipt = _publish_invalid_pending(
+        root,
+        case,
+        name="activation-smoke-receipt.json",
+        valid_payload=b"{}\n",
+    )
+
+    completed = _run_isolated_root(
+        root,
+        helpers / "activation-smoke",
+        root,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert os.path.lexists(receipt)
+    assert not count.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "dangling-symlink",
+        "valid-symlink",
+        "hardlink",
+        "fifo",
+        "directory",
+        "mode",
+        "owner",
+        "payload",
+    ),
+)
+def test_smoke_never_clears_any_invalid_result_entry(tmp_path: Path, case: str) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    for name in ("activation-smoke", "evidence-file", "lifecycle-lock"):
+        target = helpers / name
+        target.write_bytes((BASE / name).read_bytes())
+        target.chmod(0o555)
+    (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
+    (helpers / "verify-quarantine").chmod(0o555)
+    (base / "activation-smoke.pending").write_text("pending\n")
+    (base / "activation-smoke.pending").chmod(0o600)
+    result = _publish_invalid_pending(
+        root,
+        case,
+        name="activation-smoke-result.pending",
+        valid_payload=b"{}\n",
+    )
+
+    completed = _run_isolated_root(
+        root,
+        helpers / "activation-smoke",
+        root,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert os.path.lexists(result)
+    assert (base / "activation-smoke.pending").read_bytes() == b"pending\n"
+
+
+def test_two_concurrent_smoke_helpers_execute_once_and_loser_deletes_nothing(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    for name in ("activation-smoke", "evidence-file", "lifecycle-lock"):
+        target = helpers / name
+        target.write_bytes((BASE / name).read_bytes())
+        target.chmod(0o555)
+    (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
+    (helpers / "verify-quarantine").chmod(0o555)
+    activation = {
+        "ceremony_id": "ceremony-concurrent-smoke-1",
+        "generation": 1,
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+    }
+    (base / "activation.json").write_text(
+        json.dumps(activation, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    (base / "restore-quarantine").write_text("quarantined\n")
+    for path in (base / "activation.json", base / "restore-quarantine"):
+        path.chmod(0o600)
+    (helpers / "run").write_text(
+        """#!/usr/bin/python3 -IB
+import hashlib,json,os,pathlib,time
+base=pathlib.Path(os.environ["DIALOG_INSTALL_ROOT"])/"etc/coop-vikunja-dialog"
+count=base/"smoke-executions"; count.write_text(str(int(count.read_text())+1) if count.exists() else "1")
+(base/"smoke-ready").write_text("ready")
+time.sleep(1)
+activation=json.loads((base/"activation.json").read_text()); raw=(base/"activation.json").read_bytes()
+value={"schema":1,"outcome":"ok","command":"activation-smoke","ceremony_id":activation["ceremony_id"],"generation":activation["generation"],"source_sha":activation["source_sha"],"source_tree":activation["source_tree"],"activation_sha256":hashlib.sha256(raw).hexdigest()}
+for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"): value[key]=0
+print(json.dumps(value,sort_keys=True,separators=(",",":")))
+"""
+    )
+    (helpers / "run").chmod(0o555)
+    command = """
+set -eu
+helper=$1; root=$2; base=$root/etc/coop-vikunja-dialog
+"$helper" "$root" >"$root/first.out" 2>"$root/first.err" & first=$!
+while [ ! -f "$base/smoke-ready" ]; do sleep 0.02; done
+set +e
+"$helper" "$root" >"$root/second.out" 2>"$root/second.err"
+printf '%s' "$?" >"$root/second.rc"
+set -e
+wait "$first"
+"""
+    completed = _run_isolated_root(
+        root,
+        "/bin/sh",
+        "-c",
+        command,
+        "sh",
+        helpers / "activation-smoke",
+        root,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert (root / "second.rc").read_text() == "75"
+    assert (root / "second.err").read_text() == "dialog lifecycle busy\n"
+    assert (base / "smoke-executions").read_text() == "1"
+    assert (base / "activation-smoke-receipt.json").exists()
+    assert not (base / "activation-smoke.pending").exists()
+    assert not (base / "activation-smoke-result.pending").exists()
 
 
 @pytest.mark.parametrize(
@@ -705,7 +956,13 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
     marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
     for directory in (base, helpers, state, marker.parent):
         directory.mkdir(parents=True)
-    for helper in ("enable-timer", "evidence-file", "run", "quarantine"):
+    for helper in (
+        "enable-timer",
+        "evidence-file",
+        "lifecycle-lock",
+        "run",
+        "quarantine",
+    ):
         (helpers / helper).write_bytes((BASE / helper).read_bytes())
         (helpers / helper).chmod(0o555)
     marker.write_text("staged-helper-failpoints-v1\n")
@@ -841,19 +1098,31 @@ def _install_pending_evidence_helpers(root: Path) -> tuple[Path, Path]:
     helpers = root / "usr/local/libexec/coop-vikunja-dialog"
     base.mkdir(parents=True)
     helpers.mkdir(parents=True)
-    for helper in ("run", "enable-timer", "quarantine", "evidence-file"):
+    for helper in (
+        "run",
+        "enable-timer",
+        "quarantine",
+        "evidence-file",
+        "lifecycle-lock",
+    ):
         (helpers / helper).write_bytes((BASE / helper).read_bytes())
         (helpers / helper).chmod(0o555)
     return base, helpers
 
 
-def _publish_invalid_pending(root: Path, case: str) -> Path:
+def _publish_invalid_pending(
+    root: Path,
+    case: str,
+    *,
+    name: str = "timer-enable.pending",
+    valid_payload: bytes = b"pending\n",
+) -> Path:
     base = root / "etc/coop-vikunja-dialog"
-    pending = base / "timer-enable.pending"
+    pending = base / name
     if case in {"dangling-symlink", "valid-symlink"}:
         target = root / "pending-target"
         if case == "valid-symlink":
-            target.write_bytes(b"pending\n")
+            target.write_bytes(valid_payload)
             target.chmod(0o600)
         pending.symlink_to(target)
     elif case == "fifo":
@@ -861,10 +1130,10 @@ def _publish_invalid_pending(root: Path, case: str) -> Path:
     elif case == "directory":
         pending.mkdir(mode=0o600)
     else:
-        pending.write_bytes(b"wrong\n" if case == "payload" else b"pending\n")
+        pending.write_bytes(b"wrong\n" if case == "payload" else valid_payload)
         pending.chmod(0o644 if case == "mode" else 0o600)
         if case == "hardlink":
-            os.link(pending, base / "timer-enable.pending.peer")
+            os.link(pending, base / f"{name}.peer")
         elif case == "owner":
             _run_isolated_root(root, "chown", "1:1", pending, check=True)
     return pending
@@ -1012,6 +1281,44 @@ def test_enable_timer_never_replays_or_clears_invalid_pending(
     assert (root / "systemctl-state/active").read_text() == "inactive"
 
 
+@pytest.mark.parametrize(
+    "case",
+    (
+        "dangling-symlink",
+        "valid-symlink",
+        "hardlink",
+        "fifo",
+        "directory",
+        "mode",
+        "owner",
+        "payload",
+    ),
+)
+def test_enable_timer_rejects_every_malformed_armed_entry(
+    tmp_path: Path, case: str
+) -> None:
+    root, helper, approval, environment = _timer_pending_replay_fixture(tmp_path)
+    armed = root / "etc/coop-vikunja-dialog/armed"
+    armed.unlink()
+    armed = _publish_invalid_pending(root, case, name="armed", valid_payload=b"armed\n")
+
+    completed = _run_isolated_root(
+        root,
+        helper,
+        root,
+        approval,
+        check=False,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+
+    assert completed.returncode != 0
+    assert os.path.lexists(armed)
+    assert (root / "systemctl-state/enabled").read_text() == "disabled"
+    assert (root / "systemctl-state/active").read_text() == "inactive"
+
+
 def test_enable_timer_detects_pending_replacement_before_unlink(
     tmp_path: Path,
 ) -> None:
@@ -1087,8 +1394,10 @@ def test_quarantine_is_published_before_disarm_failure(tmp_path: Path) -> None:
     for directory in (base, helper_dir, marker.parent):
         directory.mkdir(parents=True)
     helper = helper_dir / "quarantine"
-    helper.write_bytes((BASE / "quarantine").read_bytes())
-    helper.chmod(0o555)
+    for name in ("quarantine", "evidence-file", "lifecycle-lock"):
+        target = helper_dir / name
+        target.write_bytes((BASE / name).read_bytes())
+        target.chmod(0o555)
     marker.write_text("staged-helper-failpoints-v1\n")
     marker.chmod(0o600)
     (base / "armed").mkdir()
@@ -1132,6 +1441,8 @@ def _tree_mode_hash_snapshot(
         return ()
     for path in sorted((root, *root.rglob("*"))):
         relative = "." if path == root else path.relative_to(root).as_posix()
+        if relative == "var/lib/coop-vikunja-dialog/lifecycle.lock":
+            continue
         metadata = path.lstat()
         if path.is_symlink():
             value = f"symlink:{os.readlink(path)}"
@@ -2221,13 +2532,24 @@ def test_exact_root_lifecycle_rejects_manifest_id_mismatch(
     assert not (tmp_path / case / "etc/coop-vikunja-dialog/armed").exists()
 
 
+def _install_quarantine_helpers(root: Path) -> Path:
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    helpers.mkdir(parents=True, exist_ok=True)
+    for name in ("quarantine", "evidence-file", "lifecycle-lock"):
+        target = helpers / name
+        target.write_bytes((BASE / name).read_bytes())
+        target.chmod(0o555)
+    return helpers / "quarantine"
+
+
 def test_dialog_quarantine_is_persistent_and_activation_is_separate(
     tmp_path: Path,
 ) -> None:
     base = ROOT / "infrastructure" / "vikunja-dialog-systemd"
     root = tmp_path / "root"
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
-    _run_isolated_root(root, base / "quarantine", "set", check=True, env=env)
+    quarantine = _install_quarantine_helpers(root)
+    _run_isolated_root(root, quarantine, "set", check=True, env=env)
     _run_isolated_root(root, base / "verify-quarantine", check=True, env=env)
     assert (root / "etc/coop-vikunja-dialog/restore-quarantine").exists()
     assert not (root / "etc/coop-vikunja-dialog/armed").exists()
@@ -2240,7 +2562,8 @@ def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
     marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
     armed = root / "etc/coop-vikunja-dialog/armed"
-    _run_isolated_root(root, BASE / "quarantine", "set", check=True, env=env)
+    quarantine = _install_quarantine_helpers(root)
+    _run_isolated_root(root, quarantine, "set", check=True, env=env)
     _run_isolated_root(root, BASE / "verify-quarantine", check=True, env=env)
 
     _run_isolated_root(root, "chmod", "0644", marker, check=True)
@@ -2273,15 +2596,16 @@ def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
     assert symlink.returncode != 0
 
 
-def test_quarantine_setter_idempotently_enforces_0600_without_following_symlinks(
+def test_quarantine_setter_repairs_regular_metadata_without_following_symlinks(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "root"
     env = {"DIALOG_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin"}
     marker = root / "etc/coop-vikunja-dialog/restore-quarantine"
-    _run_isolated_root(root, BASE / "quarantine", "set", check=True, env=env)
+    quarantine = _install_quarantine_helpers(root)
+    _run_isolated_root(root, quarantine, "set", check=True, env=env)
     _run_isolated_root(root, "chmod", "0644", marker, check=True)
-    _run_isolated_root(root, BASE / "quarantine", "set", check=True, env=env)
+    _run_isolated_root(root, quarantine, "set", check=True, env=env)
     assert marker.read_bytes() == b"quarantined\n"
     assert _isolated_mode(root, marker) == 0o600
 
@@ -2289,9 +2613,7 @@ def test_quarantine_setter_idempotently_enforces_0600_without_following_symlinks
     victim.write_bytes(b"do-not-touch\n")
     marker.unlink()
     marker.symlink_to(victim)
-    rejected = _run_isolated_root(
-        root, BASE / "quarantine", "set", check=False, env=env
-    )
+    rejected = _run_isolated_root(root, quarantine, "set", check=False, env=env)
     assert rejected.returncode != 0
     assert victim.read_bytes() == b"do-not-touch\n"
 

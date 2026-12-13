@@ -30,6 +30,9 @@ test ${#tree} -eq 40
 case "$generation" in (*[!0-9]*|'0'|'') exit 2;; esac
 base="$root/etc/coop-vikunja-dialog"
 evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
+"$lock" assert "$root"
 "$evidence" absent "$base" rollback-tombstone
 test "$(tr -d '[:space:]' < "$base/source-sha")" = "$sha"
 test -f "$base/source-tree" && test ! -L "$base/source-tree"
@@ -181,10 +184,11 @@ os.replace(tmp,base/"activation.pending")
 directory=os.open(base,os.O_RDONLY|os.O_DIRECTORY)
 os.fsync(directory); os.close(directory)
 PY
+activation_pending_digest=$(sha256sum "$base/activation.pending" | cut -d' ' -f1)
 if ! DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
   DIALOG_ACTIVATION_PATH="$base/activation.pending" \
   "$root/usr/local/libexec/coop-vikunja-dialog/run" register-activation >/dev/null; then
-  rm -f "$base/activation.pending"
+  "$evidence" remove-digest "$base" activation.pending "$activation_pending_digest"
   exit 1
 fi
 failpoint register-after-db-accept
@@ -193,6 +197,6 @@ mv -T -- "$base/activation.pending" "$base/activation.json"
 import os,sys
 fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
 PY
-test -f "$base/restore-quarantine"
+"$evidence" verify "$base" restore-quarantine quarantine
 "$evidence" absent "$base" armed
 echo "activation generation registered; quarantine retained; unarmed; timer disabled"

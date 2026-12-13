@@ -47,6 +47,10 @@ CORE: dict[str, tuple[str, int]] = {
         "infrastructure/vikunja-dialog-systemd/evidence-file",
         0o555,
     ),
+    "lifecycle-lock": (
+        "infrastructure/vikunja-dialog-systemd/lifecycle-lock",
+        0o555,
+    ),
     "rollback": ("infrastructure/vikunja-dialog-systemd/rollback", 0o555),
     "migrate-state": ("infrastructure/vikunja-dialog-systemd/migrate-state", 0o555),
     "rollback-state": ("infrastructure/vikunja-dialog-systemd/rollback-state", 0o555),

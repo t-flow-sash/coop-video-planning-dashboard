@@ -22,6 +22,9 @@ else
   systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
 fi
 base="$root/etc/coop-vikunja-dialog"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
+"$lock" assert "$root"
 rc=0
 "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || rc=1
 "$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || rc=1
@@ -32,40 +35,23 @@ if [ "$rc" -ne 0 ]; then
 fi
 DIALOG_INSTALL_ROOT="$root" DIALOG_SYSTEMCTL="${DIALOG_SYSTEMCTL:-}" \
   "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-/usr/bin/python3 -I -B - "$base" <<'PY'
-import os,pathlib,stat,sys
-base=pathlib.Path(sys.argv[1]); tombstone=base/"rollback-tombstone"
-payload=b"rollback-invalidated-v1\n"
-directory=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
-try:
-    try:
-        fd=os.open("rollback-tombstone",os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,dir_fd=directory)
-    except FileNotFoundError:
-        temporary=f".rollback-tombstone.{os.getpid()}"
-        fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory)
-        try:
-            os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
-        finally: os.close(fd)
-        os.rename(temporary,"rollback-tombstone",src_dir_fd=directory,dst_dir_fd=directory)
-        os.fsync(directory)
-        fd=os.open("rollback-tombstone",os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,dir_fd=directory)
-    try:
-        metadata=os.fstat(fd); actual=os.read(fd,len(payload)+1)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid!=0 or metadata.st_gid!=0 or metadata.st_nlink!=1 or stat.S_IMODE(metadata.st_mode)!=0o600 or actual!=payload:
-            raise PermissionError("rollback tombstone invalid")
-    finally: os.close(fd)
-    for name in (
-        "source-sha","source-tree","activation.json","activation.pending",
-        "activation-smoke-receipt.json","activation-smoke.pending",
-        "activation-smoke-result.pending","arm-receipt.json",
-        "timer-enable-receipt.json","timer-enable.pending","armed","ceremony-id",
-    ):
-        try: os.unlink(name,dir_fd=directory)
-        except FileNotFoundError: pass
-    os.fsync(directory)
-finally:
-    os.close(directory)
-PY
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+"$evidence" ensure "$base" rollback-tombstone tombstone
+remove_fixed_if_present() { "$evidence" absent "$base" "$1" 2>/dev/null || "$evidence" remove "$base" "$1" "$2"; }
+remove_json_if_present() { "$evidence" absent "$base" "$1" 2>/dev/null || "$evidence" remove-json "$base" "$1" "$2"; }
+remove_text_if_present() { "$evidence" absent "$base" "$1" 2>/dev/null || "$evidence" remove-text "$base" "$1" "$2"; }
+remove_json_if_present activation.json activation
+remove_json_if_present activation.pending activation
+remove_json_if_present activation-smoke-receipt.json smoke-receipt
+remove_fixed_if_present activation-smoke.pending pending
+remove_json_if_present activation-smoke-result.pending smoke-result
+remove_json_if_present arm-receipt.json arm-receipt
+remove_json_if_present timer-enable-receipt.json timer-receipt
+remove_fixed_if_present timer-enable.pending pending
+remove_fixed_if_present armed armed
+remove_text_if_present ceremony-id ceremony
+remove_text_if_present source-sha sha
+remove_text_if_present source-tree sha
 DIALOG_INSTALL_ROOT="$root" DIALOG_SYSTEMCTL="${DIALOG_SYSTEMCTL:-}" \
   "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 echo "rollback quarantined and dormant; activation evidence invalidated atomically; reinstall required to publish an attested SHA/tree pair"

@@ -18,6 +18,7 @@ FILES = {
     "arm": "usr/local/libexec/coop-vikunja-dialog/arm",
     "enable-timer": "usr/local/libexec/coop-vikunja-dialog/enable-timer",
     "evidence-file": "usr/local/libexec/coop-vikunja-dialog/evidence-file",
+    "lifecycle-lock": "usr/local/libexec/coop-vikunja-dialog/lifecycle-lock",
     "rollback": "usr/local/libexec/coop-vikunja-dialog/rollback",
     "migrate-state": "usr/local/libexec/coop-vikunja-dialog/migrate-state",
     "rollback-state": "usr/local/libexec/coop-vikunja-dialog/rollback-state",

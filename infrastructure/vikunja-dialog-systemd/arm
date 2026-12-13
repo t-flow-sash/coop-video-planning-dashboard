@@ -6,6 +6,9 @@ root=${DIALOG_INSTALL_ROOT:-${1:-}}
 approval_file=${2:-}
 base="$root/etc/coop-vikunja-dialog"
 evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
+"$lock" assert "$root"
 "$evidence" absent "$base" rollback-tombstone
 failpoint() {
   test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
@@ -24,8 +27,8 @@ if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
   test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
 fi
 test -n "$approval_file"
-if [ -f "$base/arm-receipt.json" ]; then
-  test ! -L "$base/arm-receipt.json" && test ! -L "$approval_file"
+if ! "$evidence" absent "$base" arm-receipt.json 2>/dev/null; then
+  test ! -L "$approval_file"
   test "$(stat -c '%u:%g:%a:%h' "$base/arm-receipt.json")" = "0:0:600:1"
   test "$(stat -c '%u:%g:%a:%h' "$approval_file")" = "0:0:600:1"
   /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
@@ -33,28 +36,18 @@ import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); arm=json.loads((base/"arm-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); smoke=(base/"activation-smoke-receipt.json").read_bytes()
 if supplied!=(json.dumps(arm.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or arm.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke).hexdigest(): raise SystemExit("arm replay mismatch")
 PY
-  /usr/bin/python3 -I -B - "$base" <<'PY'
-import os,pathlib,sys
-base=pathlib.Path(sys.argv[1]); marker=base/"armed"
-if not os.path.lexists(marker):
- fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
- try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
- finally: os.close(fd)
-d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
-PY
-  test ! -L "$base/armed"
-  test "$(stat -c '%u:%g:%a:%h' "$base/armed")" = "0:0:600:1"
-  test "$(cat "$base/armed")" = armed
-  rm -f -- "$base/restore-quarantine"
-  /usr/bin/python3 -I -B - "$base" <<'PY'
-import os,sys
-fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
-PY
+  if "$evidence" absent "$base" restore-quarantine 2>/dev/null; then
+    "$evidence" verify "$base" armed armed
+  else
+    "$evidence" verify "$base" restore-quarantine quarantine
+    "$evidence" ensure "$base" armed armed
+    "$evidence" remove "$base" restore-quarantine quarantine
+  fi
   echo "generation already armed with identical approval; timer unchanged"
   exit 0
 fi
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-test -f "$base/activation-smoke-receipt.json"
+"$evidence" absent "$base" activation-smoke-receipt.json 2>/dev/null && exit 1
 "$evidence" absent "$base" armed
 "$evidence" absent "$base" arm-receipt.json
 /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
@@ -95,19 +88,8 @@ os.replace(tmp,target)
 d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
 PY
 failpoint arm-after-receipt
-/usr/bin/python3 -I -B - "$base" <<'PY'
-import os,pathlib,sys
-base=pathlib.Path(sys.argv[1]); marker=base/"armed"
-if not os.path.lexists(marker):
- fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
- try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
- finally: os.close(fd)
-d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
-PY
+"$evidence" ensure "$base" armed armed
 failpoint arm-after-marker
-rm -f -- "$base/restore-quarantine"
-/usr/bin/python3 -I -B - "$base" <<'PY'
-import os,pathlib,sys
-base=pathlib.Path(sys.argv[1]); fd=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
-PY
+"$evidence" verify "$base" restore-quarantine quarantine
+"$evidence" remove "$base" restore-quarantine quarantine
 echo "generation armed; quarantine removed; timer remains disabled"
