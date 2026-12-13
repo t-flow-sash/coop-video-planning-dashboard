@@ -110,8 +110,8 @@ try:
             os.close(fd)
 finally:
     os.close(base_fd)
-shadow_keys={"schema","outcome","command","ceremony_id","source_sha","baseline_instance_key","baseline_generation","mapping_digest","watermark_digest","state_digest","credential_fingerprint","comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox"}
-zero_fields=("comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox")
+shadow_keys={"schema","outcome","command","ceremony_id","source_sha","baseline_instance_key","baseline_generation","mapping_digest","watermark_digest","state_digest","credential_fingerprint","comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"}
+zero_fields=("comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
 validated=[]
 for name in ("shadow-a.json","shadow-b.json"):
     raw=receipt_payloads[name]

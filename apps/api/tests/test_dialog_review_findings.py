@@ -163,6 +163,11 @@ def _activation(
             "submitted": 0,
             "writes": 0,
             "outbox": 0,
+            "provider_mutations": 0,
+            "calendar_writes": 0,
+            "vikunja_writes": 0,
+            "hermes_writes": 0,
+            "gmail_business_writes": 0,
         }
     )
     for name in RECEIPT_NAMES:
@@ -253,6 +258,11 @@ def _static_shadow_bytes() -> bytes:
             "submitted": 0,
             "writes": 0,
             "outbox": 0,
+            "provider_mutations": 0,
+            "calendar_writes": 0,
+            "vikunja_writes": 0,
+            "hermes_writes": 0,
+            "gmail_business_writes": 0,
         }
     )
 

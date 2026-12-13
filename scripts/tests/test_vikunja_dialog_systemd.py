@@ -54,11 +54,13 @@ def test_service_loads_every_staged_runtime_credential() -> None:
         assert f"LoadCredential={name}:" in unit
 
 
-def test_install_and_rollback_require_exact_sha_tree_pair() -> None:
+def test_install_requires_exact_sha_tree_and_rollback_requires_reinstall_only() -> None:
     install = (BASE / "install-bundle").read_text()
     rollback = (BASE / "rollback").read_text()
     assert "usage: install-bundle <root> <sha> <tree>" in install
-    assert "usage: rollback <root> <sha> <tree>" in rollback
+    assert "usage: rollback <root>" in rollback
+    assert "previous=" not in rollback
+    assert "previous_tree=" not in rollback
     assert '"$root/etc/coop-vikunja-dialog/source-tree"' in rollback
     assert "reinstall required" in rollback
 
@@ -71,6 +73,179 @@ def test_registration_publishes_only_after_database_acceptance() -> None:
     )
     assert 'rm -f "$base/activation.pending"' in script
     assert 'rm -f "$base/activation.json"' not in script
+
+
+def _registration_sandbox(
+    tmp_path: Path, shadow_change: tuple[str, object] | None = None
+):
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    state = root / "var/lib/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    state.mkdir(parents=True)
+    sha, tree = "a" * 40, "b" * 40
+    ceremony = "ceremony-roundtrip-0001"
+    digests = {
+        key: char * 64
+        for key, char in (
+            ("state_digest", "c"),
+            ("binding_digest", "d"),
+            ("watermark_digest", "e"),
+            ("credential_fingerprint", "f"),
+        )
+    }
+    context = {
+        "outcome": "ok",
+        "ceremony_id": ceremony,
+        "baseline_instance_key": "instance",
+        "baseline_generation": 1,
+        **digests,
+    }
+    run = helpers / "run"
+    run.write_text(
+        "#!/bin/sh\nif [ \"$1\" = activation-context ]; then printf '%s\\n' '"
+        + json.dumps(context, sort_keys=True, separators=(",", ":"))
+        + "'; else exit 0; fi\n"
+    )
+    for name in ("quarantine", "verify-quarantine"):
+        path = helpers / name
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+    run.chmod(0o755)
+    (base / "source-sha").write_text(sha + "\n")
+    (base / "source-tree").write_text(tree + "\n")
+    (base / "ceremony-id").write_text(ceremony + "\n")
+    (base / "restore-quarantine").write_text("quarantined\n")
+    receipts = {
+        "migration-receipt.json": {
+            "schema": 1,
+            "source_sha": sha,
+            "ceremony_id": ceremony,
+            "outcome": "ok",
+            "to_version": 9,
+        },
+        "baseline-receipt.json": {
+            "source_sha": sha,
+            "ceremony_id": ceremony,
+            "state": "SEALED",
+            "runs": 0,
+            "drafts": 0,
+            "approvals": 0,
+            "outbox": 0,
+            "cutoff": 0,
+            "denominator": 0,
+            "inventory_digest": "1" * 64,
+            "binding_inventory_digest": "2" * 64,
+        },
+        "review-b-pass.json": {
+            "source_sha": sha,
+            "ceremony_id": ceremony,
+            "verdict": "B-PASS",
+        },
+        "health-receipt.json": {
+            "source_sha": sha,
+            "ceremony_id": ceremony,
+            "outcome": "ok",
+            "command": "preflight",
+            "checks": {
+                "gmail": "attested",
+                "calendar": "attested",
+                "hermes": "attested",
+            },
+        },
+    }
+    shadow = {
+        "schema": 1,
+        "outcome": "shadow",
+        "command": "shadow",
+        "ceremony_id": ceremony,
+        "source_sha": sha,
+        "baseline_instance_key": "instance",
+        "baseline_generation": 1,
+        "mapping_digest": digests["binding_digest"],
+        "watermark_digest": digests["watermark_digest"],
+        "state_digest": digests["state_digest"],
+        "credential_fingerprint": digests["credential_fingerprint"],
+    }
+    for key in (
+        "comments",
+        "inbounds",
+        "bindings",
+        "package_bindings",
+        "mute",
+        "transitions",
+        "send_ready",
+        "approvals",
+        "send_uncertain",
+        "submitted",
+        "writes",
+        "outbox",
+        "provider_mutations",
+        "calendar_writes",
+        "vikunja_writes",
+        "hermes_writes",
+        "gmail_business_writes",
+    ):
+        shadow[key] = 0
+    if shadow_change:
+        key, value = shadow_change
+        if value is None:
+            shadow.pop(key)
+        else:
+            shadow[key] = value
+    receipts["shadow-a.json"] = shadow
+    receipts["shadow-b.json"] = dict(shadow)
+    for name, value in receipts.items():
+        path = base / name
+        path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o600)
+    approval = {
+        "schema": 1,
+        "stage": "register-activation-generation",
+        "platform": "discord",
+        "message_id": "1312345678901234567",
+        "text": "Register generation 1",
+    }
+    approval["text_sha256"] = hashlib.sha256(approval["text"].encode()).hexdigest()
+    approval_path = base / "approval.json"
+    approval_path.write_text(
+        json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    approval_path.chmod(0o600)
+    return root, sha, tree, approval_path
+
+
+def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) -> None:
+    root, sha, tree, approval = _registration_sandbox(tmp_path)
+    result = subprocess.run(
+        [BASE / "register-activation-generation", root, sha, tree, "1", approval],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    activation = json.loads(
+        (root / "etc/coop-vikunja-dialog/activation.json").read_text()
+    )
+    assert activation["source_sha"] == sha
+    assert activation["source_tree"] == tree
+
+
+@pytest.mark.parametrize("change", (("provider_mutations", None), ("unexpected", 0)))
+def test_registration_rejects_missing_or_extra_shadow_fields(
+    tmp_path: Path, change: tuple[str, object]
+) -> None:
+    root, sha, tree, approval = _registration_sandbox(tmp_path, change)
+    result = subprocess.run(
+        [BASE / "register-activation-generation", root, sha, tree, "1", approval],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert not (root / "etc/coop-vikunja-dialog/activation.json").exists()
 
 
 def test_smoke_and_arm_are_crash_recoverable() -> None:
@@ -623,7 +798,10 @@ def test_private_root_probe_bundle_is_complete_and_checkout_independent(
         },
     )
     assert completed.returncode == 0, completed.stderr
-    assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in completed.stdout
+    assert (
+        "DIALOG_STAGED_LIFECYCLE_REGISTER_SMOKE_ARM_TIMER_ROLLBACK_DORMANT_PASS"
+        in completed.stdout
+    )
     assert (
         install_root / "usr/local/share/doc/coop-vikunja-dialog/README.md"
     ).read_bytes() == (bundle / "README.md").read_bytes()
@@ -986,7 +1164,10 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         },
     )
     assert result.returncode == 0, result.stderr
-    assert "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS" in result.stdout
+    assert (
+        "DIALOG_STAGED_LIFECYCLE_REGISTER_SMOKE_ARM_TIMER_ROLLBACK_DORMANT_PASS"
+        in result.stdout
+    )
     assert not (tmp_path / "root/etc/coop-vikunja-dialog/armed").exists()
 
 

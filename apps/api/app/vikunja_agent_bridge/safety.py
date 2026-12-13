@@ -65,6 +65,11 @@ SHADOW_RECEIPT_KEYS = {
     "submitted",
     "writes",
     "outbox",
+    "provider_mutations",
+    "calendar_writes",
+    "vikunja_writes",
+    "hermes_writes",
+    "gmail_business_writes",
 }
 SHADOW_ZERO_FIELDS = (
     "comments",
@@ -79,6 +84,11 @@ SHADOW_ZERO_FIELDS = (
     "submitted",
     "writes",
     "outbox",
+    "provider_mutations",
+    "calendar_writes",
+    "vikunja_writes",
+    "hermes_writes",
+    "gmail_business_writes",
 )
 
 

@@ -77,4 +77,102 @@ PY
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 verify_bundle
 test ! -e "$base/armed"
-printf '%s\n' DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS
+
+# Execute the exact staged helper bytes in a provider-write-free sandbox. The
+# run shim exposes only activation context/registration and one zero-write
+# smoke result; no provider transport exists in this sandbox.
+staged="$root/var/lib/coop-vikunja-dialog/staged-lifecycle"
+rm -rf -- "$staged"
+mkdir -p "$staged/etc/coop-vikunja-dialog" "$staged/usr/local/libexec/coop-vikunja-dialog" \
+  "$staged/var/lib/coop-vikunja-dialog" "$staged/systemctl-state"
+for helper in register-activation-generation activation-smoke arm enable-timer rollback; do
+  cp "$root/usr/local/libexec/coop-vikunja-dialog/$helper" \
+    "$staged/usr/local/libexec/coop-vikunja-dialog/$helper"
+done
+cat > "$staged/usr/local/libexec/coop-vikunja-dialog/quarantine" <<'SH'
+#!/bin/sh
+set -eu
+mkdir -p "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog"
+printf 'quarantined\n' > "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/restore-quarantine"
+chmod 0600 "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/restore-quarantine"
+SH
+cat > "$staged/usr/local/libexec/coop-vikunja-dialog/verify-quarantine" <<'SH'
+#!/bin/sh
+set -eu
+test -f "$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog/restore-quarantine"
+SH
+cat > "$staged/usr/local/libexec/coop-vikunja-dialog/run" <<'PY'
+#!/usr/bin/python3 -IB
+import hashlib,json,os,pathlib,sys
+base=pathlib.Path(os.environ["DIALOG_INSTALL_ROOT"])/"etc/coop-vikunja-dialog"
+if sys.argv[1]=="activation-context":
+ print(json.dumps({"outcome":"ok","ceremony_id":"ceremony-root-stage-0001","baseline_instance_key":"root-stage","baseline_generation":1,"state_digest":"c"*64,"binding_digest":"d"*64,"watermark_digest":"e"*64,"credential_fingerprint":"f"*64},sort_keys=True,separators=(",",":")))
+elif sys.argv[1]=="register-activation":
+ raise SystemExit(0)
+elif sys.argv[1]=="activation-smoke":
+ activation=json.loads((base/"activation.json").read_text())
+ raw=(base/"activation.json").read_bytes()
+ value={"schema":1,"outcome":"ok","command":"activation-smoke","ceremony_id":activation["ceremony_id"],"generation":activation["generation"],"source_sha":activation["source_sha"],"source_tree":activation["source_tree"],"activation_sha256":hashlib.sha256(raw).hexdigest()}
+ for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"): value[key]=0
+ print(json.dumps(value,sort_keys=True,separators=(",",":")))
+else: raise SystemExit(2)
+PY
+cat > "$staged/fake-systemctl" <<'SH'
+#!/bin/sh
+set -eu
+state=${DIALOG_SYSTEMCTL_STATE:?}
+case "$1" in
+ enable) printf enabled > "$state/enabled"; printf active > "$state/active";;
+ disable) printf disabled > "$state/enabled"; printf inactive > "$state/active";;
+ stop) printf inactive > "$state/service";;
+ is-enabled) cat "$state/enabled" 2>/dev/null || printf disabled;;
+ is-active) case "$2" in (*timer) cat "$state/active" 2>/dev/null || printf inactive;; (*) cat "$state/service" 2>/dev/null || printf inactive;; esac;;
+ *) exit 2;;
+esac
+SH
+chmod 0555 "$staged/usr/local/libexec/coop-vikunja-dialog/"* "$staged/fake-systemctl"
+printf disabled > "$staged/systemctl-state/enabled"
+printf inactive > "$staged/systemctl-state/active"
+printf inactive > "$staged/systemctl-state/service"
+hermetic_python - "$staged" "$sha" "$tree" <<'PY'
+import hashlib,json,pathlib,sys
+root=pathlib.Path(sys.argv[1]); sha=sys.argv[2]; tree=sys.argv[3]; base=root/"etc/coop-vikunja-dialog"; ceremony="ceremony-root-stage-0001"
+def put(name,value):
+ p=base/name; p.write_text(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n"); p.chmod(0o600)
+(base/"source-sha").write_text(sha+"\n"); (base/"source-tree").write_text(tree+"\n"); (base/"ceremony-id").write_text(ceremony+"\n"); (base/"restore-quarantine").write_text("quarantined\n")
+for p in (base/"source-sha",base/"source-tree",base/"ceremony-id",base/"restore-quarantine"): p.chmod(0o600)
+put("migration-receipt.json",{"schema":1,"source_sha":sha,"ceremony_id":ceremony,"outcome":"ok","to_version":9})
+put("baseline-receipt.json",{"source_sha":sha,"ceremony_id":ceremony,"state":"SEALED","runs":0,"drafts":0,"approvals":0,"outbox":0,"cutoff":0,"denominator":0,"inventory_digest":"1"*64,"binding_inventory_digest":"2"*64})
+put("review-b-pass.json",{"source_sha":sha,"ceremony_id":ceremony,"verdict":"B-PASS"})
+put("health-receipt.json",{"source_sha":sha,"ceremony_id":ceremony,"outcome":"ok","command":"preflight","checks":{"gmail":"attested","calendar":"attested","hermes":"attested"}})
+shadow={"schema":1,"outcome":"shadow","command":"shadow","ceremony_id":ceremony,"source_sha":sha,"baseline_instance_key":"root-stage","baseline_generation":1,"mapping_digest":"d"*64,"watermark_digest":"e"*64,"state_digest":"c"*64,"credential_fingerprint":"f"*64}
+for key in ("comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"): shadow[key]=0
+put("shadow-a.json",shadow); put("shadow-b.json",shadow)
+for number,stage in enumerate(("register-activation-generation","arm","enable-timer"),start=7):
+ text=f"Approve {stage} in isolated root lifecycle"
+ put(f"{stage}.approval.json",{"schema":1,"stage":stage,"platform":"discord","message_id":f"131234567890123456{number}","text":text,"text_sha256":hashlib.sha256(text.encode()).hexdigest()})
+PY
+export DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state"
+"$staged/usr/local/libexec/coop-vikunja-dialog/register-activation-generation" "$staged" "$sha" "$tree" 1 "$staged/etc/coop-vikunja-dialog/register-activation-generation.approval.json" >/dev/null
+"$staged/usr/local/libexec/coop-vikunja-dialog/activation-smoke" "$staged" >/dev/null
+test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test ! -e "$staged/etc/coop-vikunja-dialog/armed"
+"$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null
+test -f "$staged/etc/coop-vikunja-dialog/armed"
+test ! -e "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test "$(cat "$staged/systemctl-state/enabled")" = disabled
+"$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null
+test "$(cat "$staged/systemctl-state/enabled")" = enabled
+test "$(cat "$staged/systemctl-state/active")" = active
+hermetic_python - "$staged/etc/coop-vikunja-dialog/activation-smoke-receipt.json" <<'PY'
+import json,pathlib,sys
+value=json.loads(pathlib.Path(sys.argv[1]).read_text())
+for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"): assert value[key]==0
+PY
+"$staged/usr/local/libexec/coop-vikunja-dialog/rollback" "$staged" >/dev/null
+test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test "$(cat "$staged/systemctl-state/enabled")" = disabled
+test "$(cat "$staged/systemctl-state/active")" = inactive
+for artifact in activation.json activation-smoke-receipt.json arm-receipt.json timer-enable-receipt.json armed source-sha source-tree; do test ! -e "$staged/etc/coop-vikunja-dialog/$artifact"; done
+verify_bundle
+printf '%s\n' DIALOG_STAGED_LIFECYCLE_REGISTER_SMOKE_ARM_TIMER_ROLLBACK_DORMANT_PASS

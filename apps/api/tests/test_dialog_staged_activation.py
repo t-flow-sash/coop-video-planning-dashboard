@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.vikunja_agent_bridge.runtime import _ShadowGuard
 from app.vikunja_agent_bridge.safety import (
     parse_activation,
     validate_stage_approval,
@@ -219,6 +220,90 @@ def test_activation_smoke_rejects_any_write_attempt(tmp_path: Path, monkeypatch)
     monkeypatch.setattr("app.vikunja_agent_bridge.cli.build_runtime", lambda _database: Runtime())
     with pytest.raises(ValueError, match="activation_smoke_write_attempt"):
         dispatch(["activation-smoke"])
+
+
+def test_activation_smoke_rejects_transport_attempt_even_with_zero_receipt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    database = tmp_path / "bridge.db"
+    migrate(database)
+    monkeypatch.setenv("DIALOG_STATE_DB", str(database))
+    monkeypatch.setenv("DIALOG_QUARANTINE_PATH", str(tmp_path / "restore-quarantine"))
+    monkeypatch.setenv("DIALOG_ACTIVATION_PATH", str(tmp_path / "activation.json"))
+    monkeypatch.setenv("DIALOG_BINDINGS_PATH", str(tmp_path / "bindings.json"))
+    monkeypatch.setenv("DIALOG_SOURCE_SHA", "a" * 40)
+
+    class Gate:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def assert_registered_quarantined(self) -> dict[str, object]:
+            return {"generation": 7}
+
+    class Runtime:
+        gate = type("MutationAttestor", (), {"mutation_attempts": {"vikunja:comment": 1}})()
+
+        def shadow(self) -> dict[str, int]:
+            return {
+                key: 0
+                for key in (
+                    "outbox",
+                    "send_ready",
+                    "send_uncertain",
+                    "writes",
+                    "submitted",
+                    "approvals",
+                    "transitions",
+                    "provider_mutations",
+                    "calendar_writes",
+                    "vikunja_writes",
+                    "hermes_writes",
+                    "gmail_business_writes",
+                )
+            }
+
+    monkeypatch.setattr("app.vikunja_agent_bridge.safety.RuntimeGate", Gate)
+    monkeypatch.setattr("app.vikunja_agent_bridge.cli.build_runtime", lambda _database: Runtime())
+    with pytest.raises(ValueError, match="activation_smoke_transport_mutation_attempt"):
+        dispatch(["activation-smoke"])
+
+
+def test_shadow_guard_is_deny_by_default_and_counts_actual_provider_mutations() -> None:
+    calls: list[str] = []
+
+    class Provider:
+        def read(self) -> str:
+            calls.append("read")
+            return "ok"
+
+        def __getattr__(self, name: str):
+            def mutation(*_args, **_kwargs) -> None:
+                calls.append(name)
+
+            return mutation
+
+    mutations = (
+        "create_video_once",
+        "ensure_video_bucket",
+        "comment",
+        "post_comment",
+        "relate",
+        "update_due",
+        "insert_event",
+        "update_event",
+        "project",
+        "submit",
+        "resolve_unknown",
+        "send_reply",
+        "future_provider_mutation",
+    )
+    guard = _ShadowGuard(Provider(), allowed_reads={"read"})
+    assert guard.read() == "ok"
+    for name in mutations:
+        with pytest.raises(RuntimeError, match=f"shadow_write_attempt:{name}"):
+            getattr(guard, name)()
+    assert guard.attempted == list(mutations)
+    assert calls == ["read"]
 
 
 def test_timer_receipt_is_a_separate_runtime_authorization() -> None:

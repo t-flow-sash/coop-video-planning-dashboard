@@ -1,18 +1,17 @@
 #!/bin/sh
 set -eu
-root=${DIALOG_INSTALL_ROOT:-${1:-}}
-previous=${2:-}
-previous_tree=${3:-}
-if [ -z "$root" ] || [ -z "$previous" ] || [ -z "$previous_tree" ]; then echo "usage: rollback <root> <sha> <tree>" >&2; exit 2; fi
+if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
+  echo "usage: rollback <root>" >&2
+  exit 2
+fi
+root=$1
+systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-case "$previous" in (*[!0-9a-f]*|'') exit 2;; esac
-test ${#previous} -eq 40
-case "$previous_tree" in (*[!0-9a-f]*|'') exit 2;; esac
-test ${#previous_tree} -eq 40
-test -d "$root/opt/coop-vikunja-dialog/releases/$previous"
+"$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
+"$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || true
 # A two-file SHA/tree update cannot be atomic. Remove both attestations and
-# require install-bundle to publish a verified pair for the selected release.
+# require install-bundle to publish a verified pair for a selected release.
 rm -f -- "$root/etc/coop-vikunja-dialog/source-sha" \
   "$root/etc/coop-vikunja-dialog/source-tree"
 rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
@@ -21,4 +20,4 @@ rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
   "$root/etc/coop-vikunja-dialog/arm-receipt.json" \
   "$root/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
   "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
-echo "rollback quarantined $previous/$previous_tree; reinstall required to publish SHA/tree"
+echo "rollback quarantined; reinstall required to publish an attested SHA/tree pair"
