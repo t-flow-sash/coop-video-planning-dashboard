@@ -8,21 +8,63 @@ pytestmark = pytest.mark.no_db
 
 
 def test_master_mute_is_inherited_by_deliverable() -> None:
-    client = LiveVikunja("http://127.0.0.1:3456", "test-token")
     tasks = {
-        20: {"id": 20, "labels": [], "related_tasks": {"parenttask": [{"id": 10}]}},
-        10: {"id": 10, "labels": [{"title": "Mute"}], "related_tasks": {}},
+        20: {"id": 20, "related_tasks": {"parenttask": [{"id": 10}]}},
+        10: {"id": 10, "related_tasks": {}},
     }
-    client._get = lambda path: tasks[int(path.rsplit("/", 1)[1])]  # type: ignore[method-assign]
+
+    class Client:
+        def get_task(self, task_id: int):
+            return tasks[task_id]
+
+        def task_labels(self, task_id: int):
+            return [{"id": 3, "title": "Mute"}] if task_id == 10 else []
+
+    client = LiveVikunja("http://127.0.0.1:3456", "test-token", Client())
 
     assert client.is_muted(20) is True
 
 
-def test_missing_label_shape_fails_closed() -> None:
-    client = LiveVikunja("http://127.0.0.1:3456", "test-token")
-    client._get = lambda _path: {"id": 20, "related_tasks": {}}  # type: ignore[method-assign]
+@pytest.mark.parametrize("labels", [None, {"id": 3}, [{"id": 3}], [{"title": "mute"}]])
+def test_noncanonical_authoritative_label_shape_fails_closed(labels: object) -> None:
+    class Client:
+        def get_task(self, task_id: int):
+            return {"id": task_id, "related_tasks": {}}
+
+        def task_labels(self, task_id: int):
+            return labels
+
+    client = LiveVikunja("http://127.0.0.1:3456", "test-token", Client())
 
     with pytest.raises(ValueError, match="labels_unavailable"):
+        client.is_muted(20)
+
+
+def test_list_or_detail_embedded_labels_do_not_replace_authoritative_endpoint() -> None:
+    class Client:
+        def get_task(self, task_id: int):
+            return {"id": task_id, "labels": None, "related_tasks": {}}
+
+        def task_labels(self, task_id: int):
+            return []
+
+    client = LiveVikunja("http://127.0.0.1:3456", "test-token", Client())
+
+    assert client.is_muted(20) is False
+
+
+@pytest.mark.parametrize("detail", [{"id": 21, "related_tasks": {}}, {"related_tasks": {}}])
+def test_wrong_or_missing_task_detail_identity_fails_closed(detail: dict[str, object]) -> None:
+    class Client:
+        def get_task(self, task_id: int):
+            return detail
+
+        def task_labels(self, task_id: int):
+            return []
+
+    client = LiveVikunja("http://127.0.0.1:3456", "test-token", Client())
+
+    with pytest.raises(ValueError, match="task_identity_invalid"):
         client.is_muted(20)
 
 
