@@ -441,8 +441,8 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
         (helpers / helper).chmod(0o555)
     (helpers / "quarantine").write_text(
         "#!/bin/sh\nset -eu\nbase=$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog\n"
-        "rm -f -- \"$base/armed\"\nprintf 'quarantined\\n' > \"$base/restore-quarantine\"\n"
-        "chmod 0600 \"$base/restore-quarantine\"\n"
+        'rm -f -- "$base/armed"\nprintf \'quarantined\\n\' > "$base/restore-quarantine"\n'
+        'chmod 0600 "$base/restore-quarantine"\n'
     )
     (helpers / "quarantine").chmod(0o555)
     text = "Approve enable-timer compensation regression"
@@ -455,7 +455,9 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }
     approval_path = base / "approval.json"
-    approval_path.write_text(json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n")
+    approval_path.write_text(
+        json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n"
+    )
     activation = b'{"approval":{"message_id":"1312345678901234567"}}\n'
     arm = b'{"approval":{"message_id":"1312345678901234568"}}\n'
     (base / "activation.json").write_bytes(activation)
@@ -471,7 +473,9 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
     (base / "armed").write_text("armed\n")
     for artifact in base.iterdir():
         artifact.chmod(0o600)
-    (state / "enabled").write_text("enabled" if mode == "stale-inconsistent" else "disabled")
+    (state / "enabled").write_text(
+        "enabled" if mode == "stale-inconsistent" else "disabled"
+    )
     (state / "active").write_text("inactive")
     (state / "service").write_text("inactive")
     (state / "mode").write_text(mode)
@@ -523,9 +527,10 @@ else: raise SystemExit(2)
     assert (base / "timer-enable-receipt.json").exists()
     assert (base / "restore-quarantine").read_text() == "quarantined\n"
     assert not (base / "armed").exists()
-    assert 'export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"' in (
-        helpers / "run"
-    ).read_text()
+    assert (
+        'export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"'
+        in (helpers / "run").read_text()
+    )
     runtime = subprocess.run(
         [helpers / "run", "health"],
         check=False,
