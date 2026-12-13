@@ -18,10 +18,19 @@ test ${#sha} -eq 40
 case "$tree" in (*[!0-9a-f]*) echo tree_invalid >&2; exit 2;; esac
 test ${#tree} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+src_identity=$(stat -c '%d:%i:%f:%u:%g:%h' "$src")
+assert_bundle_source() {
+  test ! -L "$src" && test -d "$src"
+  test "$(stat -c '%d:%i:%f:%u:%g:%h' "$src")" = "$src_identity" || {
+    echo bundle_source_rebound >&2
+    exit 1
+  }
+}
 lock="$src/lifecycle-lock"
 if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
 "$lock" assert "$lock_root"
 hermetic_python "$src/verify-private-bundle" "$src" >/dev/null
+assert_bundle_source
 release_parent="$root/opt/coop-vikunja-dialog/releases"
 release_target="$release_parent/$sha"
 for component in "$root" "$root/opt" "$root/opt/coop-vikunja-dialog" "$release_parent"; do
@@ -116,7 +125,9 @@ if [ -n "$existing" ]; then
   (cd "$root" && tar -cf "$backup/existing.tar" $existing)
 fi
 failpoint after-backup
+assert_bundle_source
 hermetic_python "$src/release-tree" stage "$src" "$stage"
+assert_bundle_source
 publish_attempted=1
 hermetic_python "$src/release-tree" publish "$stage" "$release_target" "$publish_kind"
 failpoint after-release
@@ -159,6 +170,7 @@ failpoint before-quarantine
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 (cd "$root" && sha256sum -c usr/local/share/coop-vikunja-dialog/expected-release.sha256)
+assert_bundle_source
 failpoint after-verification
 trap - EXIT HUP INT TERM
 cleanup

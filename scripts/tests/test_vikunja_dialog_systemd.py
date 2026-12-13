@@ -2679,6 +2679,29 @@ def _private_bundle_snapshot(bundle: Path) -> tuple[tuple[str, str, int], ...]:
     return tuple(snapshot)
 
 
+@pytest.mark.parametrize("race", ("manifest", "member", "bundle", "ancestor"))
+def test_private_bundle_reader_rejects_manifest_member_and_directory_races(
+    tmp_path: Path, race: str
+) -> None:
+    bundle = _build_private_root_probe_bundle(tmp_path / "race-bundle")
+    marker = tmp_path / ".dialog-secure-snapshot-test-root"
+    marker.write_text("dialog-secure-snapshot-test-v1\n")
+    marker.chmod(0o600)
+    completed = subprocess.run(
+        [str(bundle / "verify-private-bundle"), str(bundle)],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "DIALOG_SECURE_SNAPSHOT_TEST_RACE": race,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        },
+    )
+    assert completed.returncode != 0
+
+
 def _malicious_python_env(bundle: Path, poison: Path) -> dict[str, str]:
     poison.mkdir(mode=0o700)
     (poison / "sitecustomize.py").write_text(

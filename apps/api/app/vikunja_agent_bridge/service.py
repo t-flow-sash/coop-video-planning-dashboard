@@ -552,7 +552,13 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
                 master
             ) or binding.package_master_id in all_relation_ids(video):
                 raise ValueError("package_master_video_relation_forbidden")
-    gmail = HttpGmailTransport()
+    from app.vikunja_agent_bridge.safety import gmail_credential_snapshot
+
+    credential = gmail_credential_snapshot(dict(os.environ))
+    gmail = HttpGmailTransport(
+        credential_snapshot=credential,
+        expected_credential_digest=credential.digest,
+    )
     gmail.access_token()  # refresh plus live /profile fingerprint attestation
     calendar_id = os.environ["GOOGLE_CALENDAR_ID"]
     GoogleCalendarClient(gmail).attest_calendar(calendar_id)

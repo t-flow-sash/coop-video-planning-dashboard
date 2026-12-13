@@ -14,7 +14,10 @@ import os
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from app.vikunja_agent_bridge.safety import GmailCredentialSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +129,25 @@ def _body_text(payload: dict[str, object]) -> str:
 
 
 class HttpGmailTransport:
-    def __init__(self, http: HttpTransport | None = None, token_path: str | None = None) -> None:
+    def __init__(
+        self,
+        http: HttpTransport | None = None,
+        token_path: str | None = None,
+        *,
+        credential_snapshot: GmailCredentialSnapshot | None = None,
+        expected_credential_digest: str | None = None,
+    ) -> None:
         self._http = http or UrllibTransport()
         self._token_path = token_path or os.environ.get("GMAIL_AUTHORIZED_USER_PATH", "")
+        if credential_snapshot is None:
+            from app.vikunja_agent_bridge.safety import gmail_credential_snapshot
+
+            values = dict(os.environ)
+            if token_path is not None:
+                values["GMAIL_AUTHORIZED_USER_PATH"] = token_path
+            credential_snapshot = gmail_credential_snapshot(values)
+        self._credential_snapshot: GmailCredentialSnapshot | None = credential_snapshot
+        self._expected_credential_digest = expected_credential_digest or credential_snapshot.digest
         self._access_token: str | None = None
 
     def _request(
@@ -144,19 +163,17 @@ class HttpGmailTransport:
         return self._http.request(method, url, headers=headers, body=body)
 
     def _credentials(self) -> dict[str, str]:
-        if not self._token_path:
+        snapshot = self._credential_snapshot
+        if snapshot is None:
             raise GmailSendError("gmail_credentials_missing")
-        try:
-            with open(self._token_path, encoding="utf-8") as handle:
-                loaded = json.loads(handle.read())
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise GmailSendError("gmail_credentials_missing") from error
-        if not isinstance(loaded, dict):
-            raise GmailSendError("gmail_credentials_missing")
-        required = ("client_id", "client_secret", "refresh_token")
-        if any(not isinstance(loaded.get(key), str) or not loaded[key] for key in required):
-            raise GmailSendError("gmail_credentials_missing")
-        return {key: str(loaded[key]) for key in required}
+        observed = hashlib.sha256(snapshot.canonical).hexdigest()
+        if observed != snapshot.digest or observed != self._expected_credential_digest:
+            raise GmailSendError("gmail_credential_binding_drift")
+        return {
+            "client_id": snapshot.client_id,
+            "client_secret": snapshot.client_secret,
+            "refresh_token": snapshot.refresh_token,
+        }
 
     def _refresh(self) -> str:
         if self._access_token:
@@ -170,6 +187,8 @@ class HttpGmailTransport:
                 "grant_type": "refresh_token",
             }
         )
+        self._credential_snapshot = None
+        del creds
         try:
             status, payload = self._request(
                 "POST",

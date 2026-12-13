@@ -41,7 +41,7 @@ Zusätzlich CI-Gates aus `.github/workflows/ci.yml`, Container-Build, Non-root/r
 - Identity: `DIALOG_HUMAN_USER_ID`, `DIALOG_BOT_USER_ID`, `DIALOG_REQUIRE_IDENTITY=1`;
 - Vikunja: URL, Bot-Token, Coop-Projekt/View, HA-Video-Projekt/View/Bucket;
 - Hermes: Runs-URL und API-Key;
-- Gmail: separate root-owned Datei `gmail-authorized-user.json` als systemd Credential, SHA-256-Fingerprint des erwarteten Accounts und stabiler `GMAIL_SOURCE_ID` für `[IN]`/`[OUT]`-Provenienz. Ein frei wählbarer Credential-Pfad in `runtime.env` wird abgewiesen;
+- Gmail: separate root-owned Datei `gmail-authorized-user.json` als systemd Credential, SHA-256-Fingerprint des erwarteten Accounts und stabiler `GMAIL_SOURCE_ID` für `[IN]`/`[OUT]`-Provenienz. Der Safety-Gate liest genau einen ancestor- und entry-gebundenen kanonischen Snapshot; OAuth Refresh verwendet nur diese bereits attestierten Bytes und öffnet den Pfad nicht erneut. Ein frei wählbarer Credential-Pfad in `runtime.env` wird abgewiesen;
 - Safety: `DIALOG_ACTIVATION_PATH`, `DIALOG_QUARANTINE_PATH`; der Installer entfernt jede alte Activation und hinterlässt ausschließlich die Quarantäne. Eine Activation entsteht erst nach vollständiger Ceremony-Prüfung.
 
 Werte nie ausgeben. Nur Existenz, Eigentümer/Modus und nicht umkehrbare Fingerprints attestieren.

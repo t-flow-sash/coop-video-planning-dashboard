@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -13,6 +14,16 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+_snapshot_spec = importlib.util.spec_from_file_location(
+    "dialog_secure_snapshot", Path(__file__).with_name("secure_snapshot.py")
+)
+if _snapshot_spec is None or _snapshot_spec.loader is None:
+    raise RuntimeError("secure_snapshot_import_failed")
+_snapshot_module = importlib.util.module_from_spec(_snapshot_spec)
+sys.modules[_snapshot_spec.name] = _snapshot_module
+_snapshot_spec.loader.exec_module(_snapshot_module)
+secure_read = _snapshot_module.secure_read
 
 RUNTIME_PREFIX = "runtime/apps/api/app/"
 RENAME_EXCHANGE = 2
@@ -77,18 +88,8 @@ def open_beneath(root_fd: int, relative: str, *, directory: bool = False) -> int
         os.close(current)
 
 
-def secure_manifest(bundle_fd: int) -> dict[str, dict[str, Any]]:
-    descriptor = open_beneath(bundle_fd, "private-bundle.json")
-    try:
-        metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or stat.S_IMODE(metadata.st_mode) != 0o444
-        ):
-            raise PermissionError("private_manifest_metadata_invalid")
-        value: Any = json.loads(read_fd(descriptor).decode("utf-8"))
-    finally:
-        os.close(descriptor)
+def secure_manifest(raw: bytes) -> dict[str, dict[str, Any]]:
+    value: Any = json.loads(raw.decode("utf-8"))
     if (
         not isinstance(value, dict)
         or value.get("schema") != 1
@@ -202,29 +203,42 @@ def stage(bundle: Path, destination: Path) -> None:
     if destination.parent.is_symlink() or not destination.parent.is_dir():
         raise PermissionError("stage_parent_invalid")
     destination.mkdir(mode=0o700)
-    bundle_fd = os.open(
-        bundle, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+    bundle = bundle if bundle.is_absolute() else Path.cwd() / bundle
+    manifest_path = bundle / "private-bundle.json"
+    manifest = secure_read(
+        manifest_path,
+        expected_uid=os.geteuid(),
+        expected_gid=os.getegid(),
+        expected_mode=0o444,
+        maximum=4_194_304,
     )
     stage_fd = os.open(
         destination, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
     )
     expected: dict[str, str] = {}
     try:
-        runtime = secure_manifest(bundle_fd)
+        runtime = secure_manifest(manifest.payload)
         for key, item in runtime.items():
             if not isinstance(item, dict) or item.get("mode") != "0444":
                 raise ValueError("runtime_manifest_invalid")
-            source = open_beneath(bundle_fd, key)
-            try:
-                metadata = os.fstat(source)
-                payload = read_fd(source)
-            finally:
-                os.close(source)
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or stat.S_IMODE(metadata.st_mode) != 0o444
-                or hashlib.sha256(payload).hexdigest() != item.get("sha256")
-            ):
+            current_manifest = secure_read(
+                manifest_path,
+                expected_uid=os.geteuid(),
+                expected_gid=os.getegid(),
+                expected_mode=0o444,
+                maximum=4_194_304,
+            )
+            if current_manifest.identity != manifest.identity or current_manifest.payload != manifest.payload:
+                raise PermissionError("private_bundle_rebound")
+            source = secure_read(
+                bundle / key,
+                expected_uid=os.geteuid(),
+                expected_gid=os.getegid(),
+                expected_mode=0o444,
+                maximum=16_777_216,
+            )
+            payload = source.payload
+            if hashlib.sha256(payload).hexdigest() != item.get("sha256"):
                 raise PermissionError("runtime_source_invalid")
             relative = f"apps/api/app/{key[len(RUNTIME_PREFIX) :]}"
             write_exclusive(stage_fd, relative, payload)
@@ -235,9 +249,17 @@ def stage(bundle: Path, destination: Path) -> None:
         ).encode()
         write_exclusive(stage_fd, "apps/api/runtime.sha256", checksum)
         expected["apps/api/runtime.sha256"] = hashlib.sha256(checksum).hexdigest()
+        final_manifest = secure_read(
+            manifest_path,
+            expected_uid=os.geteuid(),
+            expected_gid=os.getegid(),
+            expected_mode=0o444,
+            maximum=4_194_304,
+        )
+        if final_manifest.identity != manifest.identity or final_manifest.payload != manifest.payload:
+            raise PermissionError("private_bundle_rebound")
     finally:
         os.close(stage_fd)
-        os.close(bundle_fd)
 
     actual = inventory(destination)
     if set(actual) != set(expected) or any(

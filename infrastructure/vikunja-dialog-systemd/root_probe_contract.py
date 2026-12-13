@@ -32,6 +32,10 @@ CORE: dict[str, tuple[str, int]] = {
         "infrastructure/vikunja-dialog-systemd/release-tree",
         0o555,
     ),
+    "secure_snapshot.py": (
+        "infrastructure/vikunja-dialog-systemd/secure_snapshot.py",
+        0o444,
+    ),
     "activate": ("infrastructure/vikunja-dialog-systemd/activate", 0o555),
     "register-activation-generation": (
         "infrastructure/vikunja-dialog-systemd/register-activation-generation",

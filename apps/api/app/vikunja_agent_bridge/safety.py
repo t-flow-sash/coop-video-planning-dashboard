@@ -7,11 +7,13 @@ import json
 import os
 import re
 import sqlite3
-import stat
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from app.vikunja_agent_bridge.secure_snapshot import secure_bundle, secure_read
 
 ACTIVATION_KEYS = {
     "schema",
@@ -189,67 +191,19 @@ def _secure_bytes(
     expected_mode: int = 0o600,
     maximum: int = 1_048_576,
 ) -> bytes:
-    directory_fd = -1
-    descriptor = -1
     try:
-        directory_fd = os.open(
-            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-        )
-        descriptor = os.open(
-            path.name,
-            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
-            dir_fd=directory_fd,
-        )
-    except OSError as error:
-        if directory_fd >= 0:
-            os.close(directory_fd)
-        raise ValueError("activation_invalid") from error
-    try:
-        before = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_uid != expected_uid
-            or before.st_gid != expected_gid
-            or before.st_nlink != 1
-            or stat.S_IMODE(before.st_mode) != expected_mode
-            or not 1 <= before.st_size <= maximum
-        ):
-            raise ValueError("activation_invalid")
-        payload = b""
-        while chunk := os.read(descriptor, 65536):
-            payload += chunk
-        if _SECURE_READ_RACE_HOOK is not None:
-            _SECURE_READ_RACE_HOOK(path, "after-read")
-        after = os.fstat(descriptor)
-        try:
-            current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
-        except OSError as error:
+        return secure_read(
+            path,
+            expected_uid=expected_uid,
+            expected_gid=expected_gid,
+            expected_mode=expected_mode,
+            maximum=maximum,
+            hook=_SECURE_READ_RACE_HOOK,
+        ).payload
+    except (OSError, PermissionError, ValueError) as error:
+        if "rebound" in str(error):
             raise ValueError("activation_changed_during_read") from error
-
-        def identity(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
-            return (
-                value.st_dev,
-                value.st_ino,
-                value.st_mode,
-                value.st_uid,
-                value.st_gid,
-                value.st_nlink,
-            )
-
-        if (
-            identity(before) != identity(after)
-            or identity(after) != identity(current)
-            or (
-                before.st_size,
-                before.st_mtime_ns,
-            )
-            != (after.st_size, after.st_mtime_ns)
-        ):
-            raise ValueError("activation_changed_during_read")
-        return payload
-    finally:
-        os.close(descriptor)
-        os.close(directory_fd)
+        raise ValueError("activation_invalid") from error
 
 
 def validate_stage_approval(
@@ -355,71 +309,22 @@ def receipt_bundle_digest(
     shadow_context: dict[str, object] | None = None,
 ) -> str:
     try:
-        directory_fd = os.open(
-            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        payloads = secure_bundle(
+            directory,
+            RECEIPT_NAMES,
+            expected_uid=expected_uid,
+            expected_gid=expected_gid,
+            expected_mode=expected_mode,
+            maximum=1_048_576,
+            directory_modes={0o700, 0o750},
+            hook=_SECURE_READ_RACE_HOOK,
         )
-    except OSError as error:
+    except (OSError, PermissionError, ValueError) as error:
+        if "rebound" in str(error):
+            raise ValueError("receipt_bundle_changed") from error
         raise ValueError("receipt_bundle_invalid") from error
     try:
-        metadata = os.fstat(directory_fd)
-        if (
-            not stat.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != expected_uid
-            or metadata.st_gid != expected_gid
-            or stat.S_IMODE(metadata.st_mode) not in {0o700, 0o750}
-        ):
-            raise ValueError("receipt_bundle_invalid")
-        hashes: dict[str, str] = {}
-        payloads: dict[str, bytes] = {}
-        for name in RECEIPT_NAMES:
-            try:
-                descriptor = os.open(
-                    name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd
-                )
-            except OSError as error:
-                raise ValueError("receipt_bundle_invalid") from error
-            try:
-                item = os.fstat(descriptor)
-                if (
-                    not stat.S_ISREG(item.st_mode)
-                    or item.st_uid != expected_uid
-                    or item.st_gid != expected_gid
-                    or item.st_nlink != 1
-                    or stat.S_IMODE(item.st_mode) != expected_mode
-                    or not 1 <= item.st_size <= 1_048_576
-                ):
-                    raise ValueError("receipt_bundle_invalid")
-                payload = b""
-                while chunk := os.read(descriptor, 65536):
-                    payload += chunk
-                if _SECURE_READ_RACE_HOOK is not None:
-                    _SECURE_READ_RACE_HOOK(directory / name, "after-read")
-                after = os.fstat(descriptor)
-                try:
-                    current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                except OSError as error:
-                    raise ValueError("receipt_bundle_changed") from error
-
-                def identity(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
-                    return (
-                        value.st_dev,
-                        value.st_ino,
-                        value.st_mode,
-                        value.st_uid,
-                        value.st_gid,
-                        value.st_nlink,
-                    )
-
-                if (
-                    identity(item) != identity(after)
-                    or identity(after) != identity(current)
-                    or (item.st_size, item.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
-                ):
-                    raise ValueError("receipt_bundle_changed")
-                hashes[name] = _sha256(payload)
-                payloads[name] = payload
-            finally:
-                os.close(descriptor)
+        hashes = {name: _sha256(payload) for name, payload in payloads.items()}
         try:
             shadow, _shadow_digest = validate_shadow_pair(
                 payloads["shadow-a.json"], payloads["shadow-b.json"]
@@ -431,8 +336,8 @@ def receipt_bundle_digest(
         except ValueError as error:
             raise ValueError("receipt_bundle_invalid") from error
         return _sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode())
-    finally:
-        os.close(directory_fd)
+    except (OSError, PermissionError) as error:
+        raise ValueError("receipt_bundle_invalid") from error
 
 
 def load_binding_inventory(
@@ -497,7 +402,16 @@ def _runtime_url(values: dict[str, str], key: str) -> str:
     return raw.rstrip("/")
 
 
-def _gmail_credential_identity(values: dict[str, str]) -> str:
+@dataclass(frozen=True)
+class GmailCredentialSnapshot:
+    canonical: bytes
+    digest: str
+    client_id: str
+    client_secret: str
+    refresh_token: str
+
+
+def gmail_credential_snapshot(values: dict[str, str]) -> GmailCredentialSnapshot:
     raw_path = values.get("GMAIL_AUTHORIZED_USER_PATH", "")
     mode_raw = values.get("DIALOG_CREDENTIAL_MODE", values.get("DIALOG_EVIDENCE_MODE", "600"))
     try:
@@ -535,10 +449,20 @@ def _gmail_credential_identity(values: dict[str, str]) -> str:
         ).encode()
     except (TypeError, ValueError) as error:
         raise ValueError("credential_fingerprint_invalid") from error
-    return _sha256(canonical)
+    return GmailCredentialSnapshot(
+        canonical=canonical,
+        digest=_sha256(canonical),
+        client_id=loaded["client_id"],
+        client_secret=loaded["client_secret"],
+        refresh_token=loaded["refresh_token"],
+    )
 
 
-def credential_fingerprint(environment: dict[str, str] | None = None) -> str:
+def credential_fingerprint(
+    environment: dict[str, str] | None = None,
+    *,
+    gmail_snapshot: GmailCredentialSnapshot | None = None,
+) -> str:
     values = dict(os.environ if environment is None else environment)
     required_strings = (
         "VIKUNJA_TOKEN",
@@ -560,7 +484,9 @@ def credential_fingerprint(environment: dict[str, str] | None = None) -> str:
         },
         "gmail": {
             "account_sha256": account,
-            "authorized_user_credential_sha256": _gmail_credential_identity(values),
+            "authorized_user_credential_sha256": (
+                gmail_snapshot or gmail_credential_snapshot(values)
+            ).digest,
             "source_id": source_id,
         },
         "google": {"calendar_id": values["GOOGLE_CALENDAR_ID"]},
@@ -780,6 +706,7 @@ class RuntimeGate:
         receipt_directory: str | Path | None = None,
         evidence_mode: int = 0o600,
         source_tree: str | None = None,
+        gmail_snapshot: GmailCredentialSnapshot | None = None,
     ) -> None:
         self.database = Path(database)
         self.activation_path = Path(activation_path)
@@ -791,6 +718,7 @@ class RuntimeGate:
         self.activation_owner_gid = activation_owner_gid
         self.evidence_mode = evidence_mode
         self.source_tree = source_tree or (environment or {}).get("DIALOG_SOURCE_TREE", "")
+        self.gmail_snapshot = gmail_snapshot
         self.receipt_directory = (
             Path(receipt_directory)
             if receipt_directory is not None
@@ -827,7 +755,7 @@ class RuntimeGate:
             raise ValueError("activation_binding_drift")
         if self.environment is not None and value[
             "credential_fingerprint"
-        ] != credential_fingerprint(self.environment):
+        ] != credential_fingerprint(self.environment, gmail_snapshot=self.gmail_snapshot):
             raise ValueError("activation_binding_drift")
         if value["state_digest"] != control_state_digest(self.database):
             raise ValueError("activation_state_drift")

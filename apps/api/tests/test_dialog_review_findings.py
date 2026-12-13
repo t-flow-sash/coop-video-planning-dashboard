@@ -973,3 +973,81 @@ def test_runtime_gate_rejects_old_unlinked_activation_bytes(
     )
     with pytest.raises(ValueError, match="activation_changed_during_read"):
         gate.assert_armed()
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "activation.json",
+        "activation-smoke-receipt.json",
+        "arm-receipt.json",
+        "armed",
+        "timer-enable-receipt.json",
+        "bindings.json",
+        "gmail-authorized-user.json",
+    ),
+)
+@pytest.mark.parametrize("replace", ("parent", "ancestor"))
+def test_secure_lifecycle_reader_rejects_directory_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: str, name: str
+) -> None:
+    ancestor = tmp_path / "ancestor"
+    parent = ancestor / "evidence"
+    parent.mkdir(parents=True)
+    path = parent / name
+    path.write_bytes(b"trusted\n")
+    path.chmod(0o600)
+
+    def race(observed: Path, stage: str) -> None:
+        if observed != path or stage != "after-read":
+            return
+        target = parent if replace == "parent" else ancestor
+        detached = target.with_name(target.name + ".detached")
+        target.rename(detached)
+        target.mkdir(parents=True)
+        replacement_parent = target if replace == "parent" else target / "evidence"
+        replacement_parent.mkdir(exist_ok=True)
+        replacement = replacement_parent / path.name
+        replacement.write_bytes(b"trusted\n")
+        replacement.chmod(0o600)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", race)
+    with pytest.raises(ValueError, match="activation_changed_during_read"):
+        _secure_bytes(path, expected_uid=os.geteuid(), expected_gid=os.getegid())
+
+
+@pytest.mark.parametrize("replace", ("bundle", "ancestor"))
+def test_receipt_bundle_rejects_directory_rebind_between_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: str
+) -> None:
+    ancestor = tmp_path / "ancestor"
+    receipt_dir = ancestor / "receipts"
+    receipt_dir.mkdir(parents=True, mode=0o700)
+    for name in RECEIPT_NAMES:
+        path = receipt_dir / name
+        path.write_bytes(
+            _static_shadow_bytes() if name in {"shadow-a.json", "shadow-b.json"} else name.encode()
+        )
+        path.chmod(0o600)
+    raced = False
+
+    def race(observed: Path, stage: str) -> None:
+        nonlocal raced
+        if raced or observed != receipt_dir / RECEIPT_NAMES[0] or stage != "after-read":
+            return
+        raced = True
+        target = receipt_dir if replace == "bundle" else ancestor
+        detached = target.with_name(target.name + ".detached")
+        target.rename(detached)
+        target.mkdir(parents=True)
+        replacement_dir = target if replace == "bundle" else target / "receipts"
+        replacement_dir.mkdir(exist_ok=True, mode=0o700)
+        detached_dir = detached if replace == "bundle" else detached / "receipts"
+        for name in RECEIPT_NAMES:
+            replacement = replacement_dir / name
+            replacement.write_bytes((detached_dir / name).read_bytes())
+            replacement.chmod(0o600)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", race)
+    with pytest.raises(ValueError, match="receipt_bundle_changed"):
+        receipt_bundle_digest(receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid())

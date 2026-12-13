@@ -3,37 +3,81 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import stat
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
+
+_snapshot_spec = importlib.util.spec_from_file_location(
+    "dialog_secure_snapshot", Path(__file__).with_name("secure_snapshot.py")
+)
+if _snapshot_spec is None or _snapshot_spec.loader is None:
+    raise RuntimeError("secure_snapshot_import_failed")
+_snapshot_module = importlib.util.module_from_spec(_snapshot_spec)
+sys.modules[_snapshot_spec.name] = _snapshot_module
+_snapshot_spec.loader.exec_module(_snapshot_module)
+FileSnapshot = _snapshot_module.FileSnapshot
+snapshot_read = _snapshot_module.secure_read
 
 HEX64 = re.compile(r"[0-9a-f]{64}")
 KEY = re.compile(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")
 SOURCE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")
 
 
-def secure_read(path: Path, *, mode: int, owner: int, maximum: int) -> bytes:
-    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != owner
-            or metadata.st_gid != os.getegid()
-            or stat.S_IMODE(metadata.st_mode) != mode
-            or metadata.st_size > maximum
-        ):
-            raise PermissionError(f"bundle_artifact_metadata_invalid:{path.name}")
-        chunks: list[bytes] = []
-        while chunk := os.read(descriptor, 65536):
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
+_RACE_DONE = False
+
+
+def _race_hook(path: Path, stage: str) -> None:
+    global _RACE_DONE
+    race = os.environ.get("DIALOG_SECURE_SNAPSHOT_TEST_RACE", "")
+    if not race or _RACE_DONE:
+        return
+    bundle = next((parent for parent in path.parents if parent.name == "race-bundle"), None)
+    marker = bundle.parent / ".dialog-secure-snapshot-test-root" if bundle else None
+    if (
+        stage != "after-read"
+        or bundle is None
+        or marker is None
+        or marker.is_symlink()
+        or not marker.is_file()
+        or marker.read_bytes() != b"dialog-secure-snapshot-test-v1\n"
+        or race not in {"manifest", "member", "bundle", "ancestor"}
+        or (race == "member" and path.name != "safety.py")
+        or (race != "member" and path.name != "private-bundle.json")
+    ):
+        return
+    _RACE_DONE = True
+    if race in {"manifest", "member"}:
+        replacement = path.with_name(f".replacement-{path.name}")
+        replacement.write_bytes(path.read_bytes())
+        replacement.chmod(stat.S_IMODE(path.stat().st_mode))
+        replacement.replace(path)
+        return
+    target = bundle if race == "bundle" else bundle.parent
+    detached = target.with_name(f"{target.name}.detached")
+    target.rename(detached)
+    if race == "bundle":
+        shutil.copytree(detached, target, copy_function=shutil.copy2)
+    else:
+        target.mkdir()
+        shutil.copytree(detached / bundle.name, target / bundle.name, copy_function=shutil.copy2)
+
+
+def secure_read(path: Path, *, mode: int, owner: int, maximum: int) -> FileSnapshot:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    return snapshot_read(
+        absolute,
+        expected_uid=owner,
+        expected_gid=os.getegid(),
+        expected_mode=mode,
+        maximum=maximum,
+        hook=_race_hook,
+    )
 
 
 def parse_manifest(raw: bytes) -> dict[str, dict[str, object]]:
@@ -76,10 +120,10 @@ def validate(root: Path) -> None:
     if stat.S_IMODE(root.stat().st_mode) & 0o222:
         raise PermissionError("private_bundle_root_writable")
     owner = os.geteuid()
-    manifest_raw = secure_read(
+    manifest = secure_read(
         root / "private-bundle.json", mode=0o444, owner=owner, maximum=4_194_304
     )
-    artifacts = parse_manifest(manifest_raw)
+    artifacts = parse_manifest(manifest.payload)
     actual: set[str] = set()
     for path in root.rglob("*"):
         relative = path.relative_to(root).as_posix()
@@ -96,10 +140,20 @@ def validate(root: Path) -> None:
     if actual != expected:
         raise PermissionError("private_bundle_inventory_mismatch")
     for key, item in artifacts.items():
+        current_manifest = secure_read(
+            root / "private-bundle.json", mode=0o444, owner=owner, maximum=4_194_304
+        )
+        if current_manifest.identity != manifest.identity or current_manifest.payload != manifest.payload:
+            raise PermissionError("private_bundle_root_rebound")
         mode = int(str(item["mode"]), 8)
-        payload = secure_read(root / key, mode=mode, owner=owner, maximum=16_777_216)
-        if hashlib.sha256(payload).hexdigest() != item["sha256"]:
+        artifact = secure_read(root / key, mode=mode, owner=owner, maximum=16_777_216)
+        if hashlib.sha256(artifact.payload).hexdigest() != item["sha256"]:
             raise PermissionError(f"private_bundle_hash_mismatch:{key}")
+    final_manifest = secure_read(
+        root / "private-bundle.json", mode=0o444, owner=owner, maximum=4_194_304
+    )
+    if final_manifest.identity != manifest.identity or final_manifest.payload != manifest.payload:
+        raise PermissionError("private_bundle_root_rebound")
 
 
 def main() -> int:

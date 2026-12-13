@@ -16,6 +16,7 @@ from app.vikunja_agent_bridge.gmail_transport import (
     SentProof,
     gmail_operation_class,
 )
+from app.vikunja_agent_bridge.safety import gmail_credential_snapshot
 
 pytestmark = pytest.mark.no_db
 
@@ -56,7 +57,44 @@ def _token(tmp_path) -> str:
         ),
         encoding="utf-8",
     )
+    path.chmod(0o600)
     return str(path)
+
+
+def test_refresh_uses_only_activation_attested_credential_snapshot(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    path = _token(tmp_path)
+    environment = {
+        "GMAIL_AUTHORIZED_USER_PATH": path,
+        "DIALOG_CREDENTIAL_MODE": "600",
+    }
+    snapshot = gmail_credential_snapshot(environment)
+    replacement = {
+        "client_id": "replacement-client",
+        "client_secret": "replacement-secret",
+        "refresh_token": "replacement-refresh",
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(replacement, handle)
+    http = FakeHttp({("POST", "/token"): (200, {"access_token": "access-1"})})
+    transport = HttpGmailTransport(
+        http=http,
+        credential_snapshot=snapshot,
+        expected_credential_digest=snapshot.digest,
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        assert transport._refresh() == "access-1"
+
+    request = next(body for method, url, body in http.calls if method == "POST" and "/token" in url)
+    assert request is not None
+    assert b"client_id=client" in request
+    assert b"secret-value" in request
+    assert b"refresh-value" in request
+    assert b"replacement" not in request
+    assert "secret-value" not in caplog.text
+    assert "refresh-value" not in caplog.text
 
 
 def _sent(
