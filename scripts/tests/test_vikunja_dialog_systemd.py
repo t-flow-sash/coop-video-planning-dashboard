@@ -66,8 +66,13 @@ def test_global_lifecycle_lock_is_nonblocking_and_nested_safe(tmp_path: Path) ->
 def test_lifecycle_lock_bootstraps_fresh_isolated_install_root(tmp_path: Path) -> None:
     root = tmp_path / "install-root"
     lock = BASE / "lifecycle-lock"
-    result = subprocess.run(
-        [str(lock), "acquire", str(root), "/bin/true"],
+    result = _run_isolated_root(
+        root,
+        lock,
+        "acquire",
+        root,
+        "/bin/true",
+        prepare=False,
         text=True,
         capture_output=True,
         check=False,
@@ -76,6 +81,22 @@ def test_lifecycle_lock_bootstraps_fresh_isolated_install_root(tmp_path: Path) -
     metadata = root.lstat()
     assert stat.S_ISDIR(metadata.st_mode)
     assert stat.S_IMODE(metadata.st_mode) == 0o700
+
+
+def test_lifecycle_lock_raw_unprivileged_bootstrap_fails_root_contract(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "install-root"
+    result = _run_unprivileged_negative(
+        BASE / "lifecycle-lock",
+        "acquire",
+        root,
+        "/bin/true",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
 
 
 def test_lifecycle_lock_bootstrap_rejects_noncanonical_or_unsafe_root(
@@ -177,9 +198,14 @@ def _prepare_isolated_root_marker(root: Path) -> Path:
 
 
 def _run_isolated_root(
-    root: Path, *command: object, check: bool = False, **kwargs: Any
+    root: Path,
+    *command: object,
+    check: bool = False,
+    prepare: bool = True,
+    **kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
-    _prepare_isolated_root_marker(root)
+    if prepare:
+        _prepare_isolated_root_marker(root)
     completed = subprocess.run(
         _root_contract_command(root, *command), check=check, **kwargs
     )
