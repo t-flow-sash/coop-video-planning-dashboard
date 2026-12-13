@@ -182,10 +182,105 @@ def test_ci_workflow_provisions_standalone_lifecycle_test_root() -> None:
         '.install-root.isolated-root.fakeroot"'
     )
     lifecycle = workflow.index('"$dialog_bundle/test-root-dialog-lifecycle"')
-    cleanup = workflow.index("trap 'rm -rf -- \"$dialog_bundle_parent\"' EXIT")
-    assert cleanup < provision < marker < exact_content < metadata < state < lifecycle
+    cleanup = workflow.index("cleanup_dialog_bundle()")
+    cleanup_trap = workflow.index("trap cleanup_dialog_bundle EXIT")
+    cleanup_device = workflow.index(
+        "dialog_bundle_device=$(stat -c '%d' \"$dialog_bundle_parent\")"
+    )
+    cleanup_script = workflow.index('scripts/ci_dialog_cleanup.py"')
+    assert cleanup < cleanup_device < cleanup_trap < provision
+    assert provision < marker < exact_content < metadata < state < lifecycle
+    assert cleanup_script < lifecycle
+    assert "dialog_original_status=$?" in workflow
+    assert "dialog_cleanup_status=0" in workflow
+    assert 'exit "$dialog_original_status"' in workflow
     assert '--install-root "$dialog_install_root"' in workflow
     assert "--install-root /" not in workflow
+
+
+def _dialog_cleanup_command(
+    runner_temp: Path,
+    target: Path,
+    *,
+    device: int | None = None,
+    inode: int | None = None,
+    uid: int | None = None,
+) -> list[str]:
+    metadata = target.stat()
+    return [
+        sys.executable,
+        str(ROOT / "scripts/ci_dialog_cleanup.py"),
+        "--runner-temp",
+        str(runner_temp),
+        "--target",
+        str(target),
+        "--device",
+        str(metadata.st_dev if device is None else device),
+        "--inode",
+        str(metadata.st_ino if inode is None else inode),
+        "--uid",
+        str(os.geteuid() if uid is None else uid),
+    ]
+
+
+def test_ci_dialog_cleanup_removes_only_attested_readonly_tree(tmp_path: Path) -> None:
+    runner_temp = tmp_path / "runner-temp"
+    target = runner_temp / "dialog-private-bundle.fixture"
+    nested = target / "install-root/opt/release"
+    nested.mkdir(parents=True)
+    (nested / "artifact").write_text("immutable\n")
+    victim = tmp_path / "outside"
+    victim.write_text("preserve\n")
+    (target / "outside-link").symlink_to(victim)
+    (nested / "artifact").chmod(0o444)
+    for directory in (nested, nested.parent, nested.parent.parent, target):
+        directory.chmod(0o555)
+
+    completed = subprocess.run(
+        _dialog_cleanup_command(runner_temp, target),
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert not target.exists()
+    assert victim.read_text() == "preserve\n"
+
+
+@pytest.mark.parametrize("case", ("outside", "symlink", "device", "inode", "uid"))
+def test_ci_dialog_cleanup_rejects_unattested_paths(tmp_path: Path, case: str) -> None:
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    target = runner_temp / "dialog-private-bundle.fixture"
+    target.mkdir()
+    command_target = target
+    kwargs: dict[str, int] = {}
+    if case == "outside":
+        command_target = tmp_path / "dialog-private-bundle.outside"
+        command_target.mkdir()
+    elif case == "symlink":
+        real = tmp_path / "dialog-private-bundle.real"
+        real.mkdir()
+        target.rmdir()
+        target.symlink_to(real)
+    elif case == "device":
+        kwargs["device"] = target.stat().st_dev + 1
+    elif case == "inode":
+        kwargs["inode"] = target.stat().st_ino + 1
+    else:
+        kwargs["uid"] = os.geteuid() + 1
+
+    completed = subprocess.run(
+        _dialog_cleanup_command(runner_temp, command_target, **kwargs),
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert command_target.exists()
+    assert "refusing dialog cleanup" in completed.stderr
 
 
 def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:

@@ -142,7 +142,29 @@ jobs:
           infrastructure/vikunja-dialog-systemd/update-release-manifest
           infrastructure/vikunja-dialog-systemd/update-root-dialog-probe-manifest
           dialog_bundle_parent=$(mktemp -d "$RUNNER_TEMP/dialog-private-bundle.XXXXXX")
-          trap 'rm -rf -- "$dialog_bundle_parent"' EXIT
+          cleanup_dialog_bundle() {
+            dialog_original_status=$?
+            trap - EXIT
+            dialog_cleanup_status=0
+            /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/scripts/ci_dialog_cleanup.py" \
+              --runner-temp "$RUNNER_TEMP" \
+              --target "$dialog_bundle_parent" \
+              --device "$dialog_bundle_device" \
+              --inode "$dialog_bundle_inode" \
+              --uid "$dialog_bundle_uid" || dialog_cleanup_status=$?
+            if [ "$dialog_cleanup_status" -ne 0 ]; then
+              echo "::error::isolated dialog cleanup failed with status $dialog_cleanup_status"
+            fi
+            if [ "$dialog_original_status" -ne 0 ]; then
+              exit "$dialog_original_status"
+            fi
+            exit "$dialog_cleanup_status"
+          }
+          dialog_bundle_device=$(stat -c '%d' "$dialog_bundle_parent")
+          dialog_bundle_inode=$(stat -c '%i' "$dialog_bundle_parent")
+          dialog_bundle_uid=$(stat -c '%u' "$dialog_bundle_parent")
+          test "$dialog_bundle_uid" = "$(id -u)"
+          trap cleanup_dialog_bundle EXIT
           dialog_bundle="$dialog_bundle_parent/bundle"
           infrastructure/vikunja-dialog-systemd/build-root-dialog-probe-bundle "$dialog_bundle"
           dialog_commit=$(git rev-parse HEAD)
