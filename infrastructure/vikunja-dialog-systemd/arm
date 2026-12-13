@@ -5,7 +5,8 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 approval_file=${2:-}
 base="$root/etc/coop-vikunja-dialog"
-test ! -e "$base/rollback-tombstone"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+"$evidence" absent "$base" rollback-tombstone
 failpoint() {
   test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
   test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
@@ -35,7 +36,7 @@ PY
   /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
 base=pathlib.Path(sys.argv[1]); marker=base/"armed"
-if not marker.exists():
+if not os.path.lexists(marker):
  fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
  try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
  finally: os.close(fd)
@@ -54,8 +55,8 @@ PY
 fi
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 test -f "$base/activation-smoke-receipt.json"
-test ! -e "$base/armed"
-test ! -e "$base/arm-receipt.json"
+"$evidence" absent "$base" armed
+"$evidence" absent "$base" arm-receipt.json
 /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
 import hashlib,json,os,pathlib,re,stat,sys
 base=pathlib.Path(sys.argv[1]); approval_path=pathlib.Path(sys.argv[2])
@@ -97,7 +98,7 @@ failpoint arm-after-receipt
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
 base=pathlib.Path(sys.argv[1]); marker=base/"armed"
-if not marker.exists():
+if not os.path.lexists(marker):
  fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
  try: os.write(fd,b"armed\n"); os.fsync(fd); os.fchmod(fd,0o600)
  finally: os.close(fd)

@@ -4,7 +4,8 @@ unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 base="$root/etc/coop-vikunja-dialog"
-test ! -e "$base/rollback-tombstone"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+"$evidence" absent "$base" rollback-tombstone
 failpoint() {
   test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
   test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
@@ -22,9 +23,9 @@ if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
   test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
 fi
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-test ! -e "$base/armed"
-test ! -e "$base/arm-receipt.json"
-test ! -e "$base/timer-enable-receipt.json"
+"$evidence" absent "$base" armed
+"$evidence" absent "$base" arm-receipt.json
+"$evidence" absent "$base" timer-enable-receipt.json
 if [ -f "$base/activation-smoke-receipt.json" ]; then
   test ! -L "$base/activation-smoke-receipt.json"
   test "$(stat -c '%u:%g:%a:%h' "$base/activation-smoke-receipt.json")" = "0:0:600:1"
@@ -39,20 +40,14 @@ PY
   echo "activation smoke already passed exactly once; zero-write receipt unchanged"
   exit 0
 fi
-if [ -e "$base/activation-smoke.pending" ] && [ ! -e "$base/activation-smoke-result.pending" ]; then
+if ! "$evidence" absent "$base" activation-smoke.pending 2>/dev/null && \
+  "$evidence" absent "$base" activation-smoke-result.pending; then
   echo "activation smoke execution uncertain; rollback and register a new generation" >&2
   exit 1
 fi
-if [ ! -e "$base/activation-smoke.pending" ]; then
-  test ! -e "$base/activation-smoke-result.pending"
-  /usr/bin/python3 -I -B - "$base" <<'PY'
-import os,pathlib,sys
-base=pathlib.Path(sys.argv[1]); pending=base/"activation-smoke.pending"
-fd=os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-try: os.write(fd,b"pending\n"); os.fsync(fd)
-finally: os.close(fd)
-d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
-PY
+if "$evidence" absent "$base" activation-smoke.pending; then
+  "$evidence" absent "$base" activation-smoke-result.pending
+  "$evidence" ensure "$base" activation-smoke.pending pending
   output=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
     "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-smoke)
   /usr/bin/python3 -I -B - "$base" "$output" <<'PY'
@@ -65,6 +60,8 @@ try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
 finally: os.close(fd)
 d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
 PY
+else
+  "$evidence" verify "$base" activation-smoke.pending pending
 fi
 failpoint smoke-after-execution
 /usr/bin/python3 -I -B - "$base" <<'PY'
@@ -87,7 +84,7 @@ result["execution_id"]=f'{result["ceremony_id"]}:{result["generation"]}:activati
 result["supervised"]=True
 payload=(json.dumps(result,sort_keys=True,separators=(",",":"))+"\n").encode()
 target=base/"activation-smoke-receipt.json"
-if target.exists():
+if os.path.lexists(target):
     if target.read_bytes()!=payload: raise SystemExit("smoke replay mismatch")
     raise SystemExit(0)
 tmp=base/f".activation-smoke-receipt.json.{os.getpid()}"
@@ -103,5 +100,5 @@ import os,sys
 fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
 PY
 test -f "$base/restore-quarantine"
-test ! -e "$base/armed"
+"$evidence" absent "$base" armed
 echo "activation smoke passed; zero writes; quarantine retained; timer disabled"

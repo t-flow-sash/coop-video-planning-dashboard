@@ -152,6 +152,7 @@ def verify_marker(root: Path) -> None:
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or stat.S_IMODE(metadata.st_mode) != 0o600
+                or metadata.st_nlink != 1
                 or payload != b"quarantined\n"
             ):
                 raise PermissionError("dialog_quarantine_marker_invalid")

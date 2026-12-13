@@ -17,6 +17,7 @@ FILES = {
     "activation-smoke": "usr/local/libexec/coop-vikunja-dialog/activation-smoke",
     "arm": "usr/local/libexec/coop-vikunja-dialog/arm",
     "enable-timer": "usr/local/libexec/coop-vikunja-dialog/enable-timer",
+    "evidence-file": "usr/local/libexec/coop-vikunja-dialog/evidence-file",
     "rollback": "usr/local/libexec/coop-vikunja-dialog/rollback",
     "migrate-state": "usr/local/libexec/coop-vikunja-dialog/migrate-state",
     "rollback-state": "usr/local/libexec/coop-vikunja-dialog/rollback-state",

@@ -403,6 +403,8 @@ def _registration_sandbox(
     base.mkdir(parents=True)
     helpers.mkdir(parents=True)
     state.mkdir(parents=True)
+    (helpers / "evidence-file").write_bytes((BASE / "evidence-file").read_bytes())
+    (helpers / "evidence-file").chmod(0o555)
     sha, tree = "a" * 40, "b" * 40
     ceremony = "ceremony-roundtrip-0001"
     digests = {
@@ -555,7 +557,10 @@ def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) ->
             capture_output=True,
         )
         assert unprivileged.returncode != 0
-        assert unprivileged.stderr == "approval metadata invalid\n"
+        assert (
+            unprivileged.stderr
+            == "evidence-file: evidence directory metadata invalid\n"
+        )
         assert not (root / "etc/coop-vikunja-dialog/activation.json").exists()
     result = _run_isolated_root(
         root,
@@ -650,8 +655,13 @@ def test_smoke_pending_without_durable_result_requires_new_generation(
     base.mkdir(parents=True)
     helpers.mkdir(parents=True)
     (helpers / "activation-smoke").write_bytes((BASE / "activation-smoke").read_bytes())
+    (helpers / "evidence-file").write_bytes((BASE / "evidence-file").read_bytes())
     (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
-    for helper in (helpers / "activation-smoke", helpers / "verify-quarantine"):
+    for helper in (
+        helpers / "activation-smoke",
+        helpers / "evidence-file",
+        helpers / "verify-quarantine",
+    ):
         helper.chmod(0o555)
     (base / "restore-quarantine").write_text("quarantined\n")
     (base / "activation-smoke.pending").write_text("pending\n")
@@ -695,7 +705,7 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
     marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
     for directory in (base, helpers, state, marker.parent):
         directory.mkdir(parents=True)
-    for helper in ("enable-timer", "run", "quarantine"):
+    for helper in ("enable-timer", "evidence-file", "run", "quarantine"):
         (helpers / helper).write_bytes((BASE / helper).read_bytes())
         (helpers / helper).chmod(0o555)
     marker.write_text("staged-helper-failpoints-v1\n")
@@ -806,8 +816,10 @@ else: raise SystemExit(2)
         'export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"'
         in (helpers / "run").read_text()
     )
-    runtime = subprocess.run(
-        [helpers / "run", "health"],
+    runtime = _run_isolated_root(
+        root,
+        helpers / "run",
+        "health",
         check=False,
         text=True,
         capture_output=True,
@@ -822,6 +834,249 @@ else: raise SystemExit(2)
     assert final_state == ("disabled", "inactive", "inactive") or (
         "compensation unverified; quarantine retained" in completed.stderr
     )
+
+
+def _install_pending_evidence_helpers(root: Path) -> tuple[Path, Path]:
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    for helper in ("run", "enable-timer", "quarantine", "evidence-file"):
+        (helpers / helper).write_bytes((BASE / helper).read_bytes())
+        (helpers / helper).chmod(0o555)
+    return base, helpers
+
+
+def _publish_invalid_pending(root: Path, case: str) -> Path:
+    base = root / "etc/coop-vikunja-dialog"
+    pending = base / "timer-enable.pending"
+    if case in {"dangling-symlink", "valid-symlink"}:
+        target = root / "pending-target"
+        if case == "valid-symlink":
+            target.write_bytes(b"pending\n")
+            target.chmod(0o600)
+        pending.symlink_to(target)
+    elif case == "fifo":
+        os.mkfifo(pending, 0o600)
+    elif case == "directory":
+        pending.mkdir(mode=0o600)
+    else:
+        pending.write_bytes(b"wrong\n" if case == "payload" else b"pending\n")
+        pending.chmod(0o644 if case == "mode" else 0o600)
+        if case == "hardlink":
+            os.link(pending, base / "timer-enable.pending.peer")
+        elif case == "owner":
+            _run_isolated_root(root, "chown", "1:1", pending, check=True)
+    return pending
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "dangling-symlink",
+        "valid-symlink",
+        "hardlink",
+        "fifo",
+        "directory",
+        "mode",
+        "owner",
+        "payload",
+    ),
+)
+def test_runtime_blocks_every_pending_directory_entry(
+    tmp_path: Path, case: str
+) -> None:
+    root = tmp_path / "root"
+    _, helpers = _install_pending_evidence_helpers(root)
+    pending = _publish_invalid_pending(root, case)
+
+    completed = _run_isolated_root(
+        root,
+        helpers / "run",
+        "health",
+        check=False,
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "DIALOG_INSTALL_ROOT": str(root)},
+    )
+
+    assert completed.returncode != 0
+    assert completed.stderr == "timer enablement is not verified\n"
+    assert os.path.lexists(pending)
+
+
+def _timer_pending_replay_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path, dict[str, str]]:
+    root = tmp_path / "root"
+    base, helpers = _install_pending_evidence_helpers(root)
+    state = root / "systemctl-state"
+    state.mkdir()
+    marker = root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("staged-helper-failpoints-v1\n")
+    marker.chmod(0o600)
+    text = "Approve strict timer pending replay"
+    approval = {
+        "schema": 1,
+        "stage": "enable-timer",
+        "platform": "discord",
+        "message_id": "1312345678901234569",
+        "text": text,
+        "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }
+    approval_path = base / "approval.json"
+    approval_path.write_text(
+        json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    activation = b'{"approval":{"message_id":"1312345678901234567"}}\n'
+    arm = b'{"approval":{"message_id":"1312345678901234568"}}\n'
+    (base / "activation.json").write_bytes(activation)
+    (base / "arm-receipt.json").write_bytes(arm)
+    receipt = {
+        "approval": approval,
+        "activation_sha256": hashlib.sha256(activation).hexdigest(),
+        "arm_receipt_sha256": hashlib.sha256(arm).hexdigest(),
+    }
+    (base / "timer-enable-receipt.json").write_text(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    (base / "armed").write_text("armed\n")
+    for artifact in base.iterdir():
+        artifact.chmod(0o600)
+    for name, value in (
+        ("enabled", "disabled"),
+        ("active", "inactive"),
+        ("service", "inactive"),
+    ):
+        (state / name).write_text(value)
+    fake = root / "fake-systemctl"
+    fake.write_text(
+        """#!/bin/sh
+set -eu
+s=$DIALOG_SYSTEMCTL_STATE
+case "$1:$2" in
+  enable:--now) printf enabled > "$s/enabled"; printf active > "$s/active";;
+  disable:--now) printf disabled > "$s/enabled"; printf inactive > "$s/active";;
+  stop:coop-vikunja-dialog.timer) printf inactive > "$s/active";;
+  stop:coop-vikunja-dialog.service) printf inactive > "$s/service";;
+  is-enabled:*) cat "$s/enabled";;
+  is-active:coop-vikunja-dialog.timer) cat "$s/active";;
+  is-active:coop-vikunja-dialog.service) cat "$s/service";;
+  *) exit 2;;
+esac
+"""
+    )
+    fake.chmod(0o555)
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "DIALOG_SYSTEMCTL": str(fake),
+        "DIALOG_SYSTEMCTL_STATE": str(state),
+    }
+    return root, helpers / "enable-timer", approval_path, environment
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "dangling-symlink",
+        "valid-symlink",
+        "hardlink",
+        "fifo",
+        "directory",
+        "mode",
+        "owner",
+        "payload",
+    ),
+)
+def test_enable_timer_never_replays_or_clears_invalid_pending(
+    tmp_path: Path, case: str
+) -> None:
+    root, helper, approval, environment = _timer_pending_replay_fixture(tmp_path)
+    pending = _publish_invalid_pending(root, case)
+
+    completed = _run_isolated_root(
+        root,
+        helper,
+        root,
+        approval,
+        check=False,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+
+    assert completed.returncode != 0
+    assert os.path.lexists(pending)
+    assert (root / "systemctl-state/enabled").read_text() == "disabled"
+    assert (root / "systemctl-state/active").read_text() == "inactive"
+
+
+def test_enable_timer_detects_pending_replacement_before_unlink(
+    tmp_path: Path,
+) -> None:
+    root, helper, approval, environment = _timer_pending_replay_fixture(tmp_path)
+    base = root / "etc/coop-vikunja-dialog"
+    pending = base / "timer-enable.pending"
+    pending.write_bytes(b"pending\n")
+    pending.chmod(0o600)
+    replacement = base / "timer-enable.pending.replacement"
+    replacement.write_bytes(b"pending\n")
+    replacement.chmod(0o600)
+    replacement_inode = replacement.stat().st_ino
+    environment["DIALOG_EVIDENCE_TEST_REPLACE_BEFORE_UNLINK"] = replacement.name
+
+    completed = _run_isolated_root(
+        root,
+        helper,
+        root,
+        approval,
+        check=False,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+
+    assert completed.returncode != 0
+    assert pending.read_bytes() == b"pending\n"
+    assert pending.stat().st_ino == replacement_inode
+    assert not os.path.lexists(replacement)
+    assert (root / "systemctl-state/enabled").read_text() == "disabled"
+    assert (root / "systemctl-state/active").read_text() == "inactive"
+
+
+def test_enable_timer_rejects_noncanonical_test_root_replacement_hook(
+    tmp_path: Path,
+) -> None:
+    root, helper, approval, environment = _timer_pending_replay_fixture(tmp_path)
+    base = root / "etc/coop-vikunja-dialog"
+    pending = base / "timer-enable.pending"
+    pending.write_bytes(b"pending\n")
+    pending.chmod(0o600)
+    pending_inode = pending.stat().st_ino
+    replacement = base / "timer-enable.pending.replacement"
+    replacement.write_bytes(b"pending\n")
+    replacement.chmod(0o600)
+    (root / "alias").mkdir()
+    alias = root / "alias/.."
+    environment["DIALOG_EVIDENCE_TEST_REPLACE_BEFORE_UNLINK"] = replacement.name
+
+    completed = _run_isolated_root(
+        root,
+        helper,
+        alias,
+        approval,
+        check=False,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+
+    assert completed.returncode != 0
+    assert pending.stat().st_ino == pending_inode
+    assert replacement.read_bytes() == b"pending\n"
+    assert (root / "systemctl-state/enabled").read_text() == "disabled"
+    assert (root / "systemctl-state/active").read_text() == "inactive"
 
 
 def test_quarantine_is_published_before_disarm_failure(tmp_path: Path) -> None:
@@ -1992,6 +2247,15 @@ def test_quarantine_verifier_fails_closed_for_mode_arm_and_symlink(
     mode = _run_isolated_root(root, BASE / "verify-quarantine", check=False, env=env)
     assert mode.returncode != 0
     _run_isolated_root(root, "chmod", "0600", marker, check=True)
+
+    peer = root / "etc/coop-vikunja-dialog/restore-quarantine.peer"
+    _run_isolated_root(root, "ln", marker, peer, check=True)
+    hardlink = _run_isolated_root(
+        root, BASE / "verify-quarantine", check=False, env=env
+    )
+    assert hardlink.returncode != 0
+    peer.unlink()
+    _run_isolated_root(root, BASE / "verify-quarantine", check=True, env=env)
 
     armed.write_text("armed\n")
     armed_failure = _run_isolated_root(

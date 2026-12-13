@@ -6,11 +6,12 @@ root=${DIALOG_INSTALL_ROOT:-${1:-}}
 approval_file=${2:-}
 systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
 base="$root/etc/coop-vikunja-dialog"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
 if [ "$(id -u)" -ne 0 ]; then
   echo "enable-timer requires root" >&2
   exit 1
 fi
-test ! -e "$base/rollback-tombstone"
+"$evidence" absent "$base" rollback-tombstone
 failpoint() {
   test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
   test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
@@ -33,22 +34,10 @@ read_states() {
   service=$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null) || return 1
 }
 publish_pending() {
-  test -e "$base/timer-enable.pending" && return 0
-  /usr/bin/python3 -I -B - "$base" <<'PY'
-import os,pathlib,sys
-base=pathlib.Path(sys.argv[1]); target=base/"timer-enable.pending"
-fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-try: os.write(fd,b"pending\n"); os.fsync(fd); os.fchmod(fd,0o600)
-finally: os.close(fd)
-d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
-PY
+  "$evidence" ensure "$base" timer-enable.pending pending
 }
 clear_pending() {
-  rm -f -- "$base/timer-enable.pending"
-  /usr/bin/python3 -I -B - "$base" <<'PY'
-import os,sys
-d=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
-PY
+  "$evidence" remove "$base" timer-enable.pending pending
 }
 compensate() {
   compensation_rc=0
@@ -106,17 +95,17 @@ base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes();
 if supplied!=(json.dumps(receipt.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
 PY
   test -f "$base/armed" && test ! -L "$base/armed"
-  test ! -e "$base/restore-quarantine"
+  "$evidence" absent "$base" restore-quarantine
   publish_pending
   ensure_timer
-  clear_pending
+  if ! clear_pending; then fail_closed "timer pending clear failed"; exit 1; fi
   echo "timer already enabled with identical approval; no replay"
   exit 0
 fi
 test -f "$base/armed" && test ! -L "$base/armed"
-test ! -e "$base/restore-quarantine"
+"$evidence" absent "$base" restore-quarantine
 test -f "$base/arm-receipt.json" && test ! -L "$base/arm-receipt.json"
-test ! -e "$base/timer-enable-receipt.json"
+"$evidence" absent "$base" timer-enable-receipt.json
 if ! read_states || [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
   fail_closed "timer state inconsistent before receipt publication"
   exit 1
@@ -161,5 +150,5 @@ fd=os.open(pathlib.Path(sys.argv[1]),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); 
 PY
 failpoint timer-after-receipt
 ensure_timer
-clear_pending
+if ! clear_pending; then fail_closed "timer pending clear failed"; exit 1; fi
 echo "timer enabled and active; no catch-up; service remains inactive"

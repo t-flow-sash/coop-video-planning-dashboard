@@ -101,6 +101,13 @@ printf '{}\n' > "$base/gmail-authorized-user.json"
 chmod 0600 "$base/runtime.env" "$base/bindings.json" "$base/gmail-authorized-user.json"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-installation"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+ln "$base/restore-quarantine" "$base/restore-quarantine.peer"
+if DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"; then
+  echo "hardlinked quarantine unexpectedly accepted" >&2
+  exit 1
+fi
+rm -f -- "$base/restore-quarantine.peer"
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 test ! -e "$base/armed"
 test -f "$base/restore-quarantine"
 state="$root/var/lib/coop-vikunja-dialog/bridge.db"
@@ -142,7 +149,7 @@ staged="$root/var/lib/coop-vikunja-dialog/staged-lifecycle"
 rm -rf -- "$staged"
 mkdir -p "$staged/etc/coop-vikunja-dialog" "$staged/usr/local/libexec/coop-vikunja-dialog" \
   "$staged/var/lib/coop-vikunja-dialog" "$staged/systemctl-state"
-for helper in register-activation-generation activation-smoke arm enable-timer rollback quarantine verify-quarantine; do
+for helper in register-activation-generation activation-smoke arm enable-timer evidence-file rollback quarantine verify-quarantine; do
   cp "$root/usr/local/libexec/coop-vikunja-dialog/$helper" \
     "$staged/usr/local/libexec/coop-vikunja-dialog/$helper"
 done
