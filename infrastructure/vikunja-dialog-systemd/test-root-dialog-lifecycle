@@ -6,6 +6,13 @@ hermetic_python() {
   env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
     PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -I -B "$@"
 }
+run_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  else
+    fakeroot -- "$@"
+  fi
+}
 if [ "$#" -ne 10 ] || [ "$1" != "--install-root" ] || [ "$3" != "--commit" ] \
   || [ "$5" != "--tree" ] || [ "$7" != "--root-manifest" ] \
   || [ "$9" != "--release-manifest" ]; then
@@ -152,24 +159,30 @@ for number,stage in enumerate(("register-activation-generation","arm","enable-ti
  text=f"Approve {stage} in isolated root lifecycle"
  put(f"{stage}.approval.json",{"schema":1,"stage":stage,"platform":"discord","message_id":f"131234567890123456{number}","text":text,"text_sha256":hashlib.sha256(text.encode()).hexdigest()})
 PY
-export DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state"
-"$staged/usr/local/libexec/coop-vikunja-dialog/register-activation-generation" "$staged" "$sha" "$tree" 1 "$staged/etc/coop-vikunja-dialog/register-activation-generation.approval.json" >/dev/null
-"$staged/usr/local/libexec/coop-vikunja-dialog/activation-smoke" "$staged" >/dev/null
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/register-activation-generation" "$staged" "$sha" "$tree" 1 "$staged/etc/coop-vikunja-dialog/register-activation-generation.approval.json" >/dev/null
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/activation-smoke" "$staged" >/dev/null
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
 test ! -e "$staged/etc/coop-vikunja-dialog/armed"
-"$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null
 test -f "$staged/etc/coop-vikunja-dialog/armed"
 test ! -e "$staged/etc/coop-vikunja-dialog/restore-quarantine"
 test "$(cat "$staged/systemctl-state/enabled")" = disabled
-"$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null
 test "$(cat "$staged/systemctl-state/enabled")" = enabled
 test "$(cat "$staged/systemctl-state/active")" = active
-hermetic_python - "$staged/etc/coop-vikunja-dialog/activation-smoke-receipt.json" <<'PY'
+run_root env -u PYTHONPATH -u PYTHONHOME -u PYTHONPYCACHEPREFIX -u PYTHONUSERBASE \
+  PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -I -B \
+  - "$staged/etc/coop-vikunja-dialog/activation-smoke-receipt.json" <<'PY'
 import json,pathlib,sys
 value=json.loads(pathlib.Path(sys.argv[1]).read_text())
 for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"): assert value[key]==0
 PY
-"$staged/usr/local/libexec/coop-vikunja-dialog/rollback" "$staged" >/dev/null
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/rollback" "$staged" >/dev/null
 test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
 test "$(cat "$staged/systemctl-state/enabled")" = disabled
 test "$(cat "$staged/systemctl-state/active")" = inactive

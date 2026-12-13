@@ -12,7 +12,7 @@ caa359c49e6a93322c667bc83e51bf9a884df223a1175ddcaec16b36ba6654ec  usr/local/libe
 3c39439eb42652597f62f88c4a6ddf7a213ffd7ff8aa4f406d13dc8eb742d8b9  usr/local/libexec/coop-vikunja-dialog-probe/gate
 49caec035556231eafb7466f4a8c2a422110557c5377db112aff56a3ce33fd78  usr/local/libexec/coop-vikunja-dialog-probe/install-bundle
 e7d3d974ed3157e19b090341000e2fe1cabaa58179dc92fce6b28a9b078dd2c2  usr/local/libexec/coop-vikunja-dialog-probe/migrate-state
-6bad8e49906fdffed64df7e18ecadd0a8b2fb2a87a0e606ffba61cfbebfc8cff  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
+5b68433db840c2456f71e7002dc399225bfc4b0054b45eeee1f05572916ad850  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
 97f4132fbb39c394ed91cca94421ebad0aa82f78b16e9c39c3e72868b0ee9c07  usr/local/libexec/coop-vikunja-dialog-probe/quarantine
 eef670e3f9136f9a85bc1c2b5db21196c9e3be4b61a4ce0222826ae2382aae82  usr/local/libexec/coop-vikunja-dialog-probe/register-activation-generation
 247d119847bcf9325858a1a0017bb5f9754e2d0c28c2e8567184a8790da419c4  usr/local/libexec/coop-vikunja-dialog-probe/release-tree
@@ -78,7 +78,7 @@ b0c8b0d8fd65c51b0a43973b9094066a8f31326a0324c499f38447f657471622  usr/local/libe
 84a9ff26c59ba3e171ff74665969f8afd96f4b51f885d34c58440c1f624a446e  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/vikunja_v2.py
 73f88ccfd01601003b601412bad4e91d61903e68dbe1c5d27d04df83d44f9f92  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/worker.py
 2769b5cb73f5c6cba138b839826624a4010509733daeb0d6a12d2b1ac6f748a8  usr/local/libexec/coop-vikunja-dialog-probe/test-negative-dialog-matrix
-5983b35c27b92cf416744cecbc6dff12b05a95520fe38b2dc24f901f202be3c1  usr/local/libexec/coop-vikunja-dialog-probe/test-root-dialog-lifecycle
+c64927e7526c9518a6a8e4c53579fcf3c0969991c4a08ae58254cc6a47e405e5  usr/local/libexec/coop-vikunja-dialog-probe/test-root-dialog-lifecycle
 c78fa84491ca257c7a654978d5b07484cb95342a5877b45f435ce9285ac0b191  usr/local/libexec/coop-vikunja-dialog-probe/verify-installation
 021fefec4d8340dfdf87d4bcf18bd6eccae5ba8fe4dd2bafd2d6874131e4e20b  usr/local/libexec/coop-vikunja-dialog-probe/verify-private-bundle
 778520bcf58814aad637395b12215fad7bdba69247beab242de067f59c303465  usr/local/libexec/coop-vikunja-dialog-probe/verify-quarantine

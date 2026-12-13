@@ -22,6 +22,21 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
+def _root_contract_command(*command: object) -> list[str]:
+    values = [str(value) for value in command]
+    return values if os.geteuid() == 0 else ["fakeroot", "--", *values]
+
+
+def _assert_root_evidence(path: Path) -> None:
+    completed = subprocess.run(
+        _root_contract_command("stat", "-c", "%u:%g:%a:%h", path),
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.stdout == "0:0:600:1\n"
+
+
 def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
     combined = (BASE / "activate").read_text()
     register = (BASE / "register-activation-generation").read_text()
@@ -214,13 +229,33 @@ def _registration_sandbox(
         json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n"
     )
     approval_path.chmod(0o600)
+    for path in (approval_path, *(base / name for name in receipts)):
+        _assert_root_evidence(path)
     return root, sha, tree, approval_path
 
 
 def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) -> None:
     root, sha, tree, approval = _registration_sandbox(tmp_path)
+    raw_command = [
+        str(BASE / "register-activation-generation"),
+        str(root),
+        sha,
+        tree,
+        "1",
+        str(approval),
+    ]
+    if os.geteuid() != 0:
+        unprivileged = subprocess.run(
+            raw_command,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        assert unprivileged.returncode != 0
+        assert unprivileged.stderr == "approval metadata invalid\n"
+        assert not (root / "etc/coop-vikunja-dialog/activation.json").exists()
     result = subprocess.run(
-        [BASE / "register-activation-generation", root, sha, tree, "1", approval],
+        _root_contract_command(*raw_command),
         check=False,
         text=True,
         capture_output=True,
@@ -233,13 +268,47 @@ def test_two_canonical_fresh_shadows_register_exact_candidate(tmp_path: Path) ->
     assert activation["source_tree"] == tree
 
 
+def test_registration_fixture_approval_is_exact_and_metadata_drift_fails(
+    tmp_path: Path,
+) -> None:
+    root, sha, tree, approval = _registration_sandbox(tmp_path)
+    value = json.loads(approval.read_text())
+    assert set(value) == {
+        "schema",
+        "stage",
+        "platform",
+        "message_id",
+        "text",
+        "text_sha256",
+    }
+    assert value["schema"] == 1
+    assert value["stage"] == "register-activation-generation"
+    assert value["platform"] == "discord"
+    assert value["message_id"] == "1312345678901234567"
+    assert value["text_sha256"] == hashlib.sha256(value["text"].encode()).hexdigest()
+    subprocess.run(["chmod", "0644", str(approval)], check=True)
+    result = subprocess.run(
+        _root_contract_command(
+            BASE / "register-activation-generation", root, sha, tree, "1", approval
+        ),
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert result.stderr == "approval metadata invalid\n"
+    assert not (root / "etc/coop-vikunja-dialog/activation.json").exists()
+
+
 @pytest.mark.parametrize("change", (("provider_mutations", None), ("unexpected", 0)))
 def test_registration_rejects_missing_or_extra_shadow_fields(
     tmp_path: Path, change: tuple[str, object]
 ) -> None:
     root, sha, tree, approval = _registration_sandbox(tmp_path, change)
     result = subprocess.run(
-        [BASE / "register-activation-generation", root, sha, tree, "1", approval],
+        _root_contract_command(
+            BASE / "register-activation-generation", root, sha, tree, "1", approval
+        ),
         check=False,
         text=True,
         capture_output=True,
