@@ -89,13 +89,16 @@ ensure_timer() {
 }
 test -n "$approval_file"
 if ! "$evidence" absent "$base" timer-enable-receipt.json 2>/dev/null; then
-  test ! -L "$approval_file"
-  test "$(stat -c '%u:%g:%a:%h' "$base/timer-enable-receipt.json")" = "0:0:600:1"
-  test "$(stat -c '%u:%g:%a:%h' "$approval_file")" = "0:0:600:1"
-  /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
-import hashlib,json,pathlib,sys
-base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); receipt=json.loads((base/"timer-enable-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); arm=(base/"arm-receipt.json").read_bytes()
-if supplied!=(json.dumps(receipt.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
+  receipt_json=$("$evidence" verify-json "$base" timer-enable-receipt.json timer-receipt)
+  activation_json=$("$evidence" verify-json "$base" activation.json activation)
+  arm_json=$("$evidence" verify-json "$base" arm-receipt.json arm-receipt)
+  approval_dir=$(dirname -- "$approval_file")
+  approval_name=$(basename -- "$approval_file")
+  supplied_json=$("$evidence" verify-json "$approval_dir" "$approval_name" approval-timer)
+  /usr/bin/python3 -I -B - "$receipt_json" "$activation_json" "$arm_json" "$supplied_json" <<'PY'
+import hashlib,json,sys
+receipt=json.loads(sys.argv[1]); activation=(sys.argv[2]+"\n").encode(); arm=(sys.argv[3]+"\n").encode(); supplied=json.loads(sys.argv[4])
+if supplied!=receipt.get("approval") or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
 PY
   "$evidence" verify "$base" armed armed
   "$evidence" absent "$base" restore-quarantine
@@ -113,27 +116,24 @@ if ! read_states || [ "$enabled:$active:$service" != "disabled:inactive:inactive
   fail_closed "timer state inconsistent before receipt publication"
   exit 1
 fi
-tmp_receipt=$(/usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
-import hashlib,json,os,pathlib,re,stat,sys
-base=pathlib.Path(sys.argv[1]); approval_path=pathlib.Path(sys.argv[2])
-def secure(path,maximum=1048576):
- fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
- try:
-  st=os.fstat(fd)
-  if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_gid!=0 or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600 or not 1<=st.st_size<=maximum: raise SystemExit("evidence metadata invalid")
-  data=os.read(fd,maximum+1); after=os.fstat(fd)
-  if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns): raise SystemExit("evidence changed during read")
-  return data
- finally: os.close(fd)
-def approval(path):
- raw=secure(path,4096); value=json.loads(raw); keys={"schema","stage","platform","message_id","text","text_sha256"}
- if not isinstance(value,dict) or set(value)!=keys or raw!=(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode() or value.get("schema")!=1 or value.get("stage")!="enable-timer" or value.get("platform")!="discord": raise SystemExit("approval invalid")
+activation_json=$("$evidence" verify-json "$base" activation.json activation)
+smoke_json=$("$evidence" verify-json "$base" activation-smoke-receipt.json smoke-receipt)
+arm_json=$("$evidence" verify-json "$base" arm-receipt.json arm-receipt)
+approval_dir=$(dirname -- "$approval_file")
+approval_name=$(basename -- "$approval_file")
+approval_json=$("$evidence" verify-json "$approval_dir" "$approval_name" approval-timer)
+tmp_receipt=$(/usr/bin/python3 -I -B - "$base" "$activation_json" "$smoke_json" "$arm_json" "$approval_json" <<'PY'
+import hashlib,json,os,pathlib,re,sys
+base=pathlib.Path(sys.argv[1])
+def approval(raw):
+ value=json.loads(raw); keys={"schema","stage","platform","message_id","text","text_sha256"}
+ if not isinstance(value,dict) or set(value)!=keys or raw!=(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n") or value.get("schema")!=1 or value.get("stage")!="enable-timer" or value.get("platform")!="discord": raise SystemExit("approval invalid")
  text=value.get("text"); mid=value.get("message_id")
  if not isinstance(text,str) or not 1<=len(text.encode())<=1000 or not re.fullmatch(r"[1-9][0-9]{5,119}",str(mid)) or hashlib.sha256(text.encode()).hexdigest()!=value.get("text_sha256"): raise SystemExit("approval invalid")
  return value
-activation_raw=secure(base/"activation.json"); activation=json.loads(activation_raw)
-smoke_raw=secure(base/"activation-smoke-receipt.json"); arm_raw=secure(base/"arm-receipt.json"); arm=json.loads(arm_raw)
-approval_value=approval(approval_path)
+activation_raw=(sys.argv[2]+"\n").encode(); activation=json.loads(activation_raw)
+smoke_raw=(sys.argv[3]+"\n").encode(); arm_raw=(sys.argv[4]+"\n").encode(); arm=json.loads(arm_raw)
+approval_value=approval(sys.argv[5]+"\n")
 if int(approval_value["message_id"])<=max(int(activation["approval"]["message_id"]),int(arm["approval"]["message_id"])): raise SystemExit("fresh approval required")
 activation_sha=hashlib.sha256(activation_raw).hexdigest()
 if arm.get("activation_sha256")!=activation_sha or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke_raw).hexdigest(): raise SystemExit("arm receipt mismatch")

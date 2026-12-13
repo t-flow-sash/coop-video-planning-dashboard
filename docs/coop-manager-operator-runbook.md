@@ -160,8 +160,8 @@ sudo chmod 0600 /etc/coop-vikunja-dialog/health-receipt.json
 
 ## Gestufte Aktivierung nach Reviewer-PASS
 
-Installation, Generation-Registrierung, Smoke, Arm, Timer-Freigabe,
-Quarantäne und Rollback laufen unter demselben nichtblockierenden globalen
+Installation, Migration, State-Restore, Generation-Registrierung, Smoke, Arm,
+Timer-Freigabe, Quarantäne und Rollback laufen unter demselben nichtblockierenden globalen
 Lifecycle-Lock. `dialog lifecycle busy` bedeutet: ohne Mutation abbrechen und
 erst nach Abschluss des laufenden Schritts erneut aufrufen. Verschachtelte
 Kompensation übernimmt den validierten Lock und wartet nicht auf sich selbst.
@@ -172,6 +172,13 @@ jede Metadaten-/Payloaddrift bleiben erhalten und blockieren. Ein ungültiger
 Smoke-Receipt verhindert zwingend eine zweite Ausführung. Direkte
 root-Manipulationen im State-Verzeichnis liegen außerhalb der Vertrauensgrenze;
 die Helfer validieren die beobachteten Einträge dennoch bei jedem Zugriff neu.
+Evidence-Mutationen akzeptieren ausschließlich den geerbten Lock-Deskriptor,
+wenn er inode-identisch zum `lifecycle.lock` desselben Install-Roots ist.
+Entfernungen verwenden eindeutige lock-eigene Tombstones und revalidieren beide
+Namen vor dem Entfernen des verdrängten Eintrags und erneut vor dem Entfernen
+des Tombstones; eine Ersetzung bleibt erhalten und die Operation blockiert.
+Arm- und Timer-Replays lesen Receipt, Activation, Smoke und Approval nur über
+die kanonische descriptor-sichere Evidence-Prüfung.
 
 Erst nach unabhängigem PASS für denselben SHA/Tree/Image-Digest:
 

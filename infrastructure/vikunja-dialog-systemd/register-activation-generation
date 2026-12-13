@@ -34,35 +34,35 @@ lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
 if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
 "$lock" assert "$root"
 "$evidence" absent "$base" rollback-tombstone
-test "$(tr -d '[:space:]' < "$base/source-sha")" = "$sha"
-test -f "$base/source-tree" && test ! -L "$base/source-tree"
-test "$(tr -d '[:space:]' < "$base/source-tree")" = "$tree"
+installed_sha=$("$evidence" verify-text "$base" source-sha sha)
+test "$installed_sha" = "$sha"
+installed_tree=$("$evidence" verify-text "$base" source-tree sha)
+test "$installed_tree" = "$tree"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-test -f "$base/ceremony-id" && test ! -L "$base/ceremony-id"
-ceremony=$(tr -d '[:space:]' < "$base/ceremony-id")
+ceremony=$("$evidence" verify-text "$base" ceremony-id ceremony)
 case "$ceremony" in (*[!A-Za-z0-9_.:-]*|'') exit 2;; esac
 test ${#ceremony} -ge 16 && test ${#ceremony} -le 120
 test -n "$approval_file"
 context=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
   "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-context)
-/usr/bin/python3 -I -B - "$base" "$sha" "$tree" "$generation" "$ceremony" "$context" "$approval_file" <<'PY'
-import hashlib, json, os, pathlib, re, sys
+approval_dir=$(dirname -- "$approval_file")
+approval_name=$(basename -- "$approval_file")
+/usr/bin/python3 -I -B - "$base" "$sha" "$tree" "$generation" "$ceremony" "$context" "$evidence" "$approval_dir" "$approval_name" <<'PY'
+import hashlib, json, os, pathlib, re, subprocess, sys
 base=pathlib.Path(sys.argv[1]); sha=sys.argv[2]; tree=sys.argv[3]; generation=int(sys.argv[4]); ceremony=sys.argv[5]
-context=json.loads(sys.argv[6]); approval_path=pathlib.Path(sys.argv[7])
+context=json.loads(sys.argv[6]); evidence=sys.argv[7]; approval_dir=sys.argv[8]; approval_name=sys.argv[9]
 
-def secure(path):
-    fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
+def evidence_read(directory,name,kind="json"):
     try:
-        st=os.fstat(fd)
-        import stat
-        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_gid!=0 or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600 or not 1<=st.st_size<=4096:
-            raise SystemExit("approval metadata invalid")
-        raw=os.read(fd,4097)
-        if len(raw)>4096: raise SystemExit("approval too large")
-        return raw
-    finally: os.close(fd)
+        return subprocess.run(
+            [evidence,"verify-json",str(directory),name,kind], check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        message = "approval metadata invalid" if kind.startswith("approval-") else f"{name}: evidence invalid"
+        raise SystemExit(message) from error
 
-approval_raw=secure(approval_path)
+approval_raw=evidence_read(approval_dir,approval_name,"approval-register")
 try: approval=json.loads(approval_raw)
 except Exception as error: raise SystemExit("approval invalid") from error
 approval_keys={"schema","stage","platform","message_id","text","text_sha256"}
@@ -74,9 +74,7 @@ if not isinstance(text,str) or not 1<=len(text.encode())<=1000 or not isinstance
     raise SystemExit("approval invalid")
 
 def load(name):
-    path=base/name
-    if path.is_symlink(): raise SystemExit(f"{name}: symlink rejected")
-    value=json.loads(path.read_text())
+    value=json.loads(evidence_read(base,name))
     if not isinstance(value,dict): raise SystemExit(f"{name}: invalid")
     if value.get("ceremony_id") != ceremony: raise SystemExit(f"{name}: ceremony mismatch")
     return value
@@ -108,29 +106,8 @@ for key in ("state_digest","binding_digest","watermark_digest","credential_finge
     if not re.fullmatch(r"[0-9a-f]{64}",str(context[key])):
         raise SystemExit("activation context digest invalid")
 receipt_names=("migration-receipt.json","baseline-receipt.json","shadow-a.json","shadow-b.json","review-b-pass.json","health-receipt.json")
-base_fd=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
-try:
-    receipt_hashes={}; receipt_payloads={}
-    for name in receipt_names:
-        fd=os.open(name,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,dir_fd=base_fd)
-        try:
-            metadata=os.fstat(fd)
-            if not __import__("stat").S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_gid != 0 or metadata.st_nlink != 1 or __import__("stat").S_IMODE(metadata.st_mode) != 0o600 or not 1 <= metadata.st_size <= 1048576:
-                raise SystemExit(f"{name}: metadata invalid")
-            payload=b""
-            while True:
-                chunk=os.read(fd,65536)
-                if not chunk: break
-                payload += chunk
-            after=os.fstat(fd)
-            if (metadata.st_dev,metadata.st_ino,metadata.st_size,metadata.st_mtime_ns) != (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):
-                raise SystemExit(f"{name}: changed during read")
-            receipt_hashes[name]=hashlib.sha256(payload).hexdigest()
-            receipt_payloads[name]=payload
-        finally:
-            os.close(fd)
-finally:
-    os.close(base_fd)
+receipt_payloads={name:evidence_read(base,name) for name in receipt_names}
+receipt_hashes={name:hashlib.sha256(payload).hexdigest() for name,payload in receipt_payloads.items()}
 shadow_keys={"schema","outcome","command","ceremony_id","source_sha","baseline_instance_key","baseline_generation","mapping_digest","watermark_digest","state_digest","credential_fingerprint","comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"}
 zero_fields=("comments","inbounds","bindings","package_bindings","mute","transitions","send_ready","approvals","send_uncertain","submitted","writes","outbox","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
 validated=[]

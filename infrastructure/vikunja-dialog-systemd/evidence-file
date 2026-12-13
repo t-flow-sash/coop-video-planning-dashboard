@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ PAYLOADS = {
 }
 RENAME_EXCHANGE = 2
 LIBC = ctypes.CDLL(None, use_errno=True)
+LOCK_FD = 198
 
 
 def fail(message: str) -> None:
@@ -40,6 +42,37 @@ def open_directory(path: str) -> int:
         os.close(descriptor)
         fail("evidence directory metadata invalid")
     return descriptor
+
+
+def require_mutation_lock(base: Path) -> None:
+    resolved_base = base.resolve(strict=True)
+    if base != resolved_base or resolved_base.name != "coop-vikunja-dialog" or resolved_base.parent.name != "etc":
+        fail("evidence base is not canonical install-root state")
+    root = resolved_base.parent.parent
+    if os.environ.get("DIALOG_LIFECYCLE_LOCK_FD") != str(LOCK_FD):
+        fail("evidence mutation requires inherited lifecycle lock")
+    try:
+        metadata = os.fstat(LOCK_FD)
+        path_metadata = os.stat(
+            root / "var/lib/coop-vikunja-dialog/lifecycle.lock",
+            follow_symlinks=False,
+        )
+    except OSError as error:
+        fail(f"evidence lifecycle lock invalid: {error}")
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or metadata.st_nlink != 1
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+        or (metadata.st_dev, metadata.st_ino)
+        != (path_metadata.st_dev, path_metadata.st_ino)
+    ):
+        fail("evidence lifecycle lock identity invalid")
+    try:
+        fcntl.flock(LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail("evidence lifecycle lock ownership invalid")
 
 
 def entry(directory: int, name: str) -> os.stat_result | None:
@@ -194,6 +227,20 @@ def exchange(directory: int, first: str, second: str) -> None:
         raise OSError(error, os.strerror(error))
 
 
+def _same_inode(value: os.stat_result | None, expected: os.stat_result) -> bool:
+    return value is not None and (value.st_dev, value.st_ino) == (
+        expected.st_dev,
+        expected.st_ino,
+    )
+
+
+def _replacement_hook(base: Path, directory: int, variable: str, name: str) -> None:
+    replacement = os.environ.get(variable, "")
+    if replacement:
+        verify_isolated_replacement_hook(base, replacement)
+        os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
+
+
 def remove_verified(
     directory: int,
     base: Path,
@@ -202,63 +249,79 @@ def remove_verified(
     expected_mode: int = 0o600,
 ) -> None:
     verified = read_verified(directory, name, payload, expected_mode)
-    replacement = os.environ.get("DIALOG_EVIDENCE_TEST_REPLACE_BEFORE_UNLINK", "")
-    if replacement:
-        verify_isolated_replacement_hook(base, replacement)
-        os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
-    temporary = f".evidence-remove.{os.getpid()}.{secrets.token_hex(8)}"
-    placeholder = os.open(
-        temporary,
+    _replacement_hook(
+        base, directory, "DIALOG_EVIDENCE_TEST_REPLACE_BEFORE_UNLINK", name
+    )
+    current_before_exchange = read_verified(directory, name, payload, expected_mode)
+    if not _same_inode(current_before_exchange, verified):
+        fail("evidence changed before exchange")
+    tombstone_name = f".evidence-tombstone.{os.getpid()}.{secrets.token_hex(16)}"
+    tombstone_payload = f"lock-owned-tombstone:{secrets.token_hex(32)}\n".encode()
+    descriptor = os.open(
+        tombstone_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
         0o600,
         dir_fd=directory,
     )
     try:
-        os.fchown(placeholder, 0, 0)
-        os.fchmod(placeholder, 0o600)
-        os.fsync(placeholder)
-        placeholder_metadata = os.fstat(placeholder)
+        os.fchown(descriptor, 0, 0)
+        os.fchmod(descriptor, 0o600)
+        if os.write(descriptor, tombstone_payload) != len(tombstone_payload):
+            raise OSError("short tombstone write")
+        os.fsync(descriptor)
+        tombstone = os.fstat(descriptor)
     finally:
-        os.close(placeholder)
+        os.close(descriptor)
     exchanged = False
+    displaced_removed = False
     try:
-        exchange(directory, name, temporary)
+        exchange(directory, name, tombstone_name)
         exchanged = True
-        displaced = read_verified(directory, temporary, payload, expected_mode)
-        if (displaced.st_dev, displaced.st_ino) != (
-            verified.st_dev,
-            verified.st_ino,
-        ):
+        _replacement_hook(
+            base, directory, "DIALOG_EVIDENCE_TEST_REPLACE_AFTER_EXCHANGE", name
+        )
+        displaced = read_verified(directory, tombstone_name, payload, expected_mode)
+        if not _same_inode(displaced, verified):
             fail("evidence changed before exchange")
-        current = entry(directory, name)
-        if current is None or (current.st_dev, current.st_ino) != (
-            placeholder_metadata.st_dev,
-            placeholder_metadata.st_ino,
-        ):
-            fail("evidence placeholder changed")
-        displaced_now = read_verified(directory, temporary, payload, expected_mode)
-        if (displaced_now.st_dev, displaced_now.st_ino) != (
-            verified.st_dev,
-            verified.st_ino,
-        ):
-            fail("displaced evidence changed before unlink")
-        current = entry(directory, name)
-        if current is None or (current.st_dev, current.st_ino) != (
-            placeholder_metadata.st_dev,
-            placeholder_metadata.st_ino,
-        ):
-            fail("evidence placeholder changed before unlink")
+        current = read_verified(directory, name, tombstone_payload)
+        if not _same_inode(current, tombstone):
+            fail("evidence tombstone changed after exchange")
+        # Revalidate both names at the first deletion window.
+        displaced = read_verified(directory, tombstone_name, payload, expected_mode)
+        current = read_verified(directory, name, tombstone_payload)
+        if not _same_inode(displaced, verified) or not _same_inode(current, tombstone):
+            fail("evidence identities changed before displaced unlink")
+        os.unlink(tombstone_name, dir_fd=directory)
+        displaced_removed = True
+        os.fsync(directory)
+        _replacement_hook(
+            base,
+            directory,
+            "DIALOG_EVIDENCE_TEST_REPLACE_BEFORE_TOMBSTONE_UNLINK",
+            name,
+        )
+        # Revalidate the unique lock-owned tombstone at the second deletion window.
+        current = read_verified(directory, name, tombstone_payload)
+        if not _same_inode(current, tombstone):
+            fail("evidence tombstone changed before unlink")
         os.unlink(name, dir_fd=directory)
-        os.unlink(temporary, dir_fd=directory)
         exchanged = False
         os.fsync(directory)
     except Exception:
-        if exchanged:
-            exchange(directory, name, temporary)
-        try:
-            os.unlink(temporary, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+        if exchanged and not displaced_removed:
+            current = entry(directory, name)
+            displaced = entry(directory, tombstone_name)
+            if _same_inode(current, tombstone) and _same_inode(displaced, verified):
+                exchange(directory, name, tombstone_name)
+                exchanged = False
+                try:
+                    os.unlink(tombstone_name, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+        elif not exchanged:
+            current = entry(directory, tombstone_name)
+            if _same_inode(current, tombstone):
+                os.unlink(tombstone_name, dir_fd=directory)
         os.fsync(directory)
         raise
 
@@ -370,20 +433,29 @@ JSON_KEYS = {
         "persistent", "catch_up",
     },
 }
+APPROVAL_KEYS = {
+    "schema", "stage", "platform", "message_id", "text", "text_sha256",
+}
 
 
 def validated_json(directory: int, name: str, kind: str) -> bytes:
-    try:
-        expected = JSON_KEYS[kind]
-    except KeyError as error:
-        raise ValueError("evidence json kind invalid") from error
+    expected = JSON_KEYS.get(kind)
+    if expected is None and kind not in {
+        "json", "approval-register", "approval-arm", "approval-timer",
+    }:
+        raise ValueError("evidence json kind invalid")
+    if kind.startswith("approval-"):
+        expected = APPROVAL_KEYS
     payload, _ = read_payload(directory, name)
     value = json.loads(payload)
     if (
         not isinstance(value, dict)
-        or set(value) != expected
+        or (expected is not None and set(value) != expected)
         or payload != (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-        or value.get("schema") not in ({3} if kind == "activation" else {1})
+        or (
+            kind != "json"
+            and value.get("schema") not in ({3} if kind == "activation" else {1})
+        )
     ):
         fail("evidence json schema invalid")
     if kind.startswith("smoke") and (
@@ -400,6 +472,16 @@ def validated_json(directory: int, name: str, kind: str) -> bytes:
         or value.get("catch_up") is not False
     ):
         fail("timer receipt stage invalid")
+    approval_stages = {
+        "approval-register": "register-activation-generation",
+        "approval-arm": "arm",
+        "approval-timer": "enable-timer",
+    }
+    if kind in approval_stages and (
+        value.get("stage") != approval_stages[kind]
+        or value.get("platform") != "discord"
+    ):
+        fail("approval evidence identity invalid")
     return payload
 
 
@@ -408,19 +490,29 @@ def remove_json(directory: int, base: Path, name: str, kind: str) -> None:
     remove_verified(directory, base, name, payload)
 
 
-def remove_text(directory: int, base: Path, name: str, kind: str) -> None:
+def validated_text(directory: int, name: str, kind: str) -> bytes:
     mode = 0o644 if kind == "sha" else 0o600
     payload, _ = read_payload(directory, name, 4096, mode)
     text = payload.decode("ascii", errors="strict")
     if kind == "sha":
-        valid = len(text) == 41 and text.endswith("\n") and all(c in "0123456789abcdef" for c in text[:-1])
+        valid = len(text) == 41 and text.endswith("\n") and all(
+            character in "0123456789abcdef" for character in text[:-1]
+        )
     elif kind == "ceremony":
         value = text.removesuffix("\n")
-        valid = text.endswith("\n") and 16 <= len(value) <= 120 and all(c.isalnum() or c in "_.:-" for c in value)
+        valid = text.endswith("\n") and 16 <= len(value) <= 120 and all(
+            character.isalnum() or character in "_.:-" for character in value
+        )
     else:
         raise ValueError("evidence text kind invalid")
     if not valid:
         fail("evidence text invalid")
+    return payload
+
+
+def remove_text(directory: int, base: Path, name: str, kind: str) -> None:
+    mode = 0o644 if kind == "sha" else 0o600
+    payload = validated_text(directory, name, kind)
     remove_verified(directory, base, name, payload, mode)
 
 
@@ -431,6 +523,12 @@ def main() -> int:
         action, raw_base, name = sys.argv[1:4]
         validate_name(name)
         base = Path(raw_base)
+        mutating = {
+            "ensure", "replace", "remove", "publish-stdin", "replace-stdin",
+            "remove-digest", "remove-json", "remove-text",
+        }
+        if action in mutating:
+            require_mutation_lock(base)
         directory = open_directory(raw_base)
         try:
             if action == "absent" and len(sys.argv) == 4:
@@ -448,6 +546,11 @@ def main() -> int:
                     read_verified(directory, name, payload)
                 else:
                     remove_verified(directory, base, name, payload)
+            elif action == "replace-stdin" and len(sys.argv) == 4:
+                payload = sys.stdin.buffer.read(1048577)
+                if not 1 <= len(payload) <= 1048576:
+                    fail("evidence payload size invalid")
+                replace_fixed(directory, name, payload)
             elif action == "publish-stdin" and len(sys.argv) == 4:
                 publish_payload(directory, name, sys.stdin.buffer.read(1048577))
             elif action == "verify-digest" and len(sys.argv) == 5:
@@ -457,7 +560,9 @@ def main() -> int:
             elif action == "remove-json" and len(sys.argv) == 5:
                 remove_json(directory, base, name, sys.argv[4])
             elif action == "verify-json" and len(sys.argv) == 5:
-                validated_json(directory, name, sys.argv[4])
+                sys.stdout.buffer.write(validated_json(directory, name, sys.argv[4]))
+            elif action == "verify-text" and len(sys.argv) == 5:
+                sys.stdout.buffer.write(validated_text(directory, name, sys.argv[4]))
             elif action == "remove-text" and len(sys.argv) == 5:
                 remove_text(directory, base, name, sys.argv[4])
             else:

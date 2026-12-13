@@ -26,8 +26,9 @@ Installer, Migration und Restore setzen den Quarantänemarker symlinkfest und id
 
 Die unprivilegierte CI-Suite führt positive Aufrufe root-semantischer Helfer ausschließlich über einen zentralen isolierten `fakeroot`-Wrapper mit persistenter Metadaten-Datenbank aus. Der Wrapper validiert vor jedem Aufruf den regulären, einlinkigen Test-Root-Marker mit exaktem Inhalt und Modus `0600`; absichtliche unprivilegierte Negativtests umgehen ihn ausdrücklich und müssen fail-closed enden. Der private Standalone-Einstieg `test-root-dialog-lifecycle` erzwingt denselben Marker-Vertrag vor jedem Write und startet sich als Nicht-Root genau einmal mit persistenter `fakeroot`-Metadatenbindung neu; ohne oder mit manipuliertem Marker endet er vor jeder Lifecycle-Mutation. Eine ausführbare Source-Inventur blockiert jeden weiteren direkten positiven Root-Helfer-Subprozess. Das produktive Root-Gate verwendet diesen Test-Wrapper nicht und führt den privaten Root-Lifecycle weiterhin unverändert als echten Root-Prozess aus.
 
-Alle zustandsändernden Lifecycle-Helfer (`install-bundle`, Registrierung, Smoke,
-Arm, Timer-Freigabe, Quarantäne und Rollback) serialisieren sich über genau ein
+Alle zustandsändernden Lifecycle-Helfer (`install-bundle`, `migrate-state`,
+`rollback-state`, Registrierung, Smoke, Arm, Timer-Freigabe, Quarantäne und
+Rollback) serialisieren sich über genau ein
 root-eigenes `lifecycle.lock`. Der Lock wird nichtblockierend vor dem ersten
 State-Read erworben und bis nach Publication, `fsync` und Removal gehalten;
 Parallelaufrufe enden fail-closed mit `dialog lifecycle busy`. Verschachtelte
@@ -38,5 +39,11 @@ Owner, Modus, Linkzahl, Identität und exakten Payload geprüft. Smoke-Pending,
 Smoke-Result, `armed`, Quarantäne und Timer-Pending werden ausschließlich
 descriptor-relativ verwaltet. Jeder andere Eintrag – auch dangling Symlink,
 FIFO, Verzeichnis oder Hardlink – blockiert und wird nicht still entfernt.
+Jede Evidence-Mutation verlangt zusätzlich den geerbten Lock-FD desselben
+Install-Roots. Entfernung tauscht den Zielnamen gegen einen zufälligen,
+lock-eigenen Tombstone, revalidiert Original und Tombstone vor beiden
+Löschfenstern und erhält jede zwischenzeitliche Ersetzung fail-closed. Sämtliche
+Registrierungs-, Smoke-, Arm- und Timer-JSON- sowie SHA/Tree/Ceremony-Lesezugriffe
+laufen durch dieselbe descriptor-sichere Evidence-Utility.
 
 Die unabhängige Root-Policy-Rotation ist kein Repo-Writer-Schritt. Vollständige Baseline-, Shadow-, Health-, Aktivierungs-, Kill-Switch-, `SEND_UNCERTAIN`- und Rollback-Abläufe stehen in [`../../docs/coop-manager-operator-runbook.md`](../../docs/coop-manager-operator-runbook.md). Discord-Cutover bleibt separat nach B-PASS.

@@ -23,19 +23,85 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
+def _lifecycle_mutators() -> set[str]:
+    actions = (
+        " ensure ",
+        " replace ",
+        " remove ",
+        " publish-stdin ",
+        " remove-digest ",
+        " remove-json ",
+        " remove-text ",
+    )
+    inventory = {"install-bundle", "migrate-state", "rollback-state", "rollback"}
+    for path in BASE.iterdir():
+        if path.is_file() and not path.name.startswith(
+            ("README", "expected-", "private-")
+        ):
+            source = path.read_text(errors="ignore")
+            if any(f'"$evidence"{action}' in source for action in actions):
+                inventory.add(path.name)
+    return inventory
+
+
 def test_all_lifecycle_mutators_use_one_global_lock() -> None:
-    for name in (
-        "register-activation-generation",
-        "activation-smoke",
-        "arm",
-        "enable-timer",
-        "rollback",
-        "quarantine",
-        "install-bundle",
-    ):
+    assert {"migrate-state", "rollback-state"} <= _lifecycle_mutators()
+    for name in sorted(_lifecycle_mutators()):
         source = (BASE / name).read_text()
         assert "lifecycle-lock" in source, name
         assert " acquire " in source or " assert " in source, name
+
+
+@pytest.mark.parametrize(
+    ("loser", "arguments"),
+    (
+        ("rollback-state", ()),
+        ("register-activation-generation", ("a" * 40, "b" * 40, "1", "approval")),
+        ("install-bundle", ("a" * 40, "b" * 40)),
+    ),
+)
+def test_concurrent_migration_lifecycle_loser_is_75_and_tree_unchanged(
+    tmp_path: Path, loser: str, arguments: tuple[str, ...]
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    _prepare_isolated_root_marker(root)
+    installed_helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    installed_helpers.mkdir(parents=True)
+    (installed_helpers / "lifecycle-lock").write_bytes(
+        (BASE / "lifecycle-lock").read_bytes()
+    )
+    (installed_helpers / "lifecycle-lock").chmod(0o555)
+    before = _tree_mode_hash_snapshot(root, isolated_root=True)
+    command = """
+set -eu
+lock=$1; root=$2; loser=$3; shift 3
+"$lock" acquire "$root" /bin/sh -c 'touch "$1/held"; sleep 1' sh "$root" & holder=$!
+while [ ! -f "$root/held" ]; do sleep 0.01; done
+set +e
+"$loser" "$root" "$@" >"$root/loser.out" 2>"$root/loser.err"
+rc=$?
+set -e
+wait "$holder"
+rm -f "$root/held" "$root/loser.out" "$root/loser.err"
+printf '%s\n' "$rc"
+"""
+    completed = _run_isolated_root(
+        root,
+        "/bin/sh",
+        "-c",
+        command,
+        "sh",
+        BASE / "lifecycle-lock",
+        root,
+        BASE / loser,
+        *arguments,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "75\n"
+    assert _tree_mode_hash_snapshot(root, isolated_root=True) == before
 
 
 def test_global_lifecycle_lock_is_nonblocking_and_nested_safe(tmp_path: Path) -> None:
@@ -155,6 +221,44 @@ def test_evidence_contract_includes_all_fixed_lifecycle_markers() -> None:
         "quarantine": b"quarantined\n",
         "tombstone": b"rollback-invalidated-v1\n",
     }
+
+
+def test_evidence_mutations_require_same_root_inherited_lock(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    helpers.mkdir(parents=True)
+    for name in ("evidence-file", "lifecycle-lock"):
+        (helpers / name).write_bytes((BASE / name).read_bytes())
+        (helpers / name).chmod(0o555)
+    raw = _run_isolated_root(
+        root,
+        helpers / "evidence-file",
+        "ensure",
+        base,
+        "armed",
+        "armed",
+        text=True,
+        capture_output=True,
+    )
+    assert raw.returncode != 0
+    assert not (base / "armed").exists()
+    locked = _run_isolated_root(
+        root,
+        helpers / "lifecycle-lock",
+        "acquire",
+        root,
+        helpers / "evidence-file",
+        "ensure",
+        base,
+        "armed",
+        "armed",
+        text=True,
+        capture_output=True,
+    )
+    assert locked.returncode == 0, locked.stderr
+    assert (base / "armed").read_bytes() == b"armed\n"
 
 
 def _fakeroot_state(root: Path) -> Path:
@@ -581,6 +685,7 @@ def _registration_sandbox(
     (base / "source-sha").write_text(sha + "\n")
     (base / "source-tree").write_text(tree + "\n")
     (base / "ceremony-id").write_text(ceremony + "\n")
+    (base / "ceremony-id").chmod(0o600)
     (base / "restore-quarantine").write_text("quarantined\n")
     (base / "restore-quarantine").chmod(0o600)
     receipts = {
@@ -947,10 +1052,22 @@ def test_two_concurrent_smoke_helpers_execute_once_and_loser_deletes_nothing(
     (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
     (helpers / "verify-quarantine").chmod(0o555)
     activation = {
+        "schema": 3,
         "ceremony_id": "ceremony-concurrent-smoke-1",
         "generation": 1,
         "source_sha": "a" * 40,
         "source_tree": "b" * 40,
+        "state_digest": "c" * 64,
+        "binding_digest": "d" * 64,
+        "credential_fingerprint": "e" * 64,
+        "receipt_bundle_sha256": "f" * 64,
+        "baseline_instance_key": "instance",
+        "baseline_generation": 1,
+        "armed": False,
+        "kill_switch": True,
+        "approval": {"message_id": "1312345678901234567"},
+        "max_external_writes_per_generation": 20,
+        "max_partner_sends_per_generation": 1,
     }
     (base / "activation.json").write_text(
         json.dumps(activation, sort_keys=True, separators=(",", ":")) + "\n"
@@ -1049,14 +1166,81 @@ def test_timer_failures_compensate_or_quarantine_and_block_runtime(
     approval_path.write_text(
         json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n"
     )
-    activation = b'{"approval":{"message_id":"1312345678901234567"}}\n'
-    arm = b'{"approval":{"message_id":"1312345678901234568"}}\n'
+    activation_value = {
+        "schema": 3,
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "generation": 1,
+        "ceremony_id": "ceremony-timer-compensate-1",
+        "state_digest": "c" * 64,
+        "binding_digest": "d" * 64,
+        "credential_fingerprint": "e" * 64,
+        "receipt_bundle_sha256": "f" * 64,
+        "baseline_instance_key": "instance",
+        "baseline_generation": 1,
+        "armed": False,
+        "kill_switch": True,
+        "approval": {"message_id": "1312345678901234567"},
+        "max_external_writes_per_generation": 20,
+        "max_partner_sends_per_generation": 1,
+    }
+    activation = (
+        json.dumps(activation_value, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode()
+    smoke_value = {
+        "schema": 1,
+        "outcome": "ok",
+        "command": "activation-smoke",
+        "ceremony_id": activation_value["ceremony_id"],
+        "generation": 1,
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "activation_sha256": hashlib.sha256(activation).hexdigest(),
+        "execution_id": f"{activation_value['ceremony_id']}:1:activation-smoke:1",
+        "supervised": True,
+    }
+    for key in (
+        "outbox",
+        "send_ready",
+        "send_uncertain",
+        "writes",
+        "provider_mutations",
+        "calendar_writes",
+        "vikunja_writes",
+        "hermes_writes",
+        "gmail_business_writes",
+    ):
+        smoke_value[key] = 0
+    smoke = (
+        json.dumps(smoke_value, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode()
+    arm_value = {
+        "schema": 1,
+        "stage": "arm",
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "generation": 1,
+        "ceremony_id": activation_value["ceremony_id"],
+        "activation_sha256": hashlib.sha256(activation).hexdigest(),
+        "smoke_receipt_sha256": hashlib.sha256(smoke).hexdigest(),
+        "approval": {"message_id": "1312345678901234568"},
+    }
+    arm = (json.dumps(arm_value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     (base / "activation.json").write_bytes(activation)
+    (base / "activation-smoke-receipt.json").write_bytes(smoke)
     (base / "arm-receipt.json").write_bytes(arm)
     receipt = {
+        "schema": 1,
+        "stage": "enable-timer",
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "generation": 1,
+        "ceremony_id": activation_value["ceremony_id"],
         "approval": approval,
         "activation_sha256": hashlib.sha256(activation).hexdigest(),
         "arm_receipt_sha256": hashlib.sha256(arm).hexdigest(),
+        "persistent": False,
+        "catch_up": False,
     }
     (base / "timer-enable-receipt.json").write_text(
         json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
@@ -1267,14 +1451,81 @@ def _timer_pending_replay_fixture(
     approval_path.write_text(
         json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n"
     )
-    activation = b'{"approval":{"message_id":"1312345678901234567"}}\n'
-    arm = b'{"approval":{"message_id":"1312345678901234568"}}\n'
+    activation_value = {
+        "schema": 3,
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "generation": 1,
+        "ceremony_id": "ceremony-timer-replay-1",
+        "state_digest": "c" * 64,
+        "binding_digest": "d" * 64,
+        "credential_fingerprint": "e" * 64,
+        "receipt_bundle_sha256": "f" * 64,
+        "baseline_instance_key": "instance",
+        "baseline_generation": 1,
+        "armed": False,
+        "kill_switch": True,
+        "approval": {"message_id": "1312345678901234567"},
+        "max_external_writes_per_generation": 20,
+        "max_partner_sends_per_generation": 1,
+    }
+    activation = (
+        json.dumps(activation_value, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode()
+    smoke_value = {
+        "schema": 1,
+        "outcome": "ok",
+        "command": "activation-smoke",
+        "ceremony_id": activation_value["ceremony_id"],
+        "generation": 1,
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "activation_sha256": hashlib.sha256(activation).hexdigest(),
+        "execution_id": f"{activation_value['ceremony_id']}:1:activation-smoke:1",
+        "supervised": True,
+    }
+    for key in (
+        "outbox",
+        "send_ready",
+        "send_uncertain",
+        "writes",
+        "provider_mutations",
+        "calendar_writes",
+        "vikunja_writes",
+        "hermes_writes",
+        "gmail_business_writes",
+    ):
+        smoke_value[key] = 0
+    smoke = (
+        json.dumps(smoke_value, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode()
+    arm_value = {
+        "schema": 1,
+        "stage": "arm",
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "generation": 1,
+        "ceremony_id": activation_value["ceremony_id"],
+        "activation_sha256": hashlib.sha256(activation).hexdigest(),
+        "smoke_receipt_sha256": hashlib.sha256(smoke).hexdigest(),
+        "approval": {"message_id": "1312345678901234568"},
+    }
+    arm = (json.dumps(arm_value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     (base / "activation.json").write_bytes(activation)
+    (base / "activation-smoke-receipt.json").write_bytes(smoke)
     (base / "arm-receipt.json").write_bytes(arm)
     receipt = {
+        "schema": 1,
+        "stage": "enable-timer",
+        "source_sha": "a" * 40,
+        "source_tree": "b" * 40,
+        "generation": 1,
+        "ceremony_id": activation_value["ceremony_id"],
         "approval": approval,
         "activation_sha256": hashlib.sha256(activation).hexdigest(),
         "arm_receipt_sha256": hashlib.sha256(arm).hexdigest(),
+        "persistent": False,
+        "catch_up": False,
     }
     (base / "timer-enable-receipt.json").write_text(
         json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
@@ -1388,6 +1639,116 @@ def test_enable_timer_rejects_every_malformed_armed_entry(
     assert (root / "systemctl-state/active").read_text() == "inactive"
 
 
+def test_registration_and_activation_reads_use_evidence_utility_only() -> None:
+    helpers = (
+        "register-activation-generation",
+        "activation-smoke",
+        "arm",
+        "enable-timer",
+        "migrate-state",
+        "rollback-state",
+        "rollback",
+    )
+    raw_patterns = (".read_bytes()", ".read_text()", '< "$base/', '< "$etc/')
+    findings: set[tuple[str, str]] = set()
+    for name in helpers:
+        source = (BASE / name).read_text()
+        for line in source.splitlines():
+            if any(pattern in line for pattern in raw_patterns):
+                findings.add((name, line.strip()))
+    assert findings == {
+        (
+            "rollback-state",
+            "if hashlib.sha256(source.read_bytes()).hexdigest() != digest:",
+        ),
+    }
+    for name in (
+        "register-activation-generation",
+        "activation-smoke",
+        "arm",
+        "enable-timer",
+    ):
+        assert "verify-json" in (BASE / name).read_text()
+
+
+@pytest.mark.parametrize("dependency", ("activation.json", "arm-receipt.json"))
+@pytest.mark.parametrize(
+    "case", ("dangling-symlink", "hardlink", "fifo", "directory", "mode", "payload")
+)
+def test_enable_timer_replay_rejects_malformed_json_dependencies(
+    tmp_path: Path, dependency: str, case: str
+) -> None:
+    root, helper, approval, environment = _timer_pending_replay_fixture(tmp_path)
+    base = root / "etc/coop-vikunja-dialog"
+    original = base / dependency
+    valid_payload = original.read_bytes()
+    original.unlink()
+    malformed = _publish_invalid_pending(
+        root,
+        case,
+        name=dependency,
+        valid_payload=valid_payload,
+    )
+    completed = _run_isolated_root(
+        root,
+        helper,
+        root,
+        approval,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+    assert completed.returncode != 0
+    assert os.path.lexists(malformed)
+    assert (root / "systemctl-state/enabled").read_text() == "disabled"
+
+
+@pytest.mark.parametrize(
+    "dependency", ("activation.json", "activation-smoke-receipt.json")
+)
+@pytest.mark.parametrize(
+    "case", ("dangling-symlink", "hardlink", "fifo", "directory", "mode", "payload")
+)
+def test_arm_replay_rejects_malformed_json_dependencies(
+    tmp_path: Path, dependency: str, case: str
+) -> None:
+    root, _, approval, _ = _timer_pending_replay_fixture(tmp_path)
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    arm_helper = helpers / "arm"
+    arm_helper.write_bytes((BASE / "arm").read_bytes())
+    arm_helper.chmod(0o555)
+    approval_value = json.loads(approval.read_text())
+    approval_value["stage"] = "arm"
+    approval.write_text(
+        json.dumps(approval_value, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    receipt_path = base / "arm-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["approval"] = approval_value
+    receipt_path.write_text(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    receipt_path.chmod(0o600)
+    original = base / dependency
+    valid_payload = original.read_bytes()
+    original.unlink()
+    malformed = _publish_invalid_pending(
+        root, case, name=dependency, valid_payload=valid_payload
+    )
+    completed = _run_isolated_root(
+        root,
+        arm_helper,
+        root,
+        approval,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode != 0
+    assert os.path.lexists(malformed)
+    assert (base / "armed").read_bytes() == b"armed\n"
+
+
 def test_enable_timer_detects_pending_replacement_before_unlink(
     tmp_path: Path,
 ) -> None:
@@ -1419,6 +1780,41 @@ def test_enable_timer_detects_pending_replacement_before_unlink(
     assert not os.path.lexists(replacement)
     assert (root / "systemctl-state/enabled").read_text() == "disabled"
     assert (root / "systemctl-state/active").read_text() == "inactive"
+
+
+@pytest.mark.parametrize(
+    "window",
+    (
+        "DIALOG_EVIDENCE_TEST_REPLACE_AFTER_EXCHANGE",
+        "DIALOG_EVIDENCE_TEST_REPLACE_BEFORE_TOMBSTONE_UNLINK",
+    ),
+)
+def test_evidence_post_exchange_replacement_is_retained_and_fails_closed(
+    tmp_path: Path, window: str
+) -> None:
+    root, helper, approval, environment = _timer_pending_replay_fixture(tmp_path)
+    base = root / "etc/coop-vikunja-dialog"
+    pending = base / "timer-enable.pending"
+    pending.write_bytes(b"pending\n")
+    pending.chmod(0o600)
+    replacement = base / "timer-enable.pending.replacement"
+    replacement.write_bytes(b"pending\n")
+    replacement.chmod(0o600)
+    replacement_inode = replacement.stat().st_ino
+    environment[window] = replacement.name
+    completed = _run_isolated_root(
+        root,
+        helper,
+        root,
+        approval,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+    assert completed.returncode != 0
+    assert pending.stat().st_ino == replacement_inode
+    assert pending.read_bytes() == b"pending\n"
+    assert (root / "systemctl-state/enabled").read_text() == "disabled"
 
 
 def test_enable_timer_rejects_noncanonical_test_root_replacement_hook(
@@ -1736,7 +2132,12 @@ def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
     helper.mkdir(parents=True)
     etc.mkdir(parents=True)
     backups.mkdir(parents=True)
-    for name in ("rollback-state", "verify-quarantine"):
+    for name in (
+        "rollback-state",
+        "verify-quarantine",
+        "lifecycle-lock",
+        "evidence-file",
+    ):
         shutil.copy2(BASE / name, helper / name)
         (helper / name).chmod(0o755)
     marker = etc / "restore-quarantine"
@@ -1759,9 +2160,13 @@ def test_rollback_state_fault_is_atomic_and_success_is_integrity_checked(
                 "backup": backup.name,
                 "backup_sha256": digest,
                 "from_version": 7,
-            }
+            },
+            sort_keys=True,
+            separators=(",", ":"),
         )
+        + "\n"
     )
+    (etc / "migration-receipt.json").chmod(0o600)
     failed = _run_isolated_root(
         root,
         helper / "rollback-state",

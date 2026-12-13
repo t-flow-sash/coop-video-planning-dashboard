@@ -3,13 +3,18 @@ set -eu
 unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
+"$lock" assert "$root"
 receipt="$root/etc/coop-vikunja-dialog/migration-receipt.json"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 if [ -z "$root" ]; then
   if systemctl is-active --quiet coop-vikunja-dialog.service; then exit 1; fi
   if systemctl is-active --quiet coop-vikunja-dialog.timer; then exit 1; fi
 fi
-/usr/bin/python3 -I -B - "$receipt" "$root/var/lib/coop-vikunja-dialog" "${DIALOG_ROLLBACK_FAIL_AT:-}" <<'PY'
+receipt_json=$("$evidence" verify-json "$root/etc/coop-vikunja-dialog" migration-receipt.json json)
+/usr/bin/python3 -I -B - "$receipt_json" "$root/var/lib/coop-vikunja-dialog" "${DIALOG_ROLLBACK_FAIL_AT:-}" <<'PY'
 import hashlib
 import json
 import os
@@ -19,10 +24,10 @@ import sqlite3
 import stat
 import sys
 
-receipt_path=pathlib.Path(sys.argv[1])
+receipt_json=sys.argv[1]
 state_dir=pathlib.Path(sys.argv[2])
 fault=sys.argv[3]
-value=json.loads(receipt_path.read_text())
+value=json.loads(receipt_json)
 backup=value.get("backup"); digest=value.get("backup_sha256"); expected=value.get("from_version")
 if not isinstance(backup,str) or not re.fullmatch(r"bridge-[0-9]{8}T[0-9]{6}Z\.db",backup):
     raise SystemExit("rollback backup unavailable")
