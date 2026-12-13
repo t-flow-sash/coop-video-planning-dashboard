@@ -49,6 +49,14 @@ def require_mutation_lock(base: Path) -> None:
     if base != resolved_base or resolved_base.name != "coop-vikunja-dialog" or resolved_base.parent.name != "etc":
         fail("evidence base is not canonical install-root state")
     root = resolved_base.parent.parent
+    expected_root = os.environ.get("DIALOG_LIFECYCLE_LOCK_ROOT", "")
+    expected_prefix = os.environ.get("DIALOG_INSTALL_ROOT", "")
+    adapter = os.environ.get("DIALOG_PRODUCTION_PREFIX_ADAPTER", "")
+    logical_root = Path("/") if adapter and Path(adapter) == root else root
+    if expected_root != str(logical_root) or expected_prefix != (
+        "" if logical_root == Path("/") else str(logical_root)
+    ):
+        fail("evidence mutation lifecycle root mismatch")
     if os.environ.get("DIALOG_LIFECYCLE_LOCK_FD") != str(LOCK_FD):
         fail("evidence mutation requires inherited lifecycle lock")
     try:
@@ -107,6 +115,11 @@ def read_verified(
         ):
             fail("evidence metadata invalid")
         data = os.read(descriptor, len(payload) + 1)
+        replacement = os.environ.get("DIALOG_EVIDENCE_TEST_REPLACE_DURING_READ", "")
+        if replacement:
+            base = Path(os.readlink(f"/proc/self/fd/{directory}"))
+            verify_isolated_replacement_hook(base, replacement)
+            os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
         after = os.fstat(descriptor)
         identity = lambda value: (
             value.st_dev,
@@ -118,7 +131,12 @@ def read_verified(
             value.st_size,
             value.st_mtime_ns,
         )
-        if data != payload or identity(before) != identity(after):
+        current = entry(directory, name)
+        if (
+            data != payload
+            or identity(before) != identity(after)
+            or not _same_inode(current, after)
+        ):
             fail("evidence payload or identity invalid")
         return after
     finally:
@@ -350,6 +368,11 @@ def read_payload(
             data += chunk
             if len(data) > maximum:
                 fail("evidence payload too large")
+        replacement = os.environ.get("DIALOG_EVIDENCE_TEST_REPLACE_DURING_READ", "")
+        if replacement:
+            base = Path(os.readlink(f"/proc/self/fd/{directory}"))
+            verify_isolated_replacement_hook(base, replacement)
+            os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
         after = os.fstat(descriptor)
         identity = lambda value: (
             value.st_dev,
@@ -361,7 +384,8 @@ def read_payload(
             value.st_size,
             value.st_mtime_ns,
         )
-        if identity(before) != identity(after):
+        current = entry(directory, name)
+        if identity(before) != identity(after) or not _same_inode(current, after):
             fail("evidence identity invalid")
         return data, after
     finally:
@@ -491,7 +515,7 @@ def remove_json(directory: int, base: Path, name: str, kind: str) -> None:
 
 
 def validated_text(directory: int, name: str, kind: str) -> bytes:
-    mode = 0o644 if kind == "sha" else 0o600
+    mode = 0o444 if kind == "sha" else 0o600
     payload, _ = read_payload(directory, name, 4096, mode)
     text = payload.decode("ascii", errors="strict")
     if kind == "sha":
@@ -511,7 +535,7 @@ def validated_text(directory: int, name: str, kind: str) -> bytes:
 
 
 def remove_text(directory: int, base: Path, name: str, kind: str) -> None:
-    mode = 0o644 if kind == "sha" else 0o600
+    mode = 0o444 if kind == "sha" else 0o600
     payload = validated_text(directory, name, kind)
     remove_verified(directory, base, name, payload, mode)
 

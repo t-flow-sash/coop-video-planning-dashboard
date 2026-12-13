@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 LOCK_FD_ENV = "DIALOG_LIFECYCLE_LOCK_FD"
+LOCK_ROOT_ENV = "DIALOG_LIFECYCLE_LOCK_ROOT"
+INSTALL_ROOT_ENV = "DIALOG_INSTALL_ROOT"
 LOCK_FD = 198
 
 
@@ -56,6 +58,32 @@ def canonical_root(raw: str, allow_create: bool = False) -> tuple[Path, tuple[in
 
 def lock_path(root: Path) -> Path:
     return root / "var/lib/coop-vikunja-dialog/lifecycle.lock"
+
+
+def lock_storage_root(logical_root: Path) -> Path:
+    raw_adapter = os.environ.get("DIALOG_PRODUCTION_PREFIX_ADAPTER", "")
+    if not raw_adapter:
+        return logical_root
+    if logical_root != Path("/"):
+        fail("dialog production prefix adapter scope invalid")
+    adapter, _identity = canonical_root(raw_adapter)
+    marker = adapter / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    descriptor = os.open(marker, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        payload = os.read(descriptor, 128)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != 0
+            or metadata.st_gid != 0
+            or metadata.st_nlink != 1
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or payload != b"staged-helper-failpoints-v1\n"
+        ):
+            fail("dialog production prefix adapter marker invalid")
+    finally:
+        os.close(descriptor)
+    return adapter
 
 
 def validate(metadata: os.stat_result) -> None:
@@ -117,7 +145,9 @@ def open_lock(root: Path, root_identity: tuple[int, int]) -> int:
 def acquire(root: Path, root_identity: tuple[int, int], command: list[str]) -> None:
     if not command:
         fail("lifecycle-lock command missing", 2)
-    descriptor = open_lock(root, root_identity)
+    storage_root = lock_storage_root(root)
+    storage_identity = os.lstat(storage_root)
+    descriptor = open_lock(storage_root, (storage_identity.st_dev, storage_identity.st_ino))
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -130,10 +160,17 @@ def acquire(root: Path, root_identity: tuple[int, int], command: list[str]) -> N
         os.set_inheritable(LOCK_FD, True)
     environment = os.environ.copy()
     environment[LOCK_FD_ENV] = str(LOCK_FD)
+    environment[LOCK_ROOT_ENV] = str(root)
+    environment[INSTALL_ROOT_ENV] = "" if root == Path("/") else str(root)
     os.execvpe(command[0], command, environment)
 
 
 def assert_held(root: Path) -> None:
+    expected_prefix = "" if root == Path("/") else str(root)
+    if os.environ.get(LOCK_ROOT_ENV) != str(root):
+        fail("dialog lifecycle lock root not inherited")
+    if os.environ.get(INSTALL_ROOT_ENV, "") != expected_prefix:
+        fail("dialog install prefix disagrees with lifecycle root")
     raw_fd = os.environ.get(LOCK_FD_ENV, "")
     if raw_fd != str(LOCK_FD):
         fail("dialog lifecycle lock not inherited")
@@ -142,7 +179,7 @@ def assert_held(root: Path) -> None:
     except OSError:
         fail("dialog lifecycle lock descriptor invalid")
     validate(metadata)
-    path_metadata = os.stat(lock_path(root), follow_symlinks=False)
+    path_metadata = os.stat(lock_path(lock_storage_root(root)), follow_symlinks=False)
     if (metadata.st_dev, metadata.st_ino) != (path_metadata.st_dev, path_metadata.st_ino):
         fail("dialog lifecycle lock identity invalid")
     try:

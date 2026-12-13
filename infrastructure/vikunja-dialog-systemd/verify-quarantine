@@ -197,10 +197,19 @@ def main() -> int:
         if install_root and not install_root.startswith("/"):
             raise ValueError("install_root_invalid")
         root = Path(install_root or "/")
+        lock_root = os.environ.get("DIALOG_LIFECYCLE_LOCK_ROOT", str(root))
+        if lock_root != str(root):
+            raise ValueError("lifecycle_lock_root_mismatch")
+        adapter = os.environ.get("DIALOG_PRODUCTION_PREFIX_ADAPTER", "")
+        if adapter:
+            if install_root or lock_root != "/":
+                raise ValueError("production_prefix_adapter_scope_invalid")
+            root = Path(adapter)
+            verify_isolated_test_marker(root)
         verify_marker(root)
         pair = "sandbox_not_attested"
         alternate_systemctl = os.environ.get("DIALOG_SYSTEMCTL", "")
-        if install_root in ("", "/"):
+        if install_root in ("", "/") and not adapter:
             if alternate_systemctl:
                 raise ValueError("live_systemctl_override_rejected")
             pair = verify_systemd_dormant()

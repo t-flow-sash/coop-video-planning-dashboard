@@ -5,10 +5,19 @@ unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 command=${1:-}
 root=${DIALOG_INSTALL_ROOT:-${2:-}}
+case "$root" in (/) root=;; (/*|'') :;; (*) exit 2;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+prefix=$root
+if [ -n "${DIALOG_PRODUCTION_PREFIX_ADAPTER:-}" ]; then
+  test -z "$prefix" && test "$lock_root" = / || exit 1
+  root=$DIALOG_PRODUCTION_PREFIX_ADAPTER
+fi
 etc="$root/etc/coop-vikunja-dialog"
 lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
-if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
-"$lock" assert "$root"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
 evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
 case "$command" in
   set)

@@ -4,7 +4,14 @@ unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 case "$root" in (/) root=;; esac
-lock_root=${root:-/}
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || { echo "install prefix and lifecycle root disagree" >&2; exit 1; }
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+prefix=$root
+if [ -n "${DIALOG_PRODUCTION_PREFIX_ADAPTER:-}" ]; then
+  test -z "$prefix" && test "$lock_root" = / || exit 1
+  root=$DIALOG_PRODUCTION_PREFIX_ADAPTER
+fi
 lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
 if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
 "$lock" assert "$lock_root"
@@ -12,8 +19,8 @@ state="$root/var/lib/coop-vikunja-dialog/bridge.db"
 backup_dir="$root/var/lib/coop-vikunja-dialog/migration-backups"
 etc="$root/etc/coop-vikunja-dialog"
 evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+DIALOG_INSTALL_ROOT="$prefix" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+DIALOG_INSTALL_ROOT="$prefix" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 install -d -m 0700 "$backup_dir"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 sha=$("$evidence" verify-text "$etc" source-sha sha)
@@ -43,7 +50,7 @@ PY
 )
   backup_digest=$(sha256sum "$backup_dir/$backup" | cut -d' ' -f1)
 fi
-result=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$state" \
+result=$(DIALOG_INSTALL_ROOT="$prefix" DIALOG_STATE_DB="$state" \
   "$root/usr/local/libexec/coop-vikunja-dialog/run" migrate)
 /usr/bin/python3 -I -B - "$sha" "$before_version" "$backup" "$backup_digest" "$result" <<'PY' | "$evidence" replace-stdin "$etc" migration-receipt.json
 import json, sys

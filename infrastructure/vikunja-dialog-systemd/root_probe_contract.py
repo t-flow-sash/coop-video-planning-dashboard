@@ -74,6 +74,10 @@ CORE: dict[str, tuple[str, int]] = {
         "infrastructure/vikunja-dialog-systemd/expected-release.sha256",
         0o444,
     ),
+    "helper-capabilities.json": (
+        "infrastructure/vikunja-dialog-systemd/helper-capabilities.json",
+        0o444,
+    ),
     "README.md": ("infrastructure/vikunja-dialog-systemd/README.md", 0o444),
     "BEDIENUNG.md": ("docs/coop-manager-bedienung.md", 0o444),
     "ROOT-README.md": (

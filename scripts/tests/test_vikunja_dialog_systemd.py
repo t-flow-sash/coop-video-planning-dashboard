@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pwd
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -23,33 +24,84 @@ INSTALL = ROOT / "infrastructure" / "vikunja-dialog-systemd" / "install"
 BASE = ROOT / "infrastructure" / "vikunja-dialog-systemd"
 
 
-def _lifecycle_mutators() -> set[str]:
-    actions = (
-        " ensure ",
-        " replace ",
-        " remove ",
-        " publish-stdin ",
-        " remove-digest ",
-        " remove-json ",
-        " remove-text ",
+def _helper_capabilities() -> dict[str, dict[str, object]]:
+    value = json.loads((BASE / "helper-capabilities.json").read_text())
+    assert value["schema"] == 1
+    return value["helpers"]
+
+
+def _discovered_mutator_capabilities(source: str) -> set[str]:
+    capabilities: set[str] = set()
+    evidence_actions = (
+        "ensure",
+        "replace",
+        "replace-stdin",
+        "remove",
+        "publish-stdin",
+        "remove-digest",
+        "remove-json",
+        "remove-text",
     )
-    inventory = {"install-bundle", "migrate-state", "rollback-state", "rollback"}
-    for path in BASE.iterdir():
-        if path.is_file() and not path.name.startswith(
-            ("README", "expected-", "private-")
-        ):
-            source = path.read_text(errors="ignore")
-            if any(f'"$evidence"{action}' in source for action in actions):
-                inventory.add(path.name)
-    return inventory
+    for action in evidence_actions:
+        if f'"$evidence" {action} ' in source:
+            capabilities.add(f"evidence:{action}")
+    scans = {
+        "filesystem:replace": ("os.replace(", "os.rename(", "renameat2(", "mv -"),
+        "filesystem:remove": ("os.unlink(", "rm -", "unlink()"),
+        "sqlite:write": (
+            "sqlite3.connect(temporary",
+            'run" migrate',
+            'coop-vikunja-dialog/run" register-activation',
+        ),
+        "systemctl:mutate": (" enable --now ", " disable --now ", " stop "),
+    }
+    for capability, patterns in scans.items():
+        if any(pattern in source for pattern in patterns):
+            capabilities.add(capability)
+    return capabilities
 
 
-def test_all_lifecycle_mutators_use_one_global_lock() -> None:
-    assert {"migrate-state", "rollback-state"} <= _lifecycle_mutators()
-    for name in sorted(_lifecycle_mutators()):
+def test_helper_capabilities_are_complete_and_every_mutator_holds_global_lock() -> None:
+    capabilities = _helper_capabilities()
+    installed = {
+        line.split("coop-vikunja-dialog/", 1)[1]
+        for line in (BASE / "expected-release.sha256").read_text().splitlines()
+        if "usr/local/libexec/coop-vikunja-dialog/" in line
+    }
+    assert set(capabilities) == installed
+    for name, declaration in sorted(capabilities.items()):
         source = (BASE / name).read_text()
-        assert "lifecycle-lock" in source, name
-        assert " acquire " in source or " assert " in source, name
+        discovered = _discovered_mutator_capabilities(source)
+        assert set(declaration["mutates"]) == discovered, name
+        if discovered:
+            if declaration["lock"] == "acquire-assert":
+                assert "lifecycle-lock" in source, name
+                assert " acquire " in source and " assert " in source, name
+            elif declaration["lock"] == "assert":
+                assert "require_mutation_lock" in source, name
+            else:
+                pytest.fail(f"{name}: mutator has no lock capability")
+        else:
+            assert declaration["lock"] == "none", name
+
+
+def test_mutating_shell_helpers_separate_prefix_from_canonical_lock_root() -> None:
+    declarations = _helper_capabilities()
+    for name, declaration in sorted(declarations.items()):
+        if not declaration["mutates"] or declaration["lock"] != "acquire-assert":
+            continue
+        source = (BASE / name).read_text()
+        assert "DIALOG_INSTALL_ROOT" in source, name
+        assert "DIALOG_LIFECYCLE_LOCK_ROOT" in source, name
+        assert '"$lock" acquire "$lock_root"' in source, name
+        assert '"$lock" assert "$lock_root"' in source, name
+    migrate = (BASE / "migrate-state").read_text()
+    assert 'case "$root" in (/) root=;; esac' in migrate
+    assert (
+        'export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"'
+        in migrate
+    )
+    assert "DIALOG_PRODUCTION_PREFIX_ADAPTER" in migrate
 
 
 @pytest.mark.parametrize(
@@ -102,6 +154,151 @@ printf '%s\n' "$rc"
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "75\n"
     assert _tree_mode_hash_snapshot(root, isolated_root=True) == before
+
+
+@pytest.mark.parametrize(
+    ("loser", "arguments"),
+    (
+        ("rollback-state", ()),
+        ("register-activation-generation", ("a" * 40, "b" * 40, "1", "approval")),
+        ("install-bundle", ("a" * 40, "b" * 40)),
+    ),
+)
+def test_real_migrate_winner_blocks_loser_before_database_or_receipt_mutation(
+    tmp_path: Path, loser: str, arguments: tuple[str, ...]
+) -> None:
+    root = tmp_path / "root"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base = root / "etc/coop-vikunja-dialog"
+    state_dir = root / "var/lib/coop-vikunja-dialog"
+    helpers.mkdir(parents=True)
+    base.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    _prepare_isolated_root_marker(root)
+    for name in ("migrate-state", "evidence-file", "lifecycle-lock"):
+        (helpers / name).write_bytes((BASE / name).read_bytes())
+        (helpers / name).chmod(0o555)
+    (base / "source-sha").write_text("a" * 40 + "\n")
+    (base / "source-sha").chmod(0o444)
+    state = state_dir / "bridge.db"
+    with sqlite3.connect(state) as database:
+        database.execute("CREATE TABLE preserved(value TEXT NOT NULL)")
+        database.execute("INSERT INTO preserved VALUES ('before-loser')")
+        database.execute("PRAGMA user_version=4")
+    (helpers / "quarantine").write_text(
+        '#!/bin/sh\nif [ "${1:-}" = set ]; then touch "$DIALOG_INSTALL_ROOT/winner-held"; '
+        'while [ ! -e "$DIALOG_INSTALL_ROOT/winner-release" ]; do sleep 0.01; done; fi\n'
+    )
+    (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
+    (helpers / "run").write_text(
+        "#!/bin/sh\n/usr/bin/python3 -I -B - \"$DIALOG_STATE_DB\" <<'PY'\n"
+        "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute('PRAGMA user_version=9')\n"
+        'PY\nprintf \'{"ceremony_id":"ceremony-real-migrate-winner","command":"migrate","outcome":"ok"}\\n\'\n'
+    )
+    for name in ("quarantine", "verify-quarantine", "run"):
+        (helpers / name).chmod(0o555)
+    command = """
+set -eu
+root=$1; migrate=$2; loser=$3; shift 3
+"$migrate" "$root" >"$root/winner.out" 2>"$root/winner.err" & winner=$!
+while [ ! -e "$root/winner-held" ]; do sleep 0.01; done
+before=$(sha256sum "$root/var/lib/coop-vikunja-dialog/bridge.db"; test ! -e "$root/etc/coop-vikunja-dialog/migration-receipt.json")
+set +e
+"$loser" "$root" "$@" >"$root/loser.out" 2>"$root/loser.err"
+loser_rc=$?
+set -e
+after=$(sha256sum "$root/var/lib/coop-vikunja-dialog/bridge.db"; test ! -e "$root/etc/coop-vikunja-dialog/migration-receipt.json")
+test "$before" = "$after"
+touch "$root/winner-release"
+wait "$winner"
+printf '%s\n' "$loser_rc"
+"""
+    completed = _run_isolated_root(
+        root,
+        "/bin/sh",
+        "-c",
+        command,
+        "sh",
+        root,
+        helpers / "migrate-state",
+        BASE / loser,
+        *arguments,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "75\n"
+    assert (base / "migration-receipt.json").is_file()
+    with sqlite3.connect(f"file:{state}?mode=ro", uri=True) as database:
+        assert database.execute("PRAGMA user_version").fetchone() == (9,)
+        assert database.execute("SELECT value FROM preserved").fetchone() == (
+            "before-loser",
+        )
+
+
+def test_production_prefix_adapter_runs_argumentless_migration_with_root_lock(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    production_receipt = Path("/etc/coop-vikunja-dialog/migration-receipt.json")
+    if os.path.lexists(production_receipt):
+        production_metadata = production_receipt.lstat()
+        production_snapshot: object = (
+            production_metadata.st_dev,
+            production_metadata.st_ino,
+            production_metadata.st_mode,
+            production_metadata.st_size,
+            production_metadata.st_mtime_ns,
+            production_metadata.st_ctime_ns,
+        )
+    else:
+        production_snapshot = None
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers.mkdir(parents=True)
+    base.mkdir(parents=True)
+    _prepare_isolated_root_marker(root)
+    for name in ("migrate-state", "evidence-file", "lifecycle-lock", "quarantine"):
+        (helpers / name).write_bytes((BASE / name).read_bytes())
+        (helpers / name).chmod(0o555)
+    (helpers / "verify-quarantine").write_text("#!/bin/sh\nexit 0\n")
+    (helpers / "run").write_text(
+        "#!/bin/sh\nprintf '%s\\n' "
+        '\'{"ceremony_id":"ceremony-production-prefix","command":"migrate","outcome":"ok"}\'\n'
+    )
+    (helpers / "verify-quarantine").chmod(0o555)
+    (helpers / "run").chmod(0o555)
+    (base / "source-sha").write_text("a" * 40 + "\n")
+    (base / "source-sha").chmod(0o444)
+    completed = _run_isolated_root(
+        root,
+        helpers / "migrate-state",
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "DIALOG_INSTALL_ROOT": "",
+            "DIALOG_LIFECYCLE_LOCK_ROOT": "/",
+            "DIALOG_PRODUCTION_PREFIX_ADAPTER": str(root),
+        },
+    )
+    assert completed.returncode == 0, completed.stderr
+    receipt = json.loads((base / "migration-receipt.json").read_text())
+    assert receipt["ceremony_id"] == "ceremony-production-prefix"
+    assert (root / "var/lib/coop-vikunja-dialog/lifecycle.lock").is_file()
+    if os.path.lexists(production_receipt):
+        production_metadata = production_receipt.lstat()
+        current_production_snapshot: object = (
+            production_metadata.st_dev,
+            production_metadata.st_ino,
+            production_metadata.st_mode,
+            production_metadata.st_size,
+            production_metadata.st_mtime_ns,
+            production_metadata.st_ctime_ns,
+        )
+    else:
+        current_production_snapshot = None
+    assert current_production_snapshot == production_snapshot
 
 
 def test_global_lifecycle_lock_is_nonblocking_and_nested_safe(tmp_path: Path) -> None:
@@ -684,6 +881,8 @@ def _registration_sandbox(
     run.chmod(0o755)
     (base / "source-sha").write_text(sha + "\n")
     (base / "source-tree").write_text(tree + "\n")
+    (base / "source-sha").chmod(0o444)
+    (base / "source-tree").chmod(0o444)
     (base / "ceremony-id").write_text(ceremony + "\n")
     (base / "ceremony-id").chmod(0o600)
     (base / "restore-quarantine").write_text("quarantined\n")
@@ -1392,6 +1591,59 @@ def _publish_invalid_pending(
     return pending
 
 
+@pytest.mark.parametrize("action", ("verify-text", "verify-json"))
+@pytest.mark.parametrize(
+    "case", ("symlink", "hardlink", "fifo", "mode", "owner", "replacement")
+)
+def test_read_only_evidence_verification_is_descriptor_safe_without_lock(
+    tmp_path: Path, action: str, case: str
+) -> None:
+    root = tmp_path / "root"
+    _prepare_isolated_root_marker(root)
+    base = root / "etc/coop-vikunja-dialog"
+    base.mkdir(parents=True)
+    target = base / ("source-sha" if action == "verify-text" else "receipt.json")
+    payload = b"a" * 40 + b"\n" if action == "verify-text" else b'{"schema":1}\n'
+    expected_mode = 0o444 if action == "verify-text" else 0o600
+    target.write_bytes(payload)
+    target.chmod(expected_mode)
+    environment = {"PATH": "/usr/bin:/bin"}
+    if case == "symlink":
+        peer = base / "peer"
+        target.rename(peer)
+        target.symlink_to(peer)
+    elif case == "hardlink":
+        os.link(target, base / "peer")
+    elif case == "fifo":
+        target.unlink()
+        os.mkfifo(target, expected_mode)
+    elif case == "mode":
+        target.chmod(0o600 if expected_mode == 0o444 else 0o644)
+    elif case == "owner":
+        _run_isolated_root(root, "chown", "1:1", target, check=True)
+    else:
+        replacement = base / "replacement"
+        replacement.write_bytes(payload)
+        replacement.chmod(expected_mode)
+        environment["DIALOG_EVIDENCE_TEST_REPLACE_DURING_READ"] = replacement.name
+    arguments = [
+        action,
+        base,
+        target.name,
+        "sha" if action == "verify-text" else "json",
+    ]
+    completed = _run_isolated_root(
+        root,
+        BASE / "evidence-file",
+        *arguments,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+    assert completed.returncode != 0
+    assert "evidence-file:" in completed.stderr
+
+
 @pytest.mark.parametrize(
     "case",
     (
@@ -1648,6 +1900,7 @@ def test_registration_and_activation_reads_use_evidence_utility_only() -> None:
         "migrate-state",
         "rollback-state",
         "rollback",
+        "run",
     )
     raw_patterns = (".read_bytes()", ".read_text()", '< "$base/', '< "$etc/')
     findings: set[tuple[str, str]] = set()
@@ -1667,8 +1920,9 @@ def test_registration_and_activation_reads_use_evidence_utility_only() -> None:
         "activation-smoke",
         "arm",
         "enable-timer",
+        "run",
     ):
-        assert "verify-json" in (BASE / name).read_text()
+        assert "verify-json" in (BASE / name).read_text() or name == "run"
 
 
 @pytest.mark.parametrize("dependency", ("activation.json", "arm-receipt.json"))

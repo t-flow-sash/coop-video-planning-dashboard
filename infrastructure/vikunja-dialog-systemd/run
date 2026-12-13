@@ -6,13 +6,15 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 command=${1:-health}
 prefix=${DIALOG_INSTALL_ROOT:-}
 case "$prefix" in (/) prefix=;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${prefix:-/}}
+case "$lock_root" in (/*) :;; (*) echo "lifecycle lock root invalid" >&2; exit 1;; esac
+test "$lock_root" = "${prefix:-/}" || { echo "install prefix and lifecycle root disagree" >&2; exit 1; }
+export DIALOG_INSTALL_ROOT="$prefix" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
 base="$prefix/etc/coop-vikunja-dialog"
 evidence="$prefix/usr/local/libexec/coop-vikunja-dialog/evidence-file"
 "$evidence" absent "$base" rollback-tombstone 2>/dev/null || { echo "rollback tombstone present; exact reinstall required" >&2; exit 1; }
 "$evidence" absent "$base" timer-enable.pending 2>/dev/null || { echo "timer enablement is not verified" >&2; exit 1; }
-sha_file="$base/source-sha"
-test -f "$sha_file" && test ! -L "$sha_file" || { echo "source-sha not found" >&2; exit 1; }
-sha=$(tr -d '[:space:]' < "$sha_file")
+sha=$("$evidence" verify-text "$base" source-sha sha)
 case "$sha" in (*[!0-9a-f]*|'') exit 1;; esac
 test ${#sha} -eq 40
 release="$prefix/opt/coop-vikunja-dialog/releases/$sha/apps/api"
@@ -21,10 +23,8 @@ test -f "$release/runtime.sha256"
 export PYTHONPATH="$release"
 export PYTHONNOUSERSITE=1
 export DIALOG_SOURCE_SHA="$sha"
-tree_file="$base/source-tree"
-if [ -f "$tree_file" ]; then
-  test ! -L "$tree_file"
-  DIALOG_SOURCE_TREE=$(tr -d '[:space:]' < "$tree_file")
+if ! "$evidence" absent "$base" source-tree 2>/dev/null; then
+  DIALOG_SOURCE_TREE=$("$evidence" verify-text "$base" source-tree sha)
   case "$DIALOG_SOURCE_TREE" in (*[!0-9a-f]*|'') exit 1;; esac
   test ${#DIALOG_SOURCE_TREE} -eq 40
   export DIALOG_SOURCE_TREE
@@ -54,10 +54,8 @@ if [ -f "$credential" ]; then
     esac
   done < "$credential"
 fi
-ceremony_file="$base/ceremony-id"
-if [ -f "$ceremony_file" ]; then
-  test ! -L "$ceremony_file"
-  DIALOG_CEREMONY_ID=$(tr -d '[:space:]' < "$ceremony_file")
+if ! "$evidence" absent "$base" ceremony-id 2>/dev/null; then
+  DIALOG_CEREMONY_ID=$("$evidence" verify-text "$base" ceremony-id ceremony)
   case "$DIALOG_CEREMONY_ID" in (*[!A-Za-z0-9_.:-]*|'') echo "ceremony id invalid" >&2; exit 1;; esac
   test ${#DIALOG_CEREMONY_ID} -ge 16 && test ${#DIALOG_CEREMONY_ID} -le 120
   export DIALOG_CEREMONY_ID

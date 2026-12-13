@@ -216,7 +216,7 @@ root=pathlib.Path(sys.argv[1]); sha=sys.argv[2]; tree=sys.argv[3]; base=root/"et
 def put(name,value):
  p=base/name; p.write_text(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n"); p.chmod(0o600)
 (base/"source-sha").write_text(sha+"\n"); (base/"source-tree").write_text(tree+"\n"); (base/"ceremony-id").write_text(ceremony+"\n"); (base/"restore-quarantine").write_text("quarantined\n")
-(base/"source-sha").chmod(0o644); (base/"source-tree").chmod(0o644)
+(base/"source-sha").chmod(0o444); (base/"source-tree").chmod(0o444)
 for p in (base/"ceremony-id",base/"restore-quarantine"): p.chmod(0o600)
 put("migration-receipt.json",{"schema":1,"source_sha":sha,"ceremony_id":ceremony,"outcome":"ok","to_version":9})
 put("baseline-receipt.json",{"source_sha":sha,"ceremony_id":ceremony,"state":"SEALED","runs":0,"drafts":0,"approvals":0,"outbox":0,"cutoff":0,"denominator":0,"inventory_digest":"1"*64,"binding_inventory_digest":"2"*64})
