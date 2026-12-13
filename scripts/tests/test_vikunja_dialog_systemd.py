@@ -63,6 +63,49 @@ def test_global_lifecycle_lock_is_nonblocking_and_nested_safe(tmp_path: Path) ->
     assert not (root / "mutated").exists()
 
 
+def test_lifecycle_lock_bootstraps_fresh_isolated_install_root(tmp_path: Path) -> None:
+    root = tmp_path / "install-root"
+    lock = BASE / "lifecycle-lock"
+    result = subprocess.run(
+        [str(lock), "acquire", str(root), "/bin/true"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    metadata = root.lstat()
+    assert stat.S_ISDIR(metadata.st_mode)
+    assert stat.S_IMODE(metadata.st_mode) == 0o700
+
+
+def test_lifecycle_lock_bootstrap_rejects_noncanonical_or_unsafe_root(
+    tmp_path: Path,
+) -> None:
+    lock = BASE / "lifecycle-lock"
+    target = tmp_path / "target"
+    target.mkdir()
+    symlink = tmp_path / "install-root"
+    symlink.symlink_to(target, target_is_directory=True)
+    for root in (symlink, tmp_path / "wrong-name"):
+        result = subprocess.run(
+            [str(lock), "acquire", str(root), "/bin/true"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode != 0
+    symlink.unlink()
+    symlink.mkdir(mode=0o777)
+    symlink.chmod(0o777)
+    result = subprocess.run(
+        [str(lock), "acquire", str(symlink), "/bin/true"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+
+
 def test_lifecycle_evidence_helpers_have_no_raw_safety_removal() -> None:
     for name in (
         "activation-smoke",

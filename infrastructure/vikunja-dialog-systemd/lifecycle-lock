@@ -18,14 +18,40 @@ def fail(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def canonical_root(raw: str) -> Path:
+def canonical_root(raw: str, allow_create: bool = False) -> tuple[Path, tuple[int, int]]:
     root = Path(raw)
     if not root.is_absolute():
         fail("dialog lifecycle root invalid")
+    if allow_create and not root.exists():
+        if root.name != "install-root" or root == Path("/"):
+            fail("dialog lifecycle bootstrap root invalid")
+        parent = root.parent
+        resolved_parent = parent.resolve(strict=True)
+        if parent != resolved_parent:
+            fail("dialog lifecycle root parent noncanonical")
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            parent_meta = os.fstat(parent_fd)
+            if parent_meta.st_uid not in {0, os.geteuid()} or stat.S_IMODE(parent_meta.st_mode) & 0o022:
+                fail("dialog lifecycle root parent metadata invalid")
+            try:
+                os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            except FileExistsError:
+                pass
+        finally:
+            os.close(parent_fd)
     resolved = root.resolve(strict=True)
     if root != resolved:
         fail("dialog lifecycle root noncanonical")
-    return resolved
+    metadata = os.lstat(resolved)
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid not in {0, os.geteuid()}
+        or stat.S_IMODE(metadata.st_mode) & 0o022
+    ):
+        fail("dialog lifecycle root metadata invalid")
+    return resolved, (metadata.st_dev, metadata.st_ino)
 
 
 def lock_path(root: Path) -> Path:
@@ -43,7 +69,7 @@ def validate(metadata: os.stat_result) -> None:
         fail("dialog lifecycle lock metadata invalid")
 
 
-def open_lock(root: Path) -> int:
+def open_lock(root: Path, root_identity: tuple[int, int]) -> int:
     parent = lock_path(root).parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -79,15 +105,19 @@ def open_lock(root: Path) -> int:
         if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
             os.close(descriptor)
             fail("dialog lifecycle lock identity invalid")
+        current_root = os.lstat(root)
+        if (current_root.st_dev, current_root.st_ino) != root_identity:
+            os.close(descriptor)
+            fail("dialog lifecycle root identity invalid")
         return descriptor
     finally:
         os.close(directory)
 
 
-def acquire(root: Path, command: list[str]) -> None:
+def acquire(root: Path, root_identity: tuple[int, int], command: list[str]) -> None:
     if not command:
         fail("lifecycle-lock command missing", 2)
-    descriptor = open_lock(root)
+    descriptor = open_lock(root, root_identity)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -125,9 +155,9 @@ def main() -> None:
     if len(sys.argv) < 3:
         fail("usage: lifecycle-lock acquire|assert ROOT [COMMAND ...]", 2)
     action = sys.argv[1]
-    root = canonical_root(sys.argv[2])
+    root, root_identity = canonical_root(sys.argv[2], action == "acquire")
     if action == "acquire":
-        acquire(root, sys.argv[3:])
+        acquire(root, root_identity, sys.argv[3:])
     elif action == "assert" and len(sys.argv) == 3:
         assert_held(root)
     else:
