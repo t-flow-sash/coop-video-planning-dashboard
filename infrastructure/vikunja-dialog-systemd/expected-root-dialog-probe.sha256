@@ -1,6 +1,6 @@
 33a0d06cd5aae800425c7b0bec66cbc0e44cda1a21259f1ca6afe86ab74b8bc5  etc/sudoers.d/coop-vikunja-dialog-probe
 ffa68033f1bec7fda0edadd724937106866d33639df15eb893e1973bc52c156c  usr/local/libexec/coop-vikunja-dialog-probe/BEDIENUNG.md
-fd13753bed509fbf0cbc975cd62ae23811b1f4cfd68ca4b21ccc91191a1673d6  usr/local/libexec/coop-vikunja-dialog-probe/README.md
+6a443bd85d663d9e4a1f4c07b670f3281402c8105e47be2b2f64e825ba5b60e6  usr/local/libexec/coop-vikunja-dialog-probe/README.md
 50629944552d4ca7ccdefd157261c22d3aa5be3f1645161acc510d69534f444a  usr/local/libexec/coop-vikunja-dialog-probe/ROOT-README.md
 0a5f06fa3c2ff3e1b28067e08011661d5c8fdcfa68041992241c7d81a562be39  usr/local/libexec/coop-vikunja-dialog-probe/activate
 b27bd1a403d5da8265fbcea9980c4d21307578d5d4efd5c9f1e6ebeed1fe2b81  usr/local/libexec/coop-vikunja-dialog-probe/activation-smoke
@@ -8,11 +8,11 @@ b27bd1a403d5da8265fbcea9980c4d21307578d5d4efd5c9f1e6ebeed1fe2b81  usr/local/libe
 b47f09b96387100a3a3729d4afd7d207fcaee3cbf7d72b5be81e2ceb150fea6a  usr/local/libexec/coop-vikunja-dialog-probe/coop-vikunja-dialog.service
 55bab6fd8525ad466de4ce83e3d597ff272bc87f14a3164e24ce2d20bbd474a6  usr/local/libexec/coop-vikunja-dialog-probe/coop-vikunja-dialog.timer
 e9dea09db581b19866c6ab6b8f766ed2f47823174c66440ae8a1e60746d73e64  usr/local/libexec/coop-vikunja-dialog-probe/enable-timer
-06f672ff1098aaf20c3fb0639b3c204ef6dddc9fc591fb471a766cdd2fe40b9a  usr/local/libexec/coop-vikunja-dialog-probe/expected-release.sha256
+c92d6f31a5b3830450dc3d99283e22b3b905d56b12923128d7bcbe9989977535  usr/local/libexec/coop-vikunja-dialog-probe/expected-release.sha256
 3c39439eb42652597f62f88c4a6ddf7a213ffd7ff8aa4f406d13dc8eb742d8b9  usr/local/libexec/coop-vikunja-dialog-probe/gate
 29e93b9c9c4d9f93a212b81a04e110b5ad4898c806b10f0d7633b0e1070ffdc3  usr/local/libexec/coop-vikunja-dialog-probe/install-bundle
 e7d3d974ed3157e19b090341000e2fe1cabaa58179dc92fce6b28a9b078dd2c2  usr/local/libexec/coop-vikunja-dialog-probe/migrate-state
-688311be55530b3191c41011f7c69b525a4fae534ce719ca145f801693211eeb  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
+d136201eccf3b53fbdfa0e5a0d0be0a14bedaf39d7a81a33829500448f88105f  usr/local/libexec/coop-vikunja-dialog-probe/private-bundle.json
 9349e368e7daa110389f7563417c4b6dcf5267e907823fd77f1811a26d087768  usr/local/libexec/coop-vikunja-dialog-probe/quarantine
 7a639952288a745c99853243e17928912506f3dcfe7f1e6ef6c24382151e397e  usr/local/libexec/coop-vikunja-dialog-probe/register-activation-generation
 247d119847bcf9325858a1a0017bb5f9754e2d0c28c2e8567184a8790da419c4  usr/local/libexec/coop-vikunja-dialog-probe/release-tree
@@ -78,7 +78,7 @@ b0c8b0d8fd65c51b0a43973b9094066a8f31326a0324c499f38447f657471622  usr/local/libe
 84a9ff26c59ba3e171ff74665969f8afd96f4b51f885d34c58440c1f624a446e  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/vikunja_v2.py
 73f88ccfd01601003b601412bad4e91d61903e68dbe1c5d27d04df83d44f9f92  usr/local/libexec/coop-vikunja-dialog-probe/runtime/apps/api/app/vikunja_agent_bridge/worker.py
 2769b5cb73f5c6cba138b839826624a4010509733daeb0d6a12d2b1ac6f748a8  usr/local/libexec/coop-vikunja-dialog-probe/test-negative-dialog-matrix
-fa7657903b1ce0fdf23731d8bf453bd4915f34b1a69b276e3f62c82e2f20748e  usr/local/libexec/coop-vikunja-dialog-probe/test-root-dialog-lifecycle
+c94967e1da21b67e894bc5063d26746b69e0c1c74d7be416df3dd1d7c149339a  usr/local/libexec/coop-vikunja-dialog-probe/test-root-dialog-lifecycle
 c78fa84491ca257c7a654978d5b07484cb95342a5877b45f435ce9285ac0b191  usr/local/libexec/coop-vikunja-dialog-probe/verify-installation
 021fefec4d8340dfdf87d4bcf18bd6eccae5ba8fe4dd2bafd2d6874131e4e20b  usr/local/libexec/coop-vikunja-dialog-probe/verify-private-bundle
 59d2992b5f938fe73f94777e5332c15e1b59bd5db0ec14b8717e76cb1a27b34f  usr/local/libexec/coop-vikunja-dialog-probe/verify-quarantine

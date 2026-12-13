@@ -149,7 +149,16 @@ def test_root_semantic_subprocess_inventory_uses_only_central_wrappers() -> None
         helpers = sorted(values & root_semantic_helpers)
         if helpers:
             direct_bypasses.append((owner(node), node.lineno, helpers))
-    assert direct_bypasses == []
+    assert {(name, tuple(helpers)) for name, _line, helpers in direct_bypasses} == {
+        (
+            "test_standalone_exact_root_lifecycle_self_wraps_for_unprivileged_ci",
+            ("test-root-dialog-lifecycle",),
+        ),
+        (
+            "test_standalone_exact_root_lifecycle_rejects_invalid_marker_before_mutation",
+            ("test-root-dialog-lifecycle",),
+        ),
+    }
 
 
 def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
@@ -1569,7 +1578,7 @@ def test_operator_scripts_normalize_live_root_and_supply_state_database() -> Non
     assert 'case "$root" in (/) root=;; esac' in migrate
 
 
-def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
+def test_standalone_exact_root_lifecycle_self_wraps_for_unprivileged_ci(
     tmp_path: Path,
 ) -> None:
     committed = subprocess.run(
@@ -1658,19 +1667,24 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
     ).stdout.strip()
     bundle = _build_private_root_probe_bundle(tmp_path / "positive-bundle")
     lifecycle_root = tmp_path / "root"
-    result = _run_isolated_root(
-        lifecycle_root,
-        bundle / "test-root-dialog-lifecycle",
-        "--install-root",
-        lifecycle_root,
-        "--commit",
-        commit,
-        "--tree",
-        tree,
-        "--root-manifest",
-        root_manifest,
-        "--release-manifest",
-        release_manifest,
+    marker = lifecycle_root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("staged-helper-failpoints-v1\n")
+    marker.chmod(0o600)
+    result = subprocess.run(
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(lifecycle_root),
+            "--commit",
+            commit,
+            "--tree",
+            tree,
+            "--root-manifest",
+            root_manifest,
+            "--release-manifest",
+            release_manifest,
+        ],
         check=False,
         text=True,
         capture_output=True,
@@ -1690,6 +1704,66 @@ def test_positive_exact_root_lifecycle_verifies_quarantine_without_activation(
         in result.stdout
     )
     assert not (tmp_path / "root/etc/coop-vikunja-dialog/armed").exists()
+
+
+@pytest.mark.parametrize(
+    "marker_case", ("missing", "wrong-content", "wrong-mode", "symlink")
+)
+def test_standalone_exact_root_lifecycle_rejects_invalid_marker_before_mutation(
+    tmp_path: Path, marker_case: str
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("raw unprivileged entrypoint contract runs as gha-coop")
+    bundle = _build_private_root_probe_bundle(tmp_path / "negative-bundle")
+    lifecycle_root = tmp_path / "root"
+    lifecycle_root.mkdir()
+    marker = lifecycle_root / "var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+    if marker_case != "missing":
+        marker.parent.mkdir(parents=True)
+        if marker_case == "symlink":
+            target = tmp_path / "marker-target"
+            target.write_text("staged-helper-failpoints-v1\n")
+            target.chmod(0o600)
+            marker.symlink_to(target)
+        else:
+            marker.write_text(
+                "wrong\n"
+                if marker_case == "wrong-content"
+                else "staged-helper-failpoints-v1\n"
+            )
+            marker.chmod(0o644 if marker_case == "wrong-mode" else 0o600)
+    before = tuple(lifecycle_root.rglob("*"))
+    identity = "a" * 40
+    result = subprocess.run(
+        [
+            str(bundle / "test-root-dialog-lifecycle"),
+            "--install-root",
+            str(lifecycle_root),
+            "--commit",
+            identity,
+            "--tree",
+            identity,
+            "--root-manifest",
+            identity,
+            "--release-manifest",
+            identity,
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "DIALOG_EXPECTED_COMMIT": identity,
+            "DIALOG_EXPECTED_TREE": identity,
+            "DIALOG_EXPECTED_ROOT_MANIFEST": identity,
+            "DIALOG_EXPECTED_RELEASE_MANIFEST": identity,
+        },
+    )
+    assert result.returncode == 78
+    assert result.stderr == "isolated test-root marker invalid\n"
+    assert tuple(lifecycle_root.rglob("*")) == before
 
 
 @pytest.mark.parametrize(

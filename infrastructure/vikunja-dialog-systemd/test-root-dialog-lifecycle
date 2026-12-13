@@ -25,6 +25,56 @@ tree=$6
 root_manifest=$8
 release_manifest=${10}
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+if [ "$(id -u)" -ne 0 ]; then
+  if [ "${DIALOG_LIFECYCLE_FAKEROOT_GUARD:-}" = 1 ] || [ "$root" = / ]; then
+    echo "isolated test-root marker invalid" >&2
+    exit 78
+  fi
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  if ! hermetic_python - "$marker" <<'PY'
+import os, pathlib, stat, sys
+path=pathlib.Path(sys.argv[1])
+try:
+    value=os.lstat(path)
+    valid=(stat.S_ISREG(value.st_mode) and value.st_uid==os.geteuid()
+           and stat.S_IMODE(value.st_mode)==0o600 and value.st_nlink==1
+           and path.read_bytes()==b"staged-helper-failpoints-v1\n")
+except (OSError, ValueError):
+    valid=False
+raise SystemExit(0 if valid else 1)
+PY
+  then
+    echo "isolated test-root marker invalid" >&2
+    exit 78
+  fi
+  if [ "$(fakeroot -- stat -c '%u:%g:%a:%h' "$marker" 2>/dev/null || :)" != 0:0:600:1 ]; then
+    echo "isolated test-root marker invalid" >&2
+    exit 78
+  fi
+  state="$(dirname -- "$root")/.$(basename -- "$root").isolated-root.fakeroot"
+  state_kind=$(hermetic_python - "$state" <<'PY'
+import os, stat, sys
+path=sys.argv[1]
+try:
+    fd=os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600)
+except FileExistsError:
+    value=os.lstat(path)
+    if not (stat.S_ISREG(value.st_mode) and value.st_uid==os.geteuid()
+            and stat.S_IMODE(value.st_mode)==0o600 and value.st_nlink==1):
+        raise SystemExit(1)
+    print("existing" if value.st_size else "fresh")
+else:
+    os.fsync(fd); os.close(fd); print("fresh")
+PY
+  ) || {
+    echo "isolated fakeroot state invalid" >&2
+    exit 78
+  }
+  if [ "$state_kind" = existing ]; then
+    exec fakeroot -i "$state" -s "$state" -- env DIALOG_LIFECYCLE_FAKEROOT_GUARD=1 "$0" "$@"
+  fi
+  exec fakeroot -s "$state" -- env DIALOG_LIFECYCLE_FAKEROOT_GUARD=1 "$0" "$@"
+fi
 for identity in "$sha" "$tree" "$root_manifest" "$release_manifest"; do
   case "$identity" in (*[!0-9a-f]*|'') exit 2;; esac
   test ${#identity} -eq 40
