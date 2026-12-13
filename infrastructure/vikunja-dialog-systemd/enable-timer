@@ -23,25 +23,73 @@ if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
   test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
   test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
 fi
+read_states() {
+  enabled=$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null) || return 1
+  active=$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null) || return 1
+  service=$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null) || return 1
+}
+publish_pending() {
+  test -e "$base/timer-enable.pending" && return 0
+  /usr/bin/python3 -I -B - "$base" <<'PY'
+import os,pathlib,sys
+base=pathlib.Path(sys.argv[1]); target=base/"timer-enable.pending"
+fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,b"pending\n"); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+}
+clear_pending() {
+  rm -f -- "$base/timer-enable.pending"
+  /usr/bin/python3 -I -B - "$base" <<'PY'
+import os,sys
+d=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+}
+compensate() {
+  compensation_rc=0
+  "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || compensation_rc=1
+  "$systemctl_bin" stop coop-vikunja-dialog.timer >/dev/null 2>&1 || compensation_rc=1
+  "$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || compensation_rc=1
+  DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set || return 1
+  if ! read_states; then
+    echo "timer compensation state read failed; quarantine retained" >&2
+    return 1
+  fi
+  if [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
+    echo "timer compensation did not reach dormant state; quarantine retained" >&2
+    return 1
+  fi
+  if [ "$compensation_rc" -ne 0 ]; then
+    echo "timer compensation command failed but dormant state verified; quarantine retained" >&2
+  fi
+  return 0
+}
+fail_closed() {
+  reason=$1
+  if compensate; then
+    echo "$reason; timer compensated to verified dormant quarantine" >&2
+  else
+    echo "$reason; compensation unverified; quarantine retained" >&2
+  fi
+  return 1
+}
 ensure_timer() {
-  enabled=$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)
-  active=$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null || true)
-  service=$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)
+  if ! read_states; then fail_closed "timer state read failed"; return 1; fi
   if [ "$enabled:$active:$service" = "enabled:active:inactive" ]; then return 0; fi
   if [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
-    "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
+    fail_closed "timer state inconsistent before enable"
     return 1
   fi
   if ! "$systemctl_bin" enable --now coop-vikunja-dialog.timer; then
-    "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || true
-    test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)" = disabled
-    test "$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null || true)" = inactive
-    test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+    fail_closed "timer enable failed"
     return 1
   fi
-  test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
-  test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
-  test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+  if ! read_states; then fail_closed "timer post-enable state read failed"; return 1; fi
+  if [ "$enabled:$active:$service" != "enabled:active:inactive" ]; then
+    fail_closed "timer post-enable state mismatch"
+    return 1
+  fi
 }
 test -n "$approval_file"
 if [ -f "$base/timer-enable-receipt.json" ]; then
@@ -53,7 +101,11 @@ import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); receipt=json.loads((base/"timer-enable-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); arm=(base/"arm-receipt.json").read_bytes()
 if supplied!=(json.dumps(receipt.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
 PY
+  test -f "$base/armed" && test ! -L "$base/armed"
+  test ! -e "$base/restore-quarantine"
+  publish_pending
   ensure_timer
+  clear_pending
   echo "timer already enabled with identical approval; no replay"
   exit 0
 fi
@@ -61,9 +113,10 @@ test -f "$base/armed" && test ! -L "$base/armed"
 test ! -e "$base/restore-quarantine"
 test -f "$base/arm-receipt.json" && test ! -L "$base/arm-receipt.json"
 test ! -e "$base/timer-enable-receipt.json"
-test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null || true)" = disabled
-test "$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null || true)" = inactive
-test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
+if ! read_states || [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
+  fail_closed "timer state inconsistent before receipt publication"
+  exit 1
+fi
 tmp_receipt=$(/usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
 import hashlib,json,os,pathlib,re,stat,sys
 base=pathlib.Path(sys.argv[1]); approval_path=pathlib.Path(sys.argv[2])
@@ -96,6 +149,7 @@ finally: os.close(fd)
 print(tmp)
 PY
 )
+publish_pending
 mv -T -- "$tmp_receipt" "$base/timer-enable-receipt.json"
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
@@ -103,4 +157,5 @@ fd=os.open(pathlib.Path(sys.argv[1]),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); 
 PY
 failpoint timer-after-receipt
 ensure_timer
+clear_pending
 echo "timer enabled and active; no catch-up; service remains inactive"

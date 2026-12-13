@@ -130,7 +130,7 @@ case "$1" in
  disable) printf disabled > "$state/enabled"; printf inactive > "$state/active";;
  stop)
   if [ -e "$state/fail-stop-once" ]; then rm -f "$state/fail-stop-once"; exit 1; fi
-  printf inactive > "$state/service"
+  case "$2" in (*timer) printf inactive > "$state/active";; (*) printf inactive > "$state/service";; esac
   ;;
  is-enabled) cat "$state/enabled" 2>/dev/null || printf disabled;;
  is-active) case "$2" in (*timer) cat "$state/active" 2>/dev/null || printf inactive;; (*) cat "$state/service" 2>/dev/null || printf inactive;; esac;;
@@ -213,6 +213,11 @@ if run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE
   "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null; then exit 1; fi
 test "$(cat "$staged/systemctl-state/enabled")" = disabled
 test "$(cat "$staged/systemctl-state/active")" = inactive
+test -f "$staged/etc/coop-vikunja-dialog/restore-quarantine"
+test ! -e "$staged/etc/coop-vikunja-dialog/armed"
+test -f "$staged/etc/coop-vikunja-dialog/timer-enable.pending"
+run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
+  "$staged/usr/local/libexec/coop-vikunja-dialog/arm" "$staged" "$staged/etc/coop-vikunja-dialog/arm.approval.json" >/dev/null
 run_root env DIALOG_SYSTEMCTL="$staged/fake-systemctl" DIALOG_SYSTEMCTL_STATE="$staged/systemctl-state" \
   "$staged/usr/local/libexec/coop-vikunja-dialog/enable-timer" "$staged" "$staged/etc/coop-vikunja-dialog/enable-timer.approval.json" >/dev/null
 enable_count=$(grep -c '^enable --now coop-vikunja-dialog.timer$' "$staged/systemctl-state/operations")

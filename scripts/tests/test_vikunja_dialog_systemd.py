@@ -416,6 +416,134 @@ def test_smoke_pending_without_durable_result_requires_new_generation(
     assert not (base / "activation-smoke-receipt.json").exists()
 
 
+@pytest.mark.parametrize(
+    "mode",
+    (
+        "read-fails-after-enable",
+        "enabled-mismatch",
+        "active-mismatch",
+        "service-active",
+        "compensation-disable-fails",
+        "stale-inconsistent",
+    ),
+)
+def test_timer_failures_compensate_or_quarantine_and_block_runtime(
+    tmp_path: Path, mode: str
+) -> None:
+    root = tmp_path / "root"
+    base = root / "etc/coop-vikunja-dialog"
+    helpers = root / "usr/local/libexec/coop-vikunja-dialog"
+    state = root / "systemctl-state"
+    for directory in (base, helpers, state):
+        directory.mkdir(parents=True)
+    for helper in ("enable-timer", "run"):
+        (helpers / helper).write_bytes((BASE / helper).read_bytes())
+        (helpers / helper).chmod(0o555)
+    (helpers / "quarantine").write_text(
+        "#!/bin/sh\nset -eu\nbase=$DIALOG_INSTALL_ROOT/etc/coop-vikunja-dialog\n"
+        "rm -f -- \"$base/armed\"\nprintf 'quarantined\\n' > \"$base/restore-quarantine\"\n"
+        "chmod 0600 \"$base/restore-quarantine\"\n"
+    )
+    (helpers / "quarantine").chmod(0o555)
+    text = "Approve enable-timer compensation regression"
+    approval = {
+        "schema": 1,
+        "stage": "enable-timer",
+        "platform": "discord",
+        "message_id": "1312345678901234569",
+        "text": text,
+        "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }
+    approval_path = base / "approval.json"
+    approval_path.write_text(json.dumps(approval, sort_keys=True, separators=(",", ":")) + "\n")
+    activation = b'{"approval":{"message_id":"1312345678901234567"}}\n'
+    arm = b'{"approval":{"message_id":"1312345678901234568"}}\n'
+    (base / "activation.json").write_bytes(activation)
+    (base / "arm-receipt.json").write_bytes(arm)
+    receipt = {
+        "approval": approval,
+        "activation_sha256": hashlib.sha256(activation).hexdigest(),
+        "arm_receipt_sha256": hashlib.sha256(arm).hexdigest(),
+    }
+    (base / "timer-enable-receipt.json").write_text(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    (base / "armed").write_text("armed\n")
+    for artifact in base.iterdir():
+        artifact.chmod(0o600)
+    (state / "enabled").write_text("enabled" if mode == "stale-inconsistent" else "disabled")
+    (state / "active").write_text("inactive")
+    (state / "service").write_text("inactive")
+    (state / "mode").write_text(mode)
+    fake = root / "fake-systemctl"
+    fake.write_text(
+        """#!/usr/bin/python3 -IB
+import pathlib,sys,os
+s=pathlib.Path(os.environ["DIALOG_SYSTEMCTL_STATE"]); mode=(s/"mode").read_text(); a=sys.argv[1:]
+def get(n): return (s/n).read_text()
+def put(n,v): (s/n).write_text(v)
+if a[0]=="enable":
+ put("enabled","enabled"); put("active","active"); put("did-enable","1")
+ if mode in ("service-active","compensation-disable-fails"): put("service","active")
+elif a[0]=="disable":
+ if mode=="compensation-disable-fails" and (s/"did-enable").exists() and not (s/"disable-failed").exists():
+  put("disable-failed","1"); raise SystemExit(1)
+ put("enabled","disabled"); put("active","inactive")
+elif a[0]=="stop":
+ if a[1].endswith(".timer"): put("active","inactive")
+ else: put("service","inactive")
+elif a[0]=="is-enabled":
+ if mode=="read-fails-after-enable" and (s/"did-enable").exists() and not (s/"read-failed").exists():
+  put("read-failed","1"); raise SystemExit(1)
+ if mode=="enabled-mismatch" and (s/"did-enable").exists() and not (s/"enabled-mismatched").exists():
+  put("enabled-mismatched","1"); print("disabled")
+ else: print(get("enabled"))
+elif a[0]=="is-active":
+ if a[1].endswith(".timer"):
+  if mode=="active-mismatch" and (s/"did-enable").exists() and not (s/"active-mismatched").exists():
+   put("active-mismatched","1"); print("inactive")
+  else: print(get("active"))
+ else: print(get("service"))
+else: raise SystemExit(2)
+"""
+    )
+    fake.chmod(0o555)
+    completed = subprocess.run(
+        [helpers / "enable-timer", root, approval_path],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "DIALOG_SYSTEMCTL": str(fake),
+            "DIALOG_SYSTEMCTL_STATE": str(state),
+        },
+    )
+    assert completed.returncode != 0
+    assert (base / "timer-enable-receipt.json").exists()
+    assert (base / "restore-quarantine").read_text() == "quarantined\n"
+    assert not (base / "armed").exists()
+    assert 'export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"' in (
+        helpers / "run"
+    ).read_text()
+    runtime = subprocess.run(
+        [helpers / "run", "health"],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "DIALOG_INSTALL_ROOT": str(root)},
+    )
+    assert runtime.returncode != 0
+    assert runtime.stderr == "timer enablement is not verified\n"
+    enabled = (state / "enabled").read_text()
+    active = (state / "active").read_text()
+    service = (state / "service").read_text()
+    final_state = (enabled, active, service)
+    assert final_state == ("disabled", "inactive", "inactive") or (
+        "compensation unverified; quarantine retained" in completed.stderr
+    )
+
+
 def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
     result: list[tuple[str, str, int]] = []
     if not root.exists():

@@ -90,6 +90,8 @@ Das Gate liest nur vier kanonische newline-terminierte Felder (`commit`, `tree`,
 {"activation_smoke_zero_write":"PASS","arm_without_timer":"PASS","dormant":true,"enable_timer_no_catch_up":"PASS","install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"24/24","preinstall_quarantine":"PASS","register_activation_generation":"PASS","rollback":"PASS"}
 ```
 
+Der Timer-Crash-Replay hält das unveränderliche Receipt, blockiert Runtime jedoch zusätzlich mit `timer-enable.pending`, bis `enabled/active` und der weiterhin `inactive` bleibende Service robust rückgelesen wurden. Sämtliche Fehler und vorbestehenden inkonsistenten Zustände laufen durch denselben Disable-/Stop-/Quarantäne-Kompensationspfad. Ist dessen Dormant-State nicht verifizierbar, bleibt die Installation hart quarantänisiert und ohne Arm-Marker.
+
 Vor der Probe-Installation akzeptiert der argumentlose Quarantäne-Verifier für Timer und Service den vollständig nicht installierten Zustand `not-found/inactive/dead`. Nach einer Produktinstallation akzeptiert er nur den Timer als `loaded/disabled/inactive/dead` und den vertragsgemäß statischen Service als `loaded/static/inactive/dead`, jeweils aus `/etc/systemd/system`, nicht transient. Dadurch muss der Root-Owner keine Produktiv-Unit nur zur Probeprüfung installieren. Command-Fehler, fehlende oder doppelte Properties, unbekannte Ausgaben sowie enabled/active/activating/failed bleiben BLOCK.
 
 Die Rotation autorisiert weder Merge, Produktionsinstallation, Baseline, Arm, Timerstart, Partner-Versand noch Discord-Cutover.

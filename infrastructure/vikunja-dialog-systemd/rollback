@@ -58,7 +58,7 @@ try:
         "source-sha","source-tree","activation.json","activation.pending",
         "activation-smoke-receipt.json","activation-smoke.pending",
         "activation-smoke-result.pending","arm-receipt.json",
-        "timer-enable-receipt.json","armed","ceremony-id",
+        "timer-enable-receipt.json","timer-enable.pending","armed","ceremony-id",
     ):
         try: os.unlink(name,dir_fd=directory)
         except FileNotFoundError: pass
