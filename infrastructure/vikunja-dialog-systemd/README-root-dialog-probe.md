@@ -58,6 +58,10 @@ Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root
     "verify-quarantine": "<sha256>",
     "verify-installation": "<sha256>",
     "activate": "<sha256>",
+    "register-activation-generation": "<sha256>",
+    "activation-smoke": "<sha256>",
+    "arm": "<sha256>",
+    "enable-timer": "<sha256>",
     "rollback": "<sha256>",
     "migrate-state": "<sha256>",
     "rollback-state": "<sha256>",
@@ -80,10 +84,10 @@ Die Sudoers-Datei wird als `/etc/sudoers.d/coop-vikunja-dialog-probe`, root:root
 
 ## Evidence
 
-Das Gate liest nur vier kanonische newline-terminierte Felder (`commit`, `tree`, `root_manifest`, `release_manifest`) von stdin, attestiert Caller, Policy und die exakte dynamische Artefaktmenge aus `private-bundle.json`, einschließlich Eigentümer, Elternverzeichnissen, Modi und SHA-256. Es kopiert ausschließlich diese bereits attestierten Bytes in ein root-privates temporäres Bundle, validiert dort nochmals exaktes Inventar/Symlinkfreiheit/Hashes und führt den argumentlosen Quarantäne-Verifier gegen den realen Preinstall-Hostzustand aus. Es gibt keinen Repository-Checkout. Commit, Tree und beide Manifest-IDs werden als separate, policygebundene erwartete Werte an den hermetischen Lifecycle übergeben; zusätzlich wird die Release-Manifest-Blob-ID aus den attestierten Bytes berechnet. Das Gate führt `10/10` Parser-Negativmatrix sowie Swap-/Missing-/Manipulation-Regressionen und den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle einschließlich installierter Dokumentation aus. Fehlende, zusätzliche, symlinkende oder manipulierte Doku-/Runtime-Artefakte blockieren vor der Installation. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf, normalisiert den Marker beim Migrations-Preflight idempotent auf `0600` und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
+Das Gate liest nur vier kanonische newline-terminierte Felder (`commit`, `tree`, `root_manifest`, `release_manifest`) von stdin, attestiert Caller, Policy und die exakte dynamische Artefaktmenge aus `private-bundle.json`, einschließlich Eigentümer, Elternverzeichnissen, Modi und SHA-256. Es kopiert ausschließlich diese bereits attestierten Bytes in ein root-privates temporäres Bundle, validiert dort nochmals exaktes Inventar/Symlinkfreiheit/Hashes und führt den argumentlosen Quarantäne-Verifier gegen den realen Preinstall-Hostzustand aus. Es gibt keinen Repository-Checkout. Commit, Tree und beide Manifest-IDs werden als separate, policygebundene erwartete Werte an den hermetischen Lifecycle übergeben; zusätzlich wird die Release-Manifest-Blob-ID aus den attestierten Bytes berechnet. Das Gate führt `24/24` Parser-Negativmatrix sowie Swap-/Missing-/Manipulation-Regressionen und den Exact-SHA-Installations-/Migrations-/Rollback-/Dormant-Lifecycle einschließlich installierter Dokumentation aus. Fehlende, zusätzliche, symlinkende oder manipulierte Doku-/Runtime-Artefakte blockieren vor der Installation. Der positive Lifecycle ruft `verify-quarantine` vor und nach Migration/Rollback auf, normalisiert den Marker beim Migrations-Preflight idempotent auf `0600` und erzeugt niemals einen Armed-Marker. Erwartete Evidence enthält:
 
 ```json
-{"dormant":true,"install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"10/10","preinstall_quarantine":"PASS","rollback":"PASS"}
+{"dormant":true,"install":"PASS","lifecycle":"PASS","migration":"PASS","negative_matrix":"24/24","preinstall_quarantine":"PASS","rollback":"PASS"}
 ```
 
 Vor der Probe-Installation akzeptiert der argumentlose Quarantäne-Verifier für Timer und Service den vollständig nicht installierten Zustand `not-found/inactive/dead`. Nach einer Produktinstallation akzeptiert er nur den Timer als `loaded/disabled/inactive/dead` und den vertragsgemäß statischen Service als `loaded/static/inactive/dead`, jeweils aus `/etc/systemd/system`, nicht transient. Dadurch muss der Root-Owner keine Produktiv-Unit nur zur Probeprüfung installieren. Command-Fehler, fehlende oder doppelte Properties, unbekannte Ausgaben sowie enabled/active/activating/failed bleiben BLOCK.

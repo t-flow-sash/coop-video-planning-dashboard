@@ -755,7 +755,8 @@ def dispatch(argv: list[str]) -> str:
         )
         registered = gate.assert_registered_quarantined()
         before = sqlite_state_digest(database)
-        result = build_runtime(database).shadow()
+        runtime = build_runtime(database)
+        result = runtime.shadow()
         zero_fields = (
             "outbox",
             "send_ready",
@@ -764,11 +765,36 @@ def dispatch(argv: list[str]) -> str:
             "submitted",
             "approvals",
             "transitions",
+            "provider_mutations",
+            "calendar_writes",
+            "vikunja_writes",
+            "hermes_writes",
+            "gmail_business_writes",
         )
         if sqlite_state_digest(database) != before:
             raise ValueError("activation_smoke_database_mutated")
         if any(result.get(key) != 0 for key in zero_fields):
             raise ValueError("activation_smoke_write_attempt")
+        attempts = runtime.gate.mutation_attempts
+        measured_keys = (
+            "outbox",
+            "send_ready",
+            "send_uncertain",
+            "writes",
+            "provider_mutations",
+            "calendar_writes",
+            "vikunja_writes",
+            "hermes_writes",
+            "gmail_business_writes",
+        )
+        if any(
+            key not in result or isinstance(result[key], bool) or not isinstance(result[key], int)
+            for key in measured_keys
+        ):
+            raise ValueError("activation_smoke_counter_invalid")
+        measured = {key: result[key] for key in measured_keys}
+        if any(measured.values()) or any(attempts.values()):
+            raise ValueError("activation_smoke_transport_mutation_attempt")
         return json.dumps(
             {
                 "schema": 1,
@@ -776,15 +802,7 @@ def dispatch(argv: list[str]) -> str:
                 "command": command,
                 "ceremony_id": ceremony_id,
                 **registered,
-                "outbox": 0,
-                "send_ready": 0,
-                "send_uncertain": 0,
-                "writes": 0,
-                "provider_mutations": 0,
-                "calendar_writes": 0,
-                "vikunja_writes": 0,
-                "hermes_writes": 0,
-                "gmail_business_writes": 0,
+                **measured,
             },
             sort_keys=True,
             separators=(",", ":"),

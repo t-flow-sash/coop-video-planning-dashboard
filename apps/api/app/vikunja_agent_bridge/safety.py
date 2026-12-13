@@ -240,6 +240,63 @@ def validate_stage_approval(
     return value
 
 
+def validate_timer_enable_receipt(
+    raw: bytes,
+    activation: dict[str, Any],
+    activation_sha: str,
+    arm_raw: bytes,
+) -> dict[str, Any]:
+    """Validate the separate, immutable timer authorization."""
+    try:
+        value = json.loads(raw)
+        arm = json.loads(arm_raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("timer_receipt_invalid") from error
+    keys = {
+        "schema",
+        "stage",
+        "source_sha",
+        "source_tree",
+        "generation",
+        "ceremony_id",
+        "activation_sha256",
+        "arm_receipt_sha256",
+        "approval",
+        "persistent",
+        "catch_up",
+    }
+    approval = value.get("approval") if isinstance(value, dict) else None
+    arm_approval = arm.get("approval") if isinstance(arm, dict) else None
+    canonical = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if (
+        not isinstance(value, dict)
+        or set(value) != keys
+        or raw != canonical
+        or value.get("schema") != 1
+        or value.get("stage") != "enable-timer"
+        or value.get("source_sha") != activation["source_sha"]
+        or value.get("source_tree") != activation["source_tree"]
+        or value.get("generation") != activation["generation"]
+        or value.get("ceremony_id") != activation["ceremony_id"]
+        or value.get("activation_sha256") != activation_sha
+        or value.get("arm_receipt_sha256") != _sha256(arm_raw)
+        or value.get("persistent") is not False
+        or value.get("catch_up") is not False
+        or not isinstance(approval, dict)
+        or set(approval) != APPROVAL_KEYS
+        or approval.get("schema") != 1
+        or approval.get("stage") != "enable-timer"
+        or approval.get("platform") != "discord"
+        or not re.fullmatch(r"[1-9][0-9]{5,119}", str(approval.get("message_id", "")))
+        or not isinstance(approval.get("text"), str)
+        or _sha256(str(approval.get("text", "")).encode()) != approval.get("text_sha256")
+        or not isinstance(arm_approval, dict)
+        or int(str(approval["message_id"])) <= int(str(arm_approval.get("message_id", "0")))
+    ):
+        raise ValueError("timer_receipt_invalid")
+    return value
+
+
 def receipt_bundle_digest(
     directory: Path,
     *,
@@ -666,7 +723,9 @@ class RuntimeGate:
         )
         self.smoke_receipt_path = self.activation_path.parent / "activation-smoke-receipt.json"
         self.arm_receipt_path = self.activation_path.parent / "arm-receipt.json"
+        self.timer_receipt_path = self.activation_path.parent / "timer-enable-receipt.json"
         self.armed_marker_path = self.activation_path.parent / "armed"
+        self.mutation_attempts: dict[str, int] = {}
 
     def _registered_activation(self) -> tuple[dict[str, Any], str]:
         raw = _secure_bytes(
@@ -768,6 +827,12 @@ class RuntimeGate:
                 expected_gid=self.activation_owner_gid,
                 expected_mode=self.evidence_mode,
             )
+            timer_raw = _secure_bytes(
+                self.timer_receipt_path,
+                expected_uid=self.activation_owner_uid,
+                expected_gid=self.activation_owner_gid,
+                expected_mode=self.evidence_mode,
+            )
             try:
                 smoke = json.loads(smoke_raw)
                 arm = json.loads(arm_raw)
@@ -811,9 +876,11 @@ class RuntimeGate:
                 or smoke.get("generation") != value["generation"]
             ):
                 raise ValueError("arm_receipt_invalid")
+            validate_timer_enable_receipt(timer_raw, value, activation_sha, arm_raw)
         return value, activation_sha
 
     def assert_writable(self, action: str) -> None:
+        self.mutation_attempts[action] = self.mutation_attempts.get(action, 0) + 1
         activation, activation_sha = self._activation()
         generation = int(activation["generation"])
         send = action == "gmail_send"

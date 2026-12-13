@@ -5,6 +5,7 @@ After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/coop-vikunja-dialog/armed
 ConditionPathExists=!/etc/coop-vikunja-dialog/restore-quarantine
+RefuseManualStart=yes
 
 [Service]
 Type=oneshot
@@ -21,6 +22,10 @@ LoadCredential=runtime.env:/etc/coop-vikunja-dialog/runtime.env
 LoadCredential=bindings.json:/etc/coop-vikunja-dialog/bindings.json
 LoadCredential=gmail-authorized-user.json:/etc/coop-vikunja-dialog/gmail-authorized-user.json
 LoadCredential=activation.json:/etc/coop-vikunja-dialog/activation.json
+LoadCredential=activation-smoke-receipt.json:/etc/coop-vikunja-dialog/activation-smoke-receipt.json
+LoadCredential=arm-receipt.json:/etc/coop-vikunja-dialog/arm-receipt.json
+LoadCredential=timer-enable-receipt.json:/etc/coop-vikunja-dialog/timer-enable-receipt.json
+LoadCredential=armed:/etc/coop-vikunja-dialog/armed
 LoadCredential=migration-receipt.json:/etc/coop-vikunja-dialog/migration-receipt.json
 LoadCredential=baseline-receipt.json:/etc/coop-vikunja-dialog/baseline-receipt.json
 LoadCredential=shadow-a.json:/etc/coop-vikunja-dialog/shadow-a.json

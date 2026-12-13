@@ -16,6 +16,7 @@ import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); receipt=json.loads((base/"timer-enable-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); arm=(base/"arm-receipt.json").read_bytes()
 if supplied!=(json.dumps(receipt.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
 PY
+  "$systemctl_bin" enable --now coop-vikunja-dialog.timer
   test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
   test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
   test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
@@ -37,7 +38,9 @@ def secure(path,maximum=1048576):
  try:
   st=os.fstat(fd)
   if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_gid!=0 or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600 or not 1<=st.st_size<=maximum: raise SystemExit("evidence metadata invalid")
-  return os.read(fd,maximum+1)
+  data=os.read(fd,maximum+1); after=os.fstat(fd)
+  if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns): raise SystemExit("evidence changed during read")
+  return data
  finally: os.close(fd)
 def approval(path):
  raw=secure(path,4096); value=json.loads(raw); keys={"schema","stage","platform","message_id","text","text_sha256"}
@@ -66,14 +69,14 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT HUP INT TERM
-"$systemctl_bin" enable --now coop-vikunja-dialog.timer
-test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
-test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
-test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
 mv -T -- "$tmp_receipt" "$base/timer-enable-receipt.json"
 /usr/bin/python3 -I -B - "$base" <<'PY'
 import os,pathlib,sys
 fd=os.open(pathlib.Path(sys.argv[1]),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
 PY
+"$systemctl_bin" enable --now coop-vikunja-dialog.timer
+test "$($systemctl_bin is-enabled coop-vikunja-dialog.timer)" = enabled
+test "$($systemctl_bin is-active coop-vikunja-dialog.timer)" = active
+test "$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null || true)" = inactive
 trap - EXIT HUP INT TERM
 echo "timer enabled and active; no catch-up; service remains inactive"

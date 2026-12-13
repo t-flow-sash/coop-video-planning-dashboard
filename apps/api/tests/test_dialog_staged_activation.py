@@ -6,8 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from app.vikunja_agent_bridge.safety import parse_activation, validate_stage_approval
+from app.vikunja_agent_bridge.safety import (
+    parse_activation,
+    validate_stage_approval,
+    validate_timer_enable_receipt,
+)
 from app.vikunja_agent_bridge.service import dispatch, migrate
+
+pytestmark = pytest.mark.no_db
 
 
 def _approval(stage: str = "register-activation-generation") -> dict[str, object]:
@@ -138,6 +144,8 @@ def test_activation_smoke_executes_one_zero_write_periodic_path(
             return {"generation": 7, "source_tree": "b" * 40, "activation_sha256": "c" * 64}
 
     class Runtime:
+        gate = type("MutationAttestor", (), {"mutation_attempts": {}})()
+
         def shadow(self) -> dict[str, int]:
             calls.append("shadow")
             return {
@@ -155,6 +163,11 @@ def test_activation_smoke_executes_one_zero_write_periodic_path(
                     "submitted",
                     "writes",
                     "outbox",
+                    "provider_mutations",
+                    "calendar_writes",
+                    "vikunja_writes",
+                    "hermes_writes",
+                    "gmail_business_writes",
                 )
             }
 
@@ -197,6 +210,8 @@ def test_activation_smoke_rejects_any_write_attempt(tmp_path: Path, monkeypatch)
             return {"generation": 7}
 
     class Runtime:
+        gate = type("MutationAttestor", (), {"mutation_attempts": {}})()
+
         def shadow(self) -> dict[str, int]:
             return {"outbox": 1}
 
@@ -204,3 +219,40 @@ def test_activation_smoke_rejects_any_write_attempt(tmp_path: Path, monkeypatch)
     monkeypatch.setattr("app.vikunja_agent_bridge.cli.build_runtime", lambda _database: Runtime())
     with pytest.raises(ValueError, match="activation_smoke_write_attempt"):
         dispatch(["activation-smoke"])
+
+
+def test_timer_receipt_is_a_separate_runtime_authorization() -> None:
+    activation = _registration()
+    activation_raw = (json.dumps(activation, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    activation_sha = hashlib.sha256(activation_raw).hexdigest()
+    arm_approval = _approval("arm")
+    arm_approval["message_id"] = "1312345678901234568"
+    arm_approval["text_sha256"] = hashlib.sha256(str(arm_approval["text"]).encode()).hexdigest()
+    arm = {"approval": arm_approval}
+    arm_raw = (json.dumps(arm, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    timer_approval = _approval("enable-timer")
+    timer_approval["message_id"] = "1312345678901234569"
+    timer_approval["text_sha256"] = hashlib.sha256(str(timer_approval["text"]).encode()).hexdigest()
+    receipt = {
+        "schema": 1,
+        "stage": "enable-timer",
+        "source_sha": activation["source_sha"],
+        "source_tree": activation["source_tree"],
+        "generation": activation["generation"],
+        "ceremony_id": activation["ceremony_id"],
+        "activation_sha256": activation_sha,
+        "arm_receipt_sha256": hashlib.sha256(arm_raw).hexdigest(),
+        "approval": timer_approval,
+        "persistent": False,
+        "catch_up": False,
+    }
+    raw = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    assert validate_timer_enable_receipt(raw, activation, activation_sha, arm_raw) == receipt
+    receipt["catch_up"] = True
+    with pytest.raises(ValueError, match="timer_receipt_invalid"):
+        validate_timer_enable_receipt(
+            (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode(),
+            activation,
+            activation_sha,
+            arm_raw,
+        )

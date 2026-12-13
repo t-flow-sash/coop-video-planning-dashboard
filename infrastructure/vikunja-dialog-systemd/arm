@@ -10,11 +10,21 @@ if [ -f "$base/arm-receipt.json" ]; then
   test ! -L "$base/arm-receipt.json" && test ! -L "$approval_file"
   test "$(stat -c '%u:%g:%a:%h' "$base/arm-receipt.json")" = "0:0:600:1"
   test "$(stat -c '%u:%g:%a:%h' "$approval_file")" = "0:0:600:1"
-  test ! -e "$base/restore-quarantine" && test -f "$base/armed"
   /usr/bin/python3 -I -B - "$base" "$approval_file" <<'PY'
 import hashlib,json,pathlib,sys
 base=pathlib.Path(sys.argv[1]); supplied=pathlib.Path(sys.argv[2]).read_bytes(); arm=json.loads((base/"arm-receipt.json").read_bytes()); activation=(base/"activation.json").read_bytes(); smoke=(base/"activation-smoke-receipt.json").read_bytes()
 if supplied!=(json.dumps(arm.get("approval"),sort_keys=True,separators=(",",":"))+"\n").encode() or arm.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke).hexdigest(): raise SystemExit("arm replay mismatch")
+PY
+  if [ ! -e "$base/armed" ]; then
+    (umask 077; printf 'armed\n' > "$base/armed")
+  fi
+  test ! -L "$base/armed"
+  test "$(stat -c '%u:%g:%a:%h' "$base/armed")" = "0:0:600:1"
+  test "$(cat "$base/armed")" = armed
+  rm -f -- "$base/restore-quarantine"
+  /usr/bin/python3 -I -B - "$base" <<'PY'
+import os,sys
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
 PY
   echo "generation already armed with identical approval; timer unchanged"
   exit 0

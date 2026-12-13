@@ -28,7 +28,7 @@ if [ -f "$tree_file" ]; then
 fi
 export DIALOG_STATE_DB="${DIALOG_STATE_DB:-$prefix/var/lib/coop-vikunja-dialog/bridge.db}"
 evidence_base="${CREDENTIALS_DIRECTORY:-$base}"
-export DIALOG_ACTIVATION_PATH="$evidence_base/activation.json"
+export DIALOG_ACTIVATION_PATH="${DIALOG_ACTIVATION_PATH:-$evidence_base/activation.json}"
 export DIALOG_RECEIPT_DIR="$evidence_base"
 export DIALOG_QUARANTINE_PATH="$base/restore-quarantine"
 lock="$prefix/var/lib/coop-vikunja-dialog/worker.lock"

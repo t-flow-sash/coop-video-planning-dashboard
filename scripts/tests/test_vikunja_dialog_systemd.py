@@ -37,7 +37,51 @@ def test_staged_activation_helpers_do_not_couple_arm_and_timer() -> None:
     assert "enable --now coop-vikunja-dialog.timer" in enable
     assert "coop-vikunja-dialog.service" in enable
     assert "Persistent=false" in timer
+    assert "OnActiveSec=2min" in timer
+    assert "OnBootSec=" not in timer
     assert '"catch_up":False' in enable
+
+
+def test_service_loads_every_staged_runtime_credential() -> None:
+    unit = (BASE / "coop-vikunja-dialog.service").read_text()
+    for name in (
+        "activation.json",
+        "activation-smoke-receipt.json",
+        "arm-receipt.json",
+        "timer-enable-receipt.json",
+        "armed",
+    ):
+        assert f"LoadCredential={name}:" in unit
+
+
+def test_install_and_rollback_require_exact_sha_tree_pair() -> None:
+    install = (BASE / "install-bundle").read_text()
+    rollback = (BASE / "rollback").read_text()
+    assert "usage: install-bundle <root> <sha> <tree>" in install
+    assert "usage: rollback <root> <sha> <tree>" in rollback
+    assert '"$root/etc/coop-vikunja-dialog/source-tree"' in rollback
+    assert "reinstall required" in rollback
+
+
+def test_registration_publishes_only_after_database_acceptance() -> None:
+    script = (BASE / "register-activation-generation").read_text()
+    assert 'DIALOG_ACTIVATION_PATH="$base/activation.pending"' in script
+    assert script.index('run" register-activation') < script.index(
+        'mv -T -- "$base/activation.pending" "$base/activation.json"'
+    )
+    assert 'rm -f "$base/activation.pending"' in script
+    assert 'rm -f "$base/activation.json"' not in script
+
+
+def test_smoke_and_arm_are_crash_recoverable() -> None:
+    smoke = (BASE / "activation-smoke").read_text()
+    arm = (BASE / "arm").read_text()
+    assert "activation-smoke.pending" in smoke
+    assert smoke.index("activation-smoke.pending") < smoke.index(
+        'run" activation-smoke'
+    )
+    assert 'if [ ! -e "$base/armed" ]' in arm
+    assert 'rm -f -- "$base/restore-quarantine"' in arm
 
 
 def _tree_mode_hash_snapshot(root: Path) -> tuple[tuple[str, str, int], ...]:
@@ -105,7 +149,7 @@ def test_install_bundle_faults_restore_existing_tree_and_remove_new_paths(
         directory.chmod(0o555)
     before = _tree_mode_hash_snapshot(root)
     result = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha],
+        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
         cwd=ROOT,
         check=False,
         text=True,
@@ -140,7 +184,7 @@ def test_install_bundle_internal_interruptions_restore_immutable_target_without_
     before = _tree_mode_hash_snapshot(root)
     bundle = _build_private_root_probe_bundle(tmp_path / f"bundle-{fault}")
     result = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha],
+        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
         check=False,
         text=True,
         capture_output=True,
@@ -170,7 +214,7 @@ def test_install_bundle_atomically_replaces_existing_immutable_release(
     bundle = _build_private_root_probe_bundle(tmp_path / "bundle-immutable-reinstall")
     bundle_before = _private_bundle_snapshot(bundle)
     completed = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha],
+        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
         check=False,
         text=True,
         capture_output=True,
@@ -220,7 +264,7 @@ def test_install_bundle_rejects_symlink_and_type_collisions_without_writes(
                 target.write_text("collision\n")
     before = _tree_mode_hash_snapshot(root)
     result = subprocess.run(
-        [str(bundle / "install-bundle"), str(root), sha],
+        [str(bundle / "install-bundle"), str(root), sha, "b" * 40],
         check=False,
         text=True,
         capture_output=True,
@@ -381,11 +425,18 @@ def test_installed_run_migration_uses_attested_release_root(tmp_path: Path) -> N
         text=True,
         capture_output=True,
     ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
     bundle = _build_private_root_probe_bundle(tmp_path / "runtime-bundle")
     script = bundle / "install-bundle"
     assert script.exists()
     completed = __import__("subprocess").run(
-        [str(script), str(root), sha], check=True, text=True, capture_output=True
+        [str(script), str(root), sha, tree], check=True, text=True, capture_output=True
     )
     assert "installed dormant" in completed.stdout
     with __import__("sqlite3").connect(database) as connection:

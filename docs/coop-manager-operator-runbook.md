@@ -59,7 +59,7 @@ Der Installer benötigt den freigegebenen Commit und erzeugt weder Arm-Marker no
 Der read-only Preinstall-Check akzeptiert nur ein kohärentes Paar: entweder Timer und Service beide `not-found/inactive/dead`, oder Timer `loaded/disabled/inactive/dead` plus Service `loaded/static/inactive/dead`, jeweils nicht transient und exakt aus `/etc/systemd/system`. Jede gemischte Installation, Aktivierung, falsche Fragmentquelle oder instabile zweite Messung blockiert. Nur der Produktinstaller darf vom vollständig abwesenden in den vollständig installierten dormant Zustand wechseln. Derselbe Check läuft in Postinstall, Migration, Rollback und Activation-Preflight fail-closed erneut; sein Ergebnis ist Bestandteil der persistenten Root-Evidence.
 
 ```bash
-sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA>
+sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA> <EXACT_TREE>
 sudo /usr/local/libexec/coop-vikunja-dialog/verify-quarantine
 systemctl is-enabled coop-vikunja-dialog.timer  # erwartet: disabled
 systemctl is-active coop-vikunja-dialog.timer   # erwartet: inactive

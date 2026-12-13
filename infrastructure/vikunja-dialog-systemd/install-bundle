@@ -7,14 +7,12 @@ hermetic_python() {
 }
 root=${1:-}
 sha=${2:-}
-tree=${3:-${DIALOG_EXPECTED_TREE:-}}
-if [ -z "$root" ] || [ -z "$sha" ]; then echo "usage: install-bundle <root> <sha>" >&2; exit 2; fi
+tree=${3:-}
+if [ -z "$root" ] || [ -z "$sha" ] || [ -z "$tree" ]; then echo "usage: install-bundle <root> <sha> <tree>" >&2; exit 2; fi
 case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
 test ${#sha} -eq 40
-if [ -n "$tree" ]; then
-  case "$tree" in (*[!0-9a-f]*) echo tree_invalid >&2; exit 2;; esac
-  test ${#tree} -eq 40
-fi
+case "$tree" in (*[!0-9a-f]*) echo tree_invalid >&2; exit 2;; esac
+test ${#tree} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 hermetic_python "$src/verify-private-bundle" "$src" >/dev/null
 release_parent="$root/opt/coop-vikunja-dialog/releases"
@@ -136,6 +134,7 @@ if [ -n "$tree" ]; then
 fi
 rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
   "$root/etc/coop-vikunja-dialog/activation-smoke-receipt.json" \
+  "$root/etc/coop-vikunja-dialog/activation-smoke.pending" \
   "$root/etc/coop-vikunja-dialog/arm-receipt.json" \
   "$root/etc/coop-vikunja-dialog/timer-enable-receipt.json" \
   "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
