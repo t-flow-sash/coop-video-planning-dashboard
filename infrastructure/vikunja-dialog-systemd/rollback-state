@@ -6,7 +6,6 @@ root=${DIALOG_INSTALL_ROOT:-${1:-}}
 lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
 if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$root" "$0" "$@"; fi
 "$lock" assert "$root"
-receipt="$root/etc/coop-vikunja-dialog/migration-receipt.json"
 evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 if [ -z "$root" ]; then
