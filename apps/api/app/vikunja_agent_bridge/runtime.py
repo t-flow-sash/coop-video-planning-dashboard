@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
@@ -49,29 +49,16 @@ class RuntimeComment:
 
 
 class _ShadowGuard:
-    """Reject and count every mutating transport call during shadow."""
+    """Expose only explicitly classified read capabilities during shadow."""
 
-    _MUTATIONS: ClassVar[set[str]] = {
-        "comment",
-        "create_video",
-        "insert_event",
-        "move_bucket",
-        "post_comment",
-        "relate",
-        "send_reply",
-        "submit",
-        "update_due",
-        "update_event",
-        "write_comment",
-    }
-
-    def __init__(self, target: object) -> None:
+    def __init__(self, target: object, *, allowed_reads: set[str]) -> None:
         self.target = target
+        self.allowed_reads = frozenset(allowed_reads)
         self.attempted: list[str] = []
 
-    def __getattr__(self, name: str) -> object:
+    def __getattr__(self, name: str) -> Any:
         value = getattr(self.target, name)
-        if name not in self._MUTATIONS or not callable(value):
+        if not callable(value) or name in self.allowed_reads:
             return value
 
         def blocked(*args: object, **kwargs: object) -> None:
@@ -426,20 +413,42 @@ class DialogRuntime:
 
     def shadow(self) -> dict[str, int]:
         guards = {
-            "vikunja": _ShadowGuard(self.vikunja),
-            "hermes": _ShadowGuard(self.hermes),
-            "gmail": _ShadowGuard(self.gmail) if self.gmail is not None else None,
-            "tasks": _ShadowGuard(self.tasks) if self.tasks is not None else None,
+            "vikunja": _ShadowGuard(
+                self.vikunja,
+                allowed_reads={
+                    "assert_actor_pins",
+                    "is_muted",
+                    "latest_inbound",
+                    "list_project_comments",
+                    "task_bucket",
+                    "task_inventory",
+                },
+            ),
+            "hermes": _ShadowGuard(self.hermes, allowed_reads={"capabilities"}),
+            "gmail": (
+                _ShadowGuard(self.gmail, allowed_reads={"reply_context"})
+                if self.gmail is not None
+                else None
+            ),
+            "tasks": (
+                _ShadowGuard(self.tasks, allowed_reads={"read"}) if self.tasks is not None else None
+            ),
+            "calendar": (
+                _ShadowGuard(self.calendar, allowed_reads=set())
+                if self.calendar is not None
+                else None
+            ),
         }
-        original = (self.vikunja, self.hermes, self.gmail, self.tasks)
+        original = (self.vikunja, self.hermes, self.gmail, self.tasks, self.calendar)
         self.vikunja = guards["vikunja"]
         self.hermes = guards["hermes"]
         self.gmail = guards["gmail"]
         self.tasks = guards["tasks"]
+        self.calendar = cast(Any, guards["calendar"])
         try:
             return self._shadow_guarded(guards)
         finally:
-            self.vikunja, self.hermes, self.gmail, self.tasks = original
+            self.vikunja, self.hermes, self.gmail, self.tasks, self.calendar = original
 
     def _shadow_guarded(self, guards: dict[str, _ShadowGuard | None]) -> dict[str, int]:
         features = self.hermes.capabilities().get("features")
@@ -490,9 +499,12 @@ class DialogRuntime:
         after = self._shadow_state()
         if after != before:
             raise RuntimeError("shadow_state_mutated")
+
+        def attempted(name: str) -> int:
+            guard = guards[name]
+            return len(guard.attempted) if guard is not None else 0
+
         return {
-            # Receipt fields are mutation deltas, never live inventory cardinalities.
-            # The latter are bound by mapping/watermark/state digests in service.py.
             "comments": 0,
             "inbounds": 0,
             "bindings": 0,
@@ -503,8 +515,13 @@ class DialogRuntime:
             "approvals": 0,
             "outbox": 0,
             "send_uncertain": 0,
-            "submitted": len(guards["hermes"].attempted) if guards["hermes"] else 0,
+            "submitted": attempted("hermes"),
             "writes": sum(len(guard.attempted) for guard in guards.values() if guard),
+            "provider_mutations": sum(len(guard.attempted) for guard in guards.values() if guard),
+            "calendar_writes": attempted("calendar"),
+            "vikunja_writes": attempted("vikunja") + attempted("tasks"),
+            "hermes_writes": attempted("hermes"),
+            "gmail_business_writes": attempted("gmail"),
         }
 
     @staticmethod

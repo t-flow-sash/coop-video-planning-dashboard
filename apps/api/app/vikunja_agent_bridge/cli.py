@@ -285,7 +285,7 @@ class LiveHermes(HermesProfileClient):
 def build_runtime(database: Path) -> DialogRuntime:
     from app.vikunja_agent_bridge.calendar_transport import CalendarWriter, GoogleCalendarClient
     from app.vikunja_agent_bridge.gmail_transport import HttpGmailTransport
-    from app.vikunja_agent_bridge.safety import RuntimeGate
+    from app.vikunja_agent_bridge.safety import RuntimeGate, gmail_credential_snapshot
     from app.vikunja_agent_bridge.service import actor_pins, actor_preflight
     from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 
@@ -309,7 +309,12 @@ def build_runtime(database: Path) -> DialogRuntime:
         os.environ.get("VIKUNJA_URL", "http://127.0.0.1:3456"), os.environ["VIKUNJA_TOKEN"]
     )
     gateway.client = vikunja
-    gmail = HttpGmailTransport()
+    environment = dict(os.environ)
+    gmail_snapshot = gmail_credential_snapshot(environment)
+    gmail = HttpGmailTransport(
+        credential_snapshot=gmail_snapshot,
+        expected_credential_digest=gmail_snapshot.digest,
+    )
     calendar_client = GoogleCalendarClient(gmail)
     calendar_id = os.environ.get("GOOGLE_CALENDAR_ID", "")
     bindings_path = os.environ.get("DIALOG_BINDINGS_PATH", "")
@@ -337,6 +342,7 @@ def build_runtime(database: Path) -> DialogRuntime:
             activation_owner_gid=os.getegid(),
             receipt_directory=os.environ.get("DIALOG_RECEIPT_DIR"),
             evidence_mode=int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8),
+            gmail_snapshot=gmail_snapshot,
         ),
     )
     runtime.bindings.import_json(bindings_path)

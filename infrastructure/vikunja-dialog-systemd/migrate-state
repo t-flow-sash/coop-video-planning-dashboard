@@ -4,19 +4,30 @@ unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 case "$root" in (/) root=;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || { echo "install prefix and lifecycle root disagree" >&2; exit 1; }
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+prefix=$root
+if [ -n "${DIALOG_PRODUCTION_PREFIX_ADAPTER:-}" ]; then
+  test -z "$prefix" && test "$lock_root" = / || exit 1
+  root=$DIALOG_PRODUCTION_PREFIX_ADAPTER
+fi
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
 state="$root/var/lib/coop-vikunja-dialog/bridge.db"
 backup_dir="$root/var/lib/coop-vikunja-dialog/migration-backups"
 etc="$root/etc/coop-vikunja-dialog"
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+DIALOG_INSTALL_ROOT="$prefix" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
+DIALOG_INSTALL_ROOT="$prefix" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 install -d -m 0700 "$backup_dir"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-sha=$(tr -d '[:space:]' < "$etc/source-sha")
+sha=$("$evidence" verify-text "$etc" source-sha sha)
 ceremony=${DIALOG_CEREMONY_ID:-ceremony-$(/usr/bin/python3 -I -B -c 'import secrets; print(secrets.token_hex(24))')}
 case "$ceremony" in (*[!A-Za-z0-9_.:-]*|'') exit 2;; esac
 test ${#ceremony} -ge 16 && test ${#ceremony} -le 120
-printf '%s\n' "$ceremony" > "$etc/ceremony-id"
-chmod 0600 "$etc/ceremony-id"
+printf '%s\n' "$ceremony" | "$evidence" replace-stdin "$etc" ceremony-id
 backup=
 before_version=0
 backup_digest=
@@ -39,25 +50,23 @@ PY
 )
   backup_digest=$(sha256sum "$backup_dir/$backup" | cut -d' ' -f1)
 fi
-result=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$state" \
+result=$(DIALOG_INSTALL_ROOT="$prefix" DIALOG_STATE_DB="$state" \
   "$root/usr/local/libexec/coop-vikunja-dialog/run" migrate)
-/usr/bin/python3 -I -B - "$etc/migration-receipt.json" "$sha" "$before_version" "$backup" "$backup_digest" "$result" <<'PY'
-import json, pathlib, sys
-result = json.loads(sys.argv[6])
+/usr/bin/python3 -I -B - "$sha" "$before_version" "$backup" "$backup_digest" "$result" <<'PY' | "$evidence" replace-stdin "$etc" migration-receipt.json
+import json, sys
+result = json.loads(sys.argv[5])
 if result.get("outcome") != "ok" or result.get("command") != "migrate" or not result.get("ceremony_id"):
     raise SystemExit("migration result invalid")
 receipt = {
     "schema": 1,
-    "source_sha": sys.argv[2],
-    "from_version": int(sys.argv[3]),
+    "source_sha": sys.argv[1],
+    "from_version": int(sys.argv[2]),
     "to_version": 9,
     "ceremony_id": result["ceremony_id"],
-    "backup": sys.argv[4] or None,
-    "backup_sha256": sys.argv[5] or None,
+    "backup": sys.argv[3] or None,
+    "backup_sha256": sys.argv[4] or None,
     "outcome": "ok",
 }
-path = pathlib.Path(sys.argv[1])
-path.write_text(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
 PY
-chmod 0600 "$etc/migration-receipt.json"
 printf '%s\n' "$result"

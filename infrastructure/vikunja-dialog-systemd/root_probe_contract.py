@@ -32,7 +32,29 @@ CORE: dict[str, tuple[str, int]] = {
         "infrastructure/vikunja-dialog-systemd/release-tree",
         0o555,
     ),
+    "secure_snapshot.py": (
+        "infrastructure/vikunja-dialog-systemd/secure_snapshot.py",
+        0o444,
+    ),
     "activate": ("infrastructure/vikunja-dialog-systemd/activate", 0o555),
+    "register-activation-generation": (
+        "infrastructure/vikunja-dialog-systemd/register-activation-generation",
+        0o555,
+    ),
+    "activation-smoke": (
+        "infrastructure/vikunja-dialog-systemd/activation-smoke",
+        0o555,
+    ),
+    "arm": ("infrastructure/vikunja-dialog-systemd/arm", 0o555),
+    "enable-timer": ("infrastructure/vikunja-dialog-systemd/enable-timer", 0o555),
+    "evidence-file": (
+        "infrastructure/vikunja-dialog-systemd/evidence-file",
+        0o555,
+    ),
+    "lifecycle-lock": (
+        "infrastructure/vikunja-dialog-systemd/lifecycle-lock",
+        0o555,
+    ),
     "rollback": ("infrastructure/vikunja-dialog-systemd/rollback", 0o555),
     "migrate-state": ("infrastructure/vikunja-dialog-systemd/migrate-state", 0o555),
     "rollback-state": ("infrastructure/vikunja-dialog-systemd/rollback-state", 0o555),
@@ -54,6 +76,10 @@ CORE: dict[str, tuple[str, int]] = {
     ),
     "expected-release.sha256": (
         "infrastructure/vikunja-dialog-systemd/expected-release.sha256",
+        0o444,
+    ),
+    "helper-capabilities.json": (
+        "infrastructure/vikunja-dialog-systemd/helper-capabilities.json",
         0o444,
     ),
     "README.md": ("infrastructure/vikunja-dialog-systemd/README.md", 0o444),

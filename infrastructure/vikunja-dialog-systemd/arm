@@ -1,0 +1,96 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+case "$root" in (/) root=;; (/*|'') :;; (*) exit 2;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+approval_file=${2:-}
+base="$root/etc/coop-vikunja-dialog"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
+"$evidence" absent "$base" rollback-tombstone
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|arm-after-receipt|arm-after-marker) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
+test -n "$approval_file"
+if ! "$evidence" absent "$base" arm-receipt.json 2>/dev/null; then
+  arm_json=$("$evidence" verify-json "$base" arm-receipt.json arm-receipt)
+  activation_json=$("$evidence" verify-json "$base" activation.json activation)
+  smoke_json=$("$evidence" verify-json "$base" activation-smoke-receipt.json smoke-receipt)
+  approval_dir=$(dirname -- "$approval_file")
+  approval_name=$(basename -- "$approval_file")
+  supplied_json=$("$evidence" verify-json "$approval_dir" "$approval_name" approval-arm)
+  /usr/bin/python3 -I -B - "$arm_json" "$activation_json" "$smoke_json" "$supplied_json" <<'PY'
+import hashlib,json,sys
+arm=json.loads(sys.argv[1]); activation=(sys.argv[2]+"\n").encode(); smoke=(sys.argv[3]+"\n").encode(); supplied=json.loads(sys.argv[4])
+if supplied!=arm.get("approval") or arm.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke).hexdigest(): raise SystemExit("arm replay mismatch")
+PY
+  if "$evidence" absent "$base" restore-quarantine 2>/dev/null; then
+    "$evidence" verify "$base" armed armed
+  else
+    "$evidence" verify "$base" restore-quarantine quarantine
+    "$evidence" ensure "$base" armed armed
+    "$evidence" remove "$base" restore-quarantine quarantine
+  fi
+  echo "generation already armed with identical approval; timer unchanged"
+  exit 0
+fi
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+"$evidence" absent "$base" activation-smoke-receipt.json 2>/dev/null && exit 1
+"$evidence" absent "$base" armed
+"$evidence" absent "$base" arm-receipt.json
+activation_json=$("$evidence" verify-json "$base" activation.json activation)
+smoke_json=$("$evidence" verify-json "$base" activation-smoke-receipt.json smoke-receipt)
+approval_dir=$(dirname -- "$approval_file")
+approval_name=$(basename -- "$approval_file")
+approval_json=$("$evidence" verify-json "$approval_dir" "$approval_name" approval-arm)
+/usr/bin/python3 -I -B - "$base" "$activation_json" "$smoke_json" "$approval_json" <<'PY'
+import hashlib,json,os,pathlib,re,sys
+base=pathlib.Path(sys.argv[1])
+def approval(raw,stage):
+    value=json.loads(raw); keys={"schema","stage","platform","message_id","text","text_sha256"}
+    if not isinstance(value,dict) or set(value)!=keys or raw!=(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n") or value.get("schema")!=1 or value.get("stage")!=stage or value.get("platform")!="discord": raise SystemExit("approval invalid")
+    text=value.get("text"); mid=value.get("message_id")
+    if not isinstance(text,str) or not 1<=len(text.encode())<=1000 or not re.fullmatch(r"[1-9][0-9]{5,119}",str(mid)) or hashlib.sha256(text.encode()).hexdigest()!=value.get("text_sha256"): raise SystemExit("approval invalid")
+    return value
+activation_raw=(sys.argv[2]+"\n").encode(); activation=json.loads(activation_raw)
+smoke_raw=(sys.argv[3]+"\n").encode(); smoke=json.loads(smoke_raw)
+approval_value=approval(sys.argv[4]+"\n","arm")
+if activation.get("schema")!=3 or activation.get("armed") is not False or activation.get("kill_switch") is not True: raise SystemExit("staged activation required")
+if int(approval_value["message_id"])<=int(activation["approval"]["message_id"]): raise SystemExit("fresh approval required")
+activation_sha=hashlib.sha256(activation_raw).hexdigest()
+if smoke.get("activation_sha256")!=activation_sha or smoke.get("generation")!=activation.get("generation") or smoke.get("source_tree")!=activation.get("source_tree") or smoke.get("supervised") is not True: raise SystemExit("smoke receipt mismatch")
+zero=("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
+if any(smoke.get(key)!=0 or isinstance(smoke.get(key),bool) for key in zero): raise SystemExit("smoke not zero-write")
+receipt={"schema":1,"stage":"arm","source_sha":activation["source_sha"],"source_tree":activation["source_tree"],"generation":activation["generation"],"ceremony_id":activation["ceremony_id"],"activation_sha256":activation_sha,"smoke_receipt_sha256":hashlib.sha256(smoke_raw).hexdigest(),"approval":approval_value}
+payload=(json.dumps(receipt,sort_keys=True,separators=(",",":"))+"\n").encode(); target=base/"arm-receipt.json"; tmp=base/f".arm-receipt.json.{os.getpid()}"
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+os.replace(tmp,target)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+failpoint arm-after-receipt
+"$evidence" ensure "$base" armed armed
+failpoint arm-after-marker
+"$evidence" verify "$base" restore-quarantine quarantine
+"$evidence" remove "$base" restore-quarantine quarantine
+echo "generation armed; quarantine removed; timer remains disabled"

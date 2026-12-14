@@ -141,6 +141,11 @@ def _shadow(**overrides: object) -> dict[str, object]:
         "submitted": 0,
         "writes": 0,
         "outbox": 0,
+        "provider_mutations": 0,
+        "calendar_writes": 0,
+        "vikunja_writes": 0,
+        "hermes_writes": 0,
+        "gmail_business_writes": 0,
     }
     value.update(overrides)
     return value
@@ -186,6 +191,11 @@ def test_shadow_receipt_rejects_missing_extra_type_and_digest_drift(mutation) ->
         "submitted",
         "writes",
         "outbox",
+        "provider_mutations",
+        "calendar_writes",
+        "vikunja_writes",
+        "hermes_writes",
+        "gmail_business_writes",
     ],
 )
 def test_shadow_receipt_requires_every_zero_invariant(field: str) -> None:

@@ -199,7 +199,9 @@ class BindingStore:
         return tuple(self.require(identifier) for identifier in identifiers)
 
     def import_json(self, path: str | Path) -> int:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        from app.vikunja_agent_bridge.safety import load_binding_inventory
+
+        payload = load_binding_inventory(Path(path))
         if not isinstance(payload, list):
             raise ValueError("binding_inventory_invalid")
         bindings: list[CaseBinding] = []

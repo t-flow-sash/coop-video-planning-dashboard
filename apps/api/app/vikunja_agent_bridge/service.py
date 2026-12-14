@@ -458,7 +458,9 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
     if len(mute) != 1:
         raise ValueError("mute_label_identity_mismatch")
     bindings_path = Path(os.environ["DIALOG_BINDINGS_PATH"])
-    inventory = json.loads(bindings_path.read_text(encoding="utf-8"))
+    from app.vikunja_agent_bridge.safety import load_binding_inventory
+
+    inventory = load_binding_inventory(bindings_path)
     if not isinstance(inventory, list) or not inventory:
         raise ValueError("binding_inventory_invalid")
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
@@ -550,7 +552,13 @@ def provider_health_attestation(database: Path, client: Any) -> dict[str, object
                 master
             ) or binding.package_master_id in all_relation_ids(video):
                 raise ValueError("package_master_video_relation_forbidden")
-    gmail = HttpGmailTransport()
+    from app.vikunja_agent_bridge.safety import gmail_credential_snapshot
+
+    credential = gmail_credential_snapshot(dict(os.environ))
+    gmail = HttpGmailTransport(
+        credential_snapshot=credential,
+        expected_credential_digest=credential.digest,
+    )
     gmail.access_token()  # refresh plus live /profile fingerprint attestation
     calendar_id = os.environ["GOOGLE_CALENDAR_ID"]
     GoogleCalendarClient(gmail).attest_calendar(calendar_id)
@@ -737,6 +745,76 @@ def dispatch(argv: list[str]) -> str:
             environment=dict(os.environ),
         )
         return json.dumps({"outcome": "ok", "command": command, "ceremony_id": ceremony_id})
+    if command == "activation-smoke":
+        from app.vikunja_agent_bridge.cli import build_runtime
+        from app.vikunja_agent_bridge.safety import RuntimeGate
+
+        gate = RuntimeGate(
+            database,
+            os.environ["DIALOG_ACTIVATION_PATH"],
+            os.environ["DIALOG_QUARANTINE_PATH"],
+            os.environ["DIALOG_SOURCE_SHA"],
+            bindings_path=os.environ["DIALOG_BINDINGS_PATH"],
+            environment=dict(os.environ),
+            activation_owner_uid=os.geteuid(),
+            activation_owner_gid=os.getegid(),
+            receipt_directory=os.environ.get("DIALOG_RECEIPT_DIR"),
+            evidence_mode=int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8),
+        )
+        registered = gate.assert_registered_quarantined()
+        before = sqlite_state_digest(database)
+        runtime = build_runtime(database)
+        result = runtime.shadow()
+        zero_fields = (
+            "outbox",
+            "send_ready",
+            "send_uncertain",
+            "writes",
+            "submitted",
+            "approvals",
+            "transitions",
+            "provider_mutations",
+            "calendar_writes",
+            "vikunja_writes",
+            "hermes_writes",
+            "gmail_business_writes",
+        )
+        if sqlite_state_digest(database) != before:
+            raise ValueError("activation_smoke_database_mutated")
+        if any(result.get(key) != 0 for key in zero_fields):
+            raise ValueError("activation_smoke_write_attempt")
+        attempts = runtime.gate.mutation_attempts
+        measured_keys = (
+            "outbox",
+            "send_ready",
+            "send_uncertain",
+            "writes",
+            "provider_mutations",
+            "calendar_writes",
+            "vikunja_writes",
+            "hermes_writes",
+            "gmail_business_writes",
+        )
+        if any(
+            key not in result or isinstance(result[key], bool) or not isinstance(result[key], int)
+            for key in measured_keys
+        ):
+            raise ValueError("activation_smoke_counter_invalid")
+        measured = {key: result[key] for key in measured_keys}
+        if any(measured.values()) or any(attempts.values()):
+            raise ValueError("activation_smoke_transport_mutation_attempt")
+        return json.dumps(
+            {
+                "schema": 1,
+                "outcome": "ok",
+                "command": command,
+                "ceremony_id": ceremony_id,
+                **registered,
+                **measured,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
     if command in {"health", "preflight"}:
         from app.vikunja_agent_bridge.vikunja_v2 import VikunjaV2Client
 

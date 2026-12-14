@@ -1,15 +1,61 @@
 #!/bin/sh
 set -eu
-root=${DIALOG_INSTALL_ROOT:-${1:-}}
-previous=${2:-}
+if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
+  echo "usage: rollback <root>" >&2
+  exit 2
+fi
+requested_root=$1
+root=$requested_root
+if [ "$requested_root" = "/" ] && [ -n "${DIALOG_ISOLATED_ROOT:-}" ]; then
+  root=$DIALOG_ISOLATED_ROOT
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test "$root" != "/" && test -n "$root"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+fi
+case "$root" in (/*) :;; (*) exit 2;; esac
+if [ "$root" = "/" ]; then
+  test -z "${DIALOG_SYSTEMCTL:-}"
+  systemctl_bin=/bin/systemctl
+else
+  systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
+fi
+case "$root" in (/) root=;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+base="$root/etc/coop-vikunja-dialog"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
+rc=0
+"$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || rc=1
+"$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || rc=1
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
-DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
-case "$previous" in (*[!0-9a-f]*|'') exit 2;; esac
-test ${#previous} -eq 40
-test -d "$root/opt/coop-vikunja-dialog/releases/$previous"
-printf '%s\n' "$previous" > "$root/etc/coop-vikunja-dialog/source-sha.new"
-chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha.new"
-mv -f "$root/etc/coop-vikunja-dialog/source-sha.new" "$root/etc/coop-vikunja-dialog/source-sha"
-rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
-  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
-echo "rolled back dormant to $previous; state preserved"
+if [ "$rc" -ne 0 ]; then
+  echo "rollback unit stop failed; quarantine retained" >&2
+  exit 1
+fi
+DIALOG_INSTALL_ROOT="$root" DIALOG_SYSTEMCTL="${DIALOG_SYSTEMCTL:-}" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+"$evidence" ensure "$base" rollback-tombstone tombstone
+remove_fixed_if_present() { "$evidence" absent "$base" "$1" 2>/dev/null || "$evidence" remove "$base" "$1" "$2"; }
+remove_json_if_present() { "$evidence" absent "$base" "$1" 2>/dev/null || "$evidence" remove-json "$base" "$1" "$2"; }
+remove_text_if_present() { "$evidence" absent "$base" "$1" 2>/dev/null || "$evidence" remove-text "$base" "$1" "$2"; }
+remove_json_if_present activation.json activation
+remove_json_if_present activation.pending activation
+remove_json_if_present activation-smoke-receipt.json smoke-receipt
+remove_fixed_if_present activation-smoke.pending pending
+remove_json_if_present activation-smoke-result.pending smoke-result
+remove_json_if_present arm-receipt.json arm-receipt
+remove_json_if_present timer-enable-receipt.json timer-receipt
+remove_fixed_if_present timer-enable.pending pending
+remove_fixed_if_present armed armed
+remove_text_if_present ceremony-id ceremony
+remove_text_if_present source-sha sha
+remove_text_if_present source-tree sha
+DIALOG_INSTALL_ROOT="$root" DIALOG_SYSTEMCTL="${DIALOG_SYSTEMCTL:-}" \
+  "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+echo "rollback quarantined and dormant; activation evidence invalidated atomically; reinstall required to publish an attested SHA/tree pair"

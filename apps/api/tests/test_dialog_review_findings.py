@@ -8,12 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from app.vikunja_agent_bridge import safety
 from app.vikunja_agent_bridge.bindings import BindingStore, CaseBinding
 from app.vikunja_agent_bridge.intents import DraftStore, interpret
 from app.vikunja_agent_bridge.operations import DueAction, DueActionLedger
 from app.vikunja_agent_bridge.safety import (
     RECEIPT_NAMES,
     RuntimeGate,
+    _secure_bytes,
     binding_digest,
     control_state_digest,
     credential_fingerprint,
@@ -163,6 +165,11 @@ def _activation(
             "submitted": 0,
             "writes": 0,
             "outbox": 0,
+            "provider_mutations": 0,
+            "calendar_writes": 0,
+            "vikunja_writes": 0,
+            "hermes_writes": 0,
+            "gmail_business_writes": 0,
         }
     )
     for name in RECEIPT_NAMES:
@@ -253,6 +260,11 @@ def _static_shadow_bytes() -> bytes:
             "submitted": 0,
             "writes": 0,
             "outbox": 0,
+            "provider_mutations": 0,
+            "calendar_writes": 0,
+            "vikunja_writes": 0,
+            "hermes_writes": 0,
+            "gmail_business_writes": 0,
         }
     )
 
@@ -263,6 +275,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
     state = tmp_path / "state.db"
     bindings = tmp_path / "bindings.json"
     bindings.write_text("[]")
+    bindings.chmod(0o600)
     environment = _fingerprint_environment(tmp_path)
     from app.vikunja_agent_bridge.service import migrate
 
@@ -286,16 +299,15 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
         activation_owner_uid=os.getuid(),
         activation_owner_gid=os.getgid(),
     )
-    with pytest.raises(ValueError, match="activation_generation_not_monotone"):
-        register_activation(
-            state,
-            activation,
-            bindings,
-            expected_source_sha="a" * 40,
-            environment=environment,
-            activation_owner_uid=os.getuid(),
-            activation_owner_gid=os.getgid(),
-        )
+    register_activation(
+        state,
+        activation,
+        bindings,
+        expected_source_sha="a" * 40,
+        environment=environment,
+        activation_owner_uid=os.getuid(),
+        activation_owner_gid=os.getgid(),
+    )
     gate = RuntimeGate(
         state,
         activation,
@@ -332,6 +344,7 @@ def test_runtime_gate_blocks_direct_cli_kill_and_rate(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="activation_binding_drift"):
         restarted.assert_armed()
     bindings.write_text("[]")
+    bindings.chmod(0o600)
     changed_environment = {**environment, "VIKUNJA_TOKEN": "other-token"}
     with pytest.raises(ValueError, match="activation_binding_drift"):
         RuntimeGate(
@@ -381,6 +394,7 @@ def test_registration_rejects_equal_canonical_shadows_from_unrelated_context(
     bindings = tmp_path / "bindings.json"
     activation = tmp_path / "activation.json"
     bindings.write_text("[]")
+    bindings.chmod(0o600)
     environment = _fingerprint_environment(tmp_path)
     migrate(state)
     with sqlite3.connect(state) as connection:
@@ -451,6 +465,7 @@ def test_each_runtime_routing_or_authorization_drift_blocks_registered_activatio
     bindings = tmp_path / "bindings.json"
     activation = tmp_path / "activation.json"
     bindings.write_text("[]")
+    bindings.chmod(0o600)
     environment = _fingerprint_environment(tmp_path)
     migrate(state)
     with sqlite3.connect(state) as connection:
@@ -498,6 +513,7 @@ def test_gmail_authorized_user_identity_drift_blocks_registered_activation(
     bindings = tmp_path / "bindings.json"
     activation = tmp_path / "activation.json"
     bindings.write_text("[]")
+    bindings.chmod(0o600)
     environment = _fingerprint_environment(tmp_path)
     migrate(state)
     with sqlite3.connect(state) as connection:
@@ -840,3 +856,198 @@ def test_receipt_bundle_rejects_filesystem_drift(tmp_path: Path, drift: str) -> 
     else:
         with pytest.raises(ValueError, match="receipt_bundle_invalid"):
             receipt_bundle_digest(receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid())
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "activation.json",
+        "activation-smoke-receipt.json",
+        "arm-receipt.json",
+        "armed",
+        "timer-enable-receipt.json",
+    ),
+)
+def test_secure_lifecycle_reader_rejects_path_replacement_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(b"trusted\n")
+    path.chmod(0o600)
+
+    def replace_after_read(observed: Path, stage: str) -> None:
+        assert observed == path
+        assert stage == "after-read"
+        replacement = tmp_path / f".{name}.replacement"
+        replacement.write_bytes(b"trusted\n")
+        replacement.chmod(0o600)
+        replacement.replace(path)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", replace_after_read)
+    with pytest.raises(ValueError, match="activation_changed_during_read"):
+        _secure_bytes(path, expected_uid=os.geteuid(), expected_gid=os.getegid())
+
+
+@pytest.mark.parametrize("name", RECEIPT_NAMES)
+def test_receipt_bundle_rejects_each_path_replacement_during_iteration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir(mode=0o700)
+    for receipt_name in RECEIPT_NAMES:
+        path = receipt_dir / receipt_name
+        path.write_bytes(
+            _static_shadow_bytes()
+            if receipt_name in {"shadow-a.json", "shadow-b.json"}
+            else receipt_name.encode()
+        )
+        path.chmod(0o600)
+
+    def replace_after_read(observed: Path, stage: str) -> None:
+        if observed != receipt_dir / name or stage != "after-read":
+            return
+        replacement = receipt_dir / f".{name}.replacement"
+        replacement.write_bytes(observed.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(observed)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", replace_after_read)
+    with pytest.raises(ValueError, match="receipt_bundle_changed"):
+        receipt_bundle_digest(receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid())
+
+
+def test_runtime_gate_rejects_old_unlinked_activation_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state.db"
+    bindings = tmp_path / "bindings.json"
+    activation = tmp_path / "activation.json"
+    bindings.write_text("[]")
+    bindings.chmod(0o600)
+    environment = _fingerprint_environment(tmp_path)
+    from app.vikunja_agent_bridge.service import migrate
+
+    migrate(state)
+    with sqlite3.connect(state) as connection:
+        connection.execute(
+            "INSERT INTO baseline_generation(instance_key,generation,state,cutoff,"
+            "inventory_digest,binding_inventory_digest,source_sha,denominator,"
+            "task_denominator,raw_input_denominator,watermarks_json,runs_at_seal,"
+            "drafts_at_seal,approvals_at_seal,outbox_at_seal,sealed_at) "
+            "VALUES ('test-instance',1,'SEALED',0,?,?,?,0,0,0,'{}',0,0,0,0,CURRENT_TIMESTAMP)",
+            ("d" * 64, binding_digest(bindings), "a" * 40),
+        )
+    _activation(activation, state, bindings, environment)
+    register_activation(
+        state,
+        activation,
+        bindings,
+        expected_source_sha="a" * 40,
+        environment=environment,
+        activation_owner_uid=os.geteuid(),
+        activation_owner_gid=os.getegid(),
+    )
+
+    replaced = False
+
+    def replace_after_read(observed: Path, stage: str) -> None:
+        nonlocal replaced
+        if replaced or observed != activation or stage != "after-read":
+            return
+        replaced = True
+        replacement = tmp_path / ".activation.replacement"
+        replacement.write_bytes(observed.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(observed)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", replace_after_read)
+    gate = RuntimeGate(
+        state,
+        activation,
+        tmp_path / "quarantine",
+        "a" * 40,
+        bindings_path=bindings,
+        environment=environment,
+        activation_owner_uid=os.geteuid(),
+        activation_owner_gid=os.getegid(),
+    )
+    with pytest.raises(ValueError, match="activation_changed_during_read"):
+        gate.assert_armed()
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "activation.json",
+        "activation-smoke-receipt.json",
+        "arm-receipt.json",
+        "armed",
+        "timer-enable-receipt.json",
+        "bindings.json",
+        "gmail-authorized-user.json",
+    ),
+)
+@pytest.mark.parametrize("replace", ("parent", "ancestor"))
+def test_secure_lifecycle_reader_rejects_directory_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: str, name: str
+) -> None:
+    ancestor = tmp_path / "ancestor"
+    parent = ancestor / "evidence"
+    parent.mkdir(parents=True)
+    path = parent / name
+    path.write_bytes(b"trusted\n")
+    path.chmod(0o600)
+
+    def race(observed: Path, stage: str) -> None:
+        if observed != path or stage != "after-read":
+            return
+        target = parent if replace == "parent" else ancestor
+        detached = target.with_name(target.name + ".detached")
+        target.rename(detached)
+        target.mkdir(parents=True)
+        replacement_parent = target if replace == "parent" else target / "evidence"
+        replacement_parent.mkdir(exist_ok=True)
+        replacement = replacement_parent / path.name
+        replacement.write_bytes(b"trusted\n")
+        replacement.chmod(0o600)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", race)
+    with pytest.raises(ValueError, match="activation_changed_during_read"):
+        _secure_bytes(path, expected_uid=os.geteuid(), expected_gid=os.getegid())
+
+
+@pytest.mark.parametrize("replace", ("bundle", "ancestor"))
+def test_receipt_bundle_rejects_directory_rebind_between_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: str
+) -> None:
+    ancestor = tmp_path / "ancestor"
+    receipt_dir = ancestor / "receipts"
+    receipt_dir.mkdir(parents=True, mode=0o700)
+    for name in RECEIPT_NAMES:
+        path = receipt_dir / name
+        path.write_bytes(
+            _static_shadow_bytes() if name in {"shadow-a.json", "shadow-b.json"} else name.encode()
+        )
+        path.chmod(0o600)
+    raced = False
+
+    def race(observed: Path, stage: str) -> None:
+        nonlocal raced
+        if raced or observed != receipt_dir / RECEIPT_NAMES[0] or stage != "after-read":
+            return
+        raced = True
+        target = receipt_dir if replace == "bundle" else ancestor
+        detached = target.with_name(target.name + ".detached")
+        target.rename(detached)
+        target.mkdir(parents=True)
+        replacement_dir = target if replace == "bundle" else target / "receipts"
+        replacement_dir.mkdir(exist_ok=True, mode=0o700)
+        detached_dir = detached if replace == "bundle" else detached / "receipts"
+        for name in RECEIPT_NAMES:
+            replacement = replacement_dir / name
+            replacement.write_bytes((detached_dir / name).read_bytes())
+            replacement.chmod(0o600)
+
+    monkeypatch.setattr(safety, "_SECURE_READ_RACE_HOOK", race)
+    with pytest.raises(ValueError, match="receipt_bundle_changed"):
+        receipt_bundle_digest(receipt_dir, expected_uid=os.geteuid(), expected_gid=os.getegid())

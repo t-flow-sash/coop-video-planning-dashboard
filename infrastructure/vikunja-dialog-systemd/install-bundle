@@ -7,11 +7,30 @@ hermetic_python() {
 }
 root=${1:-}
 sha=${2:-}
-if [ -z "$root" ] || [ -z "$sha" ]; then echo "usage: install-bundle <root> <sha>" >&2; exit 2; fi
+tree=${3:-}
+if [ -z "$root" ] || [ -z "$sha" ] || [ -z "$tree" ]; then echo "usage: install-bundle <root> <sha> <tree>" >&2; exit 2; fi
+case "$root" in (/) root=;; (/*) :;; (*) exit 2;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
 case "$sha" in (*[!0-9a-f]*|'') echo sha_invalid >&2; exit 2;; esac
 test ${#sha} -eq 40
+case "$tree" in (*[!0-9a-f]*) echo tree_invalid >&2; exit 2;; esac
+test ${#tree} -eq 40
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+src_identity=$(stat -c '%d:%i:%f:%u:%g:%h' "$src")
+assert_bundle_source() {
+  test ! -L "$src" && test -d "$src"
+  test "$(stat -c '%d:%i:%f:%u:%g:%h' "$src")" = "$src_identity" || {
+    echo bundle_source_rebound >&2
+    exit 1
+  }
+}
+lock="$src/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
 hermetic_python "$src/verify-private-bundle" "$src" >/dev/null
+assert_bundle_source
 release_parent="$root/opt/coop-vikunja-dialog/releases"
 release_target="$release_parent/$sha"
 for component in "$root" "$root/opt" "$root/opt/coop-vikunja-dialog" "$release_parent"; do
@@ -106,7 +125,9 @@ if [ -n "$existing" ]; then
   (cd "$root" && tar -cf "$backup/existing.tar" $existing)
 fi
 failpoint after-backup
+assert_bundle_source
 hermetic_python "$src/release-tree" stage "$src" "$stage"
+assert_bundle_source
 publish_attempted=1
 hermetic_python "$src/release-tree" publish "$stage" "$release_target" "$publish_kind"
 failpoint after-release
@@ -116,21 +137,40 @@ install -d -m 0755 "$root/etc/systemd/system" "$root/etc/coop-vikunja-dialog" \
 install -m 0644 "$src/coop-vikunja-dialog.service" "$root/etc/systemd/system/coop-vikunja-dialog.service"
 install -m 0644 "$src/coop-vikunja-dialog.timer" "$root/etc/systemd/system/coop-vikunja-dialog.timer"
 failpoint after-units
-for helper in run quarantine verify-quarantine verify-installation activate rollback migrate-state rollback-state; do
+for helper in run quarantine verify-quarantine verify-installation activate register-activation-generation activation-smoke arm enable-timer evidence-file lifecycle-lock rollback migrate-state rollback-state; do
   install -m 0755 "$src/$helper" "$root/usr/local/libexec/coop-vikunja-dialog/$helper"
 done
 install -m 0644 "$src/expected-release.sha256" "$root/usr/local/share/coop-vikunja-dialog/expected-release.sha256"
+install -m 0444 "$src/helper-capabilities.json" "$root/usr/local/share/coop-vikunja-dialog/helper-capabilities.json"
 install -m 0644 "$src/README.md" "$root/usr/local/share/doc/coop-vikunja-dialog/README.md"
 install -m 0644 "$src/BEDIENUNG.md" "$root/usr/local/share/doc/coop-vikunja-dialog/BEDIENUNG.md"
 failpoint after-helpers-and-docs
 printf '%s\n' "$sha" > "$root/etc/coop-vikunja-dialog/source-sha"
-chmod 0644 "$root/etc/coop-vikunja-dialog/source-sha"
-rm -f -- "$root/etc/coop-vikunja-dialog/activation.json" \
-  "$root/etc/coop-vikunja-dialog/armed" "$root/etc/coop-vikunja-dialog/ceremony-id"
+chmod 0444 "$root/etc/coop-vikunja-dialog/source-sha"
+if [ -n "$tree" ]; then
+  printf '%s\n' "$tree" > "$root/etc/coop-vikunja-dialog/source-tree"
+  chmod 0444 "$root/etc/coop-vikunja-dialog/source-tree"
+fi
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+remove_fixed_if_present() { "$evidence" absent "$root/etc/coop-vikunja-dialog" "$1" 2>/dev/null || "$evidence" remove "$root/etc/coop-vikunja-dialog" "$1" "$2"; }
+remove_json_if_present() { "$evidence" absent "$root/etc/coop-vikunja-dialog" "$1" 2>/dev/null || "$evidence" remove-json "$root/etc/coop-vikunja-dialog" "$1" "$2"; }
+remove_text_if_present() { "$evidence" absent "$root/etc/coop-vikunja-dialog" "$1" 2>/dev/null || "$evidence" remove-text "$root/etc/coop-vikunja-dialog" "$1" "$2"; }
+remove_json_if_present activation.json activation
+remove_json_if_present activation.pending activation
+remove_json_if_present activation-smoke-receipt.json smoke-receipt
+remove_fixed_if_present activation-smoke.pending pending
+remove_json_if_present activation-smoke-result.pending smoke-result
+remove_json_if_present arm-receipt.json arm-receipt
+remove_json_if_present timer-enable-receipt.json timer-receipt
+remove_fixed_if_present timer-enable.pending pending
+remove_fixed_if_present armed armed
+remove_text_if_present ceremony-id ceremony
+remove_fixed_if_present rollback-tombstone tombstone
 failpoint before-quarantine
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set
 DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
 (cd "$root" && sha256sum -c usr/local/share/coop-vikunja-dialog/expected-release.sha256)
+assert_bundle_source
 failpoint after-verification
 trap - EXIT HUP INT TERM
 cleanup

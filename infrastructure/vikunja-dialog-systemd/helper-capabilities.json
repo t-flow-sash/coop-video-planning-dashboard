@@ -1,0 +1,23 @@
+{
+  "schema": 2,
+  "claim": "source-derived mutation primitive coverage; not behavioral completeness",
+  "helpers": {
+    "activate": {"scope": "lifecycle-state", "lock": "none", "mutates": []},
+    "activation-smoke": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:ensure", "evidence:publish-stdin", "evidence:remove", "evidence:remove-digest", "filesystem:create", "filesystem:metadata", "filesystem:replace"]},
+    "arm": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:ensure", "evidence:remove", "filesystem:create", "filesystem:metadata", "filesystem:replace"]},
+    "enable-timer": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:ensure", "evidence:remove", "filesystem:create", "filesystem:metadata", "filesystem:replace", "systemctl:mutate"]},
+    "evidence-file": {"scope": "lifecycle-state", "lock": "assert", "mutates": ["filesystem:create", "filesystem:metadata", "filesystem:remove", "filesystem:replace"]},
+    "gate": {"scope": "root-probe-control-plane", "lock": "bootstrap-exception", "exception": "The root-owned probe serializes its own policy/evidence lock and only invokes the lifecycle installer inside an isolated probe root; it does not mutate live lifecycle state.", "mutates": ["filesystem:create", "filesystem:metadata", "filesystem:replace"]},
+    "install-bundle": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:remove", "evidence:remove-json", "evidence:remove-text", "filesystem:create", "filesystem:metadata", "filesystem:remove", "shell:redirection"]},
+    "lifecycle-lock": {"scope": "lifecycle-lock-bootstrap", "lock": "bootstrap-exception", "exception": "Creation and owner/mode normalization of the lock directory and lock file must precede acquiring that same lock; descriptor-relative O_EXCL creation and identity validation bound the exception.", "mutates": ["filesystem:create", "filesystem:metadata"]},
+    "migrate-state": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:replace-stdin", "filesystem:create", "filesystem:metadata", "sqlite:write"]},
+    "quarantine": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:remove", "evidence:replace", "filesystem:create", "filesystem:metadata"]},
+    "register-activation-generation": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:remove-digest", "filesystem:create", "filesystem:metadata", "filesystem:replace", "sqlite:write"]},
+    "release-tree": {"scope": "lifecycle-state-delegate", "lock": "inherited", "mutates": ["filesystem:create", "filesystem:metadata", "filesystem:remove", "filesystem:replace"]},
+    "rollback": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["evidence:ensure", "evidence:remove", "evidence:remove-json", "evidence:remove-text", "systemctl:mutate"]},
+    "rollback-state": {"scope": "lifecycle-state", "lock": "acquire-assert", "mutates": ["filesystem:metadata", "filesystem:remove", "filesystem:replace", "sqlite:write"]},
+    "run": {"scope": "runtime-control-plane-bootstrap", "lock": "bootstrap-exception", "exception": "The worker creates only its per-run flock file before Python dispatch; lifecycle evidence remains read-only and lifecycle state mutation still uses the global lifecycle helpers.", "mutates": ["filesystem:create", "filesystem:metadata", "shell:redirection"]},
+    "verify-installation": {"scope": "read-only", "lock": "none", "mutates": []},
+    "verify-quarantine": {"scope": "read-only", "lock": "none", "mutates": []}
+  }
+}

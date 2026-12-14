@@ -1,0 +1,161 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+case "$root" in (/) root=;; (/*|'') :;; (*) exit 2;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+approval_file=${2:-}
+systemctl_bin=${DIALOG_SYSTEMCTL:-/bin/systemctl}
+base="$root/etc/coop-vikunja-dialog"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "$(id -u)" -ne 0 ]; then
+  echo "enable-timer requires root" >&2
+  exit 1
+fi
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
+"$evidence" absent "$base" rollback-tombstone
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|timer-after-receipt) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
+read_states() {
+  enabled=$($systemctl_bin is-enabled coop-vikunja-dialog.timer 2>/dev/null) || return 1
+  active=$($systemctl_bin is-active coop-vikunja-dialog.timer 2>/dev/null) || return 1
+  service=$($systemctl_bin is-active coop-vikunja-dialog.service 2>/dev/null) || return 1
+}
+publish_pending() {
+  "$evidence" ensure "$base" timer-enable.pending pending
+}
+clear_pending() {
+  "$evidence" remove "$base" timer-enable.pending pending
+}
+compensate() {
+  compensation_rc=0
+  "$systemctl_bin" disable --now coop-vikunja-dialog.timer >/dev/null 2>&1 || compensation_rc=1
+  "$systemctl_bin" stop coop-vikunja-dialog.timer >/dev/null 2>&1 || compensation_rc=1
+  "$systemctl_bin" stop coop-vikunja-dialog.service >/dev/null 2>&1 || compensation_rc=1
+  DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/quarantine" set || return 1
+  if ! read_states; then
+    echo "timer compensation state read failed; quarantine retained" >&2
+    return 1
+  fi
+  if [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
+    echo "timer compensation did not reach dormant state; quarantine retained" >&2
+    return 1
+  fi
+  if [ "$compensation_rc" -ne 0 ]; then
+    echo "timer compensation command failed but dormant state verified; quarantine retained" >&2
+  fi
+  return 0
+}
+fail_closed() {
+  reason=$1
+  if compensate; then
+    echo "$reason; timer compensated to verified dormant quarantine" >&2
+  else
+    echo "$reason; compensation unverified; quarantine retained" >&2
+  fi
+  return 1
+}
+ensure_timer() {
+  if ! read_states; then fail_closed "timer state read failed"; return 1; fi
+  if [ "$enabled:$active:$service" = "enabled:active:inactive" ]; then return 0; fi
+  if [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
+    fail_closed "timer state inconsistent before enable"
+    return 1
+  fi
+  if ! "$systemctl_bin" enable --now coop-vikunja-dialog.timer; then
+    fail_closed "timer enable failed"
+    return 1
+  fi
+  if ! read_states; then fail_closed "timer post-enable state read failed"; return 1; fi
+  if [ "$enabled:$active:$service" != "enabled:active:inactive" ]; then
+    fail_closed "timer post-enable state mismatch"
+    return 1
+  fi
+}
+test -n "$approval_file"
+if ! "$evidence" absent "$base" timer-enable-receipt.json 2>/dev/null; then
+  receipt_json=$("$evidence" verify-json "$base" timer-enable-receipt.json timer-receipt)
+  activation_json=$("$evidence" verify-json "$base" activation.json activation)
+  arm_json=$("$evidence" verify-json "$base" arm-receipt.json arm-receipt)
+  approval_dir=$(dirname -- "$approval_file")
+  approval_name=$(basename -- "$approval_file")
+  supplied_json=$("$evidence" verify-json "$approval_dir" "$approval_name" approval-timer)
+  /usr/bin/python3 -I -B - "$receipt_json" "$activation_json" "$arm_json" "$supplied_json" <<'PY'
+import hashlib,json,sys
+receipt=json.loads(sys.argv[1]); activation=(sys.argv[2]+"\n").encode(); arm=(sys.argv[3]+"\n").encode(); supplied=json.loads(sys.argv[4])
+if supplied!=receipt.get("approval") or receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("arm_receipt_sha256")!=hashlib.sha256(arm).hexdigest(): raise SystemExit("timer replay mismatch")
+PY
+  "$evidence" verify "$base" armed armed
+  "$evidence" absent "$base" restore-quarantine
+  publish_pending
+  ensure_timer
+  if ! clear_pending; then fail_closed "timer pending clear failed"; exit 1; fi
+  echo "timer already enabled with identical approval; no replay"
+  exit 0
+fi
+"$evidence" verify "$base" armed armed
+"$evidence" absent "$base" restore-quarantine
+"$evidence" absent "$base" arm-receipt.json 2>/dev/null && exit 1
+"$evidence" absent "$base" timer-enable-receipt.json
+if ! read_states || [ "$enabled:$active:$service" != "disabled:inactive:inactive" ]; then
+  fail_closed "timer state inconsistent before receipt publication"
+  exit 1
+fi
+activation_json=$("$evidence" verify-json "$base" activation.json activation)
+smoke_json=$("$evidence" verify-json "$base" activation-smoke-receipt.json smoke-receipt)
+arm_json=$("$evidence" verify-json "$base" arm-receipt.json arm-receipt)
+approval_dir=$(dirname -- "$approval_file")
+approval_name=$(basename -- "$approval_file")
+approval_json=$("$evidence" verify-json "$approval_dir" "$approval_name" approval-timer)
+tmp_receipt=$(/usr/bin/python3 -I -B - "$base" "$activation_json" "$smoke_json" "$arm_json" "$approval_json" <<'PY'
+import hashlib,json,os,pathlib,re,sys
+base=pathlib.Path(sys.argv[1])
+def approval(raw):
+ value=json.loads(raw); keys={"schema","stage","platform","message_id","text","text_sha256"}
+ if not isinstance(value,dict) or set(value)!=keys or raw!=(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n") or value.get("schema")!=1 or value.get("stage")!="enable-timer" or value.get("platform")!="discord": raise SystemExit("approval invalid")
+ text=value.get("text"); mid=value.get("message_id")
+ if not isinstance(text,str) or not 1<=len(text.encode())<=1000 or not re.fullmatch(r"[1-9][0-9]{5,119}",str(mid)) or hashlib.sha256(text.encode()).hexdigest()!=value.get("text_sha256"): raise SystemExit("approval invalid")
+ return value
+activation_raw=(sys.argv[2]+"\n").encode(); activation=json.loads(activation_raw)
+smoke_raw=(sys.argv[3]+"\n").encode(); arm_raw=(sys.argv[4]+"\n").encode(); arm=json.loads(arm_raw)
+approval_value=approval(sys.argv[5]+"\n")
+if int(approval_value["message_id"])<=max(int(activation["approval"]["message_id"]),int(arm["approval"]["message_id"])): raise SystemExit("fresh approval required")
+activation_sha=hashlib.sha256(activation_raw).hexdigest()
+if arm.get("activation_sha256")!=activation_sha or arm.get("smoke_receipt_sha256")!=hashlib.sha256(smoke_raw).hexdigest(): raise SystemExit("arm receipt mismatch")
+receipt={"schema":1,"stage":"enable-timer","source_sha":activation["source_sha"],"source_tree":activation["source_tree"],"generation":activation["generation"],"ceremony_id":activation["ceremony_id"],"activation_sha256":activation_sha,"arm_receipt_sha256":hashlib.sha256(arm_raw).hexdigest(),"approval":approval_value,"persistent":False,"catch_up":False}
+payload=(json.dumps(receipt,sort_keys=True,separators=(",",":"))+"\n").encode(); tmp=base/f".timer-enable-receipt.json.{os.getpid()}"
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+print(tmp)
+PY
+)
+publish_pending
+mv -T -- "$tmp_receipt" "$base/timer-enable-receipt.json"
+/usr/bin/python3 -I -B - "$base" <<'PY'
+import os,pathlib,sys
+fd=os.open(pathlib.Path(sys.argv[1]),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
+PY
+failpoint timer-after-receipt
+ensure_timer
+if ! clear_pending; then fail_closed "timer pending clear failed"; exit 1; fi
+echo "timer enabled and active; no catch-up; service remains inactive"

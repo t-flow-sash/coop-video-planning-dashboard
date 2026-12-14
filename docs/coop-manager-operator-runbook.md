@@ -41,7 +41,7 @@ Zusätzlich CI-Gates aus `.github/workflows/ci.yml`, Container-Build, Non-root/r
 - Identity: `DIALOG_HUMAN_USER_ID`, `DIALOG_BOT_USER_ID`, `DIALOG_REQUIRE_IDENTITY=1`;
 - Vikunja: URL, Bot-Token, Coop-Projekt/View, HA-Video-Projekt/View/Bucket;
 - Hermes: Runs-URL und API-Key;
-- Gmail: separate root-owned Datei `gmail-authorized-user.json` als systemd Credential, SHA-256-Fingerprint des erwarteten Accounts und stabiler `GMAIL_SOURCE_ID` für `[IN]`/`[OUT]`-Provenienz. Ein frei wählbarer Credential-Pfad in `runtime.env` wird abgewiesen;
+- Gmail: separate root-owned Datei `gmail-authorized-user.json` als systemd Credential, SHA-256-Fingerprint des erwarteten Accounts und stabiler `GMAIL_SOURCE_ID` für `[IN]`/`[OUT]`-Provenienz. Der Safety-Gate liest genau einen ancestor- und entry-gebundenen kanonischen Snapshot; OAuth Refresh verwendet nur diese bereits attestierten Bytes und öffnet den Pfad nicht erneut. Ein frei wählbarer Credential-Pfad in `runtime.env` wird abgewiesen;
 - Safety: `DIALOG_ACTIVATION_PATH`, `DIALOG_QUARANTINE_PATH`; der Installer entfernt jede alte Activation und hinterlässt ausschließlich die Quarantäne. Eine Activation entsteht erst nach vollständiger Ceremony-Prüfung.
 
 Werte nie ausgeben. Nur Existenz, Eigentümer/Modus und nicht umkehrbare Fingerprints attestieren.
@@ -59,7 +59,7 @@ Der Installer benötigt den freigegebenen Commit und erzeugt weder Arm-Marker no
 Der read-only Preinstall-Check akzeptiert nur ein kohärentes Paar: entweder Timer und Service beide `not-found/inactive/dead`, oder Timer `loaded/disabled/inactive/dead` plus Service `loaded/static/inactive/dead`, jeweils nicht transient und exakt aus `/etc/systemd/system`. Jede gemischte Installation, Aktivierung, falsche Fragmentquelle oder instabile zweite Messung blockiert. Nur der Produktinstaller darf vom vollständig abwesenden in den vollständig installierten dormant Zustand wechseln. Derselbe Check läuft in Postinstall, Migration, Rollback und Activation-Preflight fail-closed erneut; sein Ergebnis ist Bestandteil der persistenten Root-Evidence.
 
 ```bash
-sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA>
+sudo infrastructure/vikunja-dialog-systemd/install-bundle / <EXACT_SHA> <EXACT_TREE>
 sudo /usr/local/libexec/coop-vikunja-dialog/verify-quarantine
 systemctl is-enabled coop-vikunja-dialog.timer  # erwartet: disabled
 systemctl is-active coop-vikunja-dialog.timer   # erwartet: inactive
@@ -158,16 +158,42 @@ sudo chmod 0600 /etc/coop-vikunja-dialog/health-receipt.json
 
 `preflight` prüft ohne sendefähige Activation State-/Schemaversion, exakt eine versiegelte Baseline, `RECORDED`-/Uncertain-/REVIEW-Ledger, offene Admissions, undeliverte Hermes-Runs, Human-/Bot-Pins, Coop- und Video-Projekt, `mute`-Label, jedes persistierte Binding, die vollständig paginierte Topologie in allen Relationsrichtungen, Gmail-Profil, Kalender-ID sowie Hermes-Durable-Idempotency. Nach registrierter Activation führt `health` dieselben Prüfungen plus exakte SHA-, Ceremony-, State-, Binding-, Credential- und Budget-Bindung aus.
 
-## Aktivierung nach Reviewer-PASS
+## Gestufte Aktivierung nach Reviewer-PASS
+
+Installation, Migration, State-Restore, Generation-Registrierung, Smoke, Arm,
+Timer-Freigabe, Quarantäne und Rollback laufen unter demselben nichtblockierenden globalen
+Lifecycle-Lock. `dialog lifecycle busy` bedeutet: ohne Mutation abbrechen und
+erst nach Abschluss des laufenden Schritts erneut aufrufen. Verschachtelte
+Kompensation übernimmt den validierten Lock und wartet nicht auf sich selbst.
+Smoke-Pending/-Result, `armed`, Quarantäne und Timer-Pending werden
+descriptor-relativ mit exaktem Typ, root-Owner, `0600`, `nlink=1`, Identität und
+Payload geprüft. Symlinks (auch dangling), Hardlinks, FIFO, Verzeichnisse und
+jede Metadaten-/Payloaddrift bleiben erhalten und blockieren. Ein ungültiger
+Smoke-Receipt verhindert zwingend eine zweite Ausführung. Direkte
+root-Manipulationen im State-Verzeichnis liegen außerhalb der Vertrauensgrenze;
+die Helfer validieren die beobachteten Einträge dennoch bei jedem Zugriff neu.
+Evidence-Mutationen akzeptieren ausschließlich den geerbten Lock-Deskriptor,
+wenn er inode-identisch zum `lifecycle.lock` desselben Install-Roots ist.
+Entfernungen verwenden eindeutige lock-eigene Tombstones und revalidieren beide
+Namen vor dem Entfernen des verdrängten Eintrags und erneut vor dem Entfernen
+des Tombstones; eine Ersetzung bleibt erhalten und die Operation blockiert.
+Arm- und Timer-Replays lesen Receipt, Activation, Smoke und Approval nur über
+die kanonische descriptor-sichere Evidence-Prüfung.
 
 Erst nach unabhängigem PASS für denselben SHA/Tree/Image-Digest:
 
 1. State erneut sichern und Gmail/Vikunja neu lesen.
 2. Outbox `0`, `SEND_READY=0`, keine geerbte Approval belegen.
 3. Externes `review-b-pass.json` mit `source_sha`, `verdict=B-PASS` und derselben Ceremony-ID root-owned `0600` ablegen. Migration, Baseline, beide Shadows und Preflight müssen ebenfalls exakt diese ID tragen.
-4. `sudo /usr/local/libexec/coop-vikunja-dialog/activate / <EXACT_SHA> <NEUE_GENERATION>` ausführen. Das Script validiert alle Receipts, bindet deren Bundle-Hash, logischen SQLite-Control-Digest, Binding-Digest, Credential-Fingerprint und Exact-SHA an eine einmalige Ceremony-ID und registriert eine strikt höhere Generation atomar in SQLite. Es startet **keinen** Timer.
-5. Timer erst in einer getrennten, protokollierten Aktivierung einschalten und genau einen ersten no-send Lauf beobachten.
-6. Unit-/Timer-Zustand, JSON-Journal, SQLite-Integrität und Provider-Write-Zähler rücklesen.
+4. Für jede Stufe eine eigene kanonische, root-owned `0600` Approval-Datei anlegen. Schema: `schema=1`, exakter `stage`-Name, `platform=discord`, unveränderte Discord-`message_id`, exakter Freigabetext und dessen SHA-256. Die Nachricht darf nicht zwischen Stufen wiederverwendet werden.
+5. **Generation registrieren:** `sudo register-activation-generation / <EXACT_SHA> <EXACT_TREE> <NEUE_GENERATION> <REGISTER_APPROVAL_JSON>`. Die Generation bindet Commit, Git-Tree, Ceremony, unveränderliches Receipt-Bundle, State/Bindings/Credentials und die exakte Benutzerfreigabe. Beide frischen Shadows müssen zusätzlich exakt die fünf gemessenen Nullfelder `provider_mutations`, `calendar_writes`, `vikunja_writes`, `hermes_writes` und `gmail_business_writes` enthalten; fehlende oder zusätzliche Felder blockieren. Danach bleiben Quarantäne und Kill-Switch aktiv, `armed` fehlt und der Timer bleibt disabled/inactive. Exakte Wiederholung ist idempotent; jede abweichende Wiederholung blockiert. Rollback: `sudo rollback /`; danach ist eine exakte Neuinstallation mit SHA und Tree erforderlich.
+6. **Einmaliger No-send-Smoke:** `sudo activation-smoke /`. Er führt genau einen überwachten periodischen Shadow-Pfad aus und schreibt ein unveränderliches Execution-Receipt. `outbox`, `SEND_READY`, `SEND_UNCERTAIN`, Provider-Mutationen sowie Vikunja-, Calendar-, Hermes- und Gmail-Business-Writes müssen alle `0` sein. Quarantäne, Disarm und disabled Timer bleiben unverändert. Rollback wie in Stufe 5; ein zweiter abweichender Smoke ist verboten.
+   Register, Smoke, Arm, Timer-Freigabe, Rollback, Quarantäne und Installation verwenden dieselbe nichtblockierende Lifecycle-Sperre. Parallelaufrufe verlieren mit Exit 75 ohne Artefakte zu löschen. Jeder vorhandene, auch hängende oder falsch typisierte Evidence-Eintrag muss den exakten root:root/`0600`/Ein-Link-/Payload-Vertrag erfüllen; andernfalls stoppt die Stufe. Manuelle gleichzeitige root-Manipulation im selben State-Verzeichnis ist außerhalb des Betriebsmodells, wird aber unmittelbar vor Veröffentlichung und descriptor-relativer Entfernung erneut geprüft.
+7. **Armen:** Mit einer neuen Discord-Freigabe `sudo arm / <ARM_APPROVAL_JSON>`. Nur ein exakt gebundener erfolgreicher Smoke ist zulässig. Die Stufe schreibt Receipt und Arm-Marker, entfernt danach die Quarantäne, startet/aktiviert aber weder Timer noch Service. Rollback: `sudo rollback /`; danach exakte Neuinstallation mit SHA und Tree und `verify-quarantine`.
+8. **Timer freigeben:** Mit einer dritten frischen Freigabe `sudo enable-timer / <TIMER_APPROVAL_JSON>`. Die Stufe verlangt Arm- und Smoke-Receipt, `disabled/inactive`, schreibt Receipt plus Pending-Sperre, aktiviert ausschließlich `coop-vikunja-dialog.timer` und entfernt die Sperre erst nach exaktem Rücklesen von `enabled/active` bei weiter `inactive` bleibendem Service. Jeder Verzeichniseintrag an `timer-enable.pending` blockiert die Runtime, auch ein hängender Symlink. Replay und Entfernung verlangen deskriptorgebunden exakt root:root, regulär, `0600`, ein Link und Payload `pending\n`; jede Abweichung bleibt erhalten und löst fail-closed Kompensation aus. Jeder Command-/Readback-Fehler, jede Abweichung und jeder vorbestehende inkonsistente Zustand führt durch denselben Kompensationspfad: Timer deaktivieren/stoppen, Service stoppen, Quarantäne setzen (Arm-Marker entfernen) und `disabled/inactive/inactive` robust verifizieren. Scheitert diese Verifikation, bleibt die Installation hart gesperrt und quarantänisiert; das Receipt bleibt zur Prüfung erhalten. Vor einem Replay ist erneut zu armen. `Persistent=false` verhindert Catch-up. Rollback: `sudo rollback /`; danach ist die exakte Neuinstallation mit SHA und Tree und `verify-quarantine` erforderlich.
+9. Unit-/Timer-Zustand, JSON-Journal, SQLite-Integrität und alle Write-Zähler rücklesen.
+
+`activate` ist absichtlich fail-closed stillgelegt. Keine der drei Lifecycle-Freigaben ist eine Partner-Mail-, Kalender- oder sonstige Business-Write-Freigabe. Für jeden einzelnen Versand gilt weiterhin der bestehende aktuelle, nachrichtenbezogene Approval-Vertrag; eine pauschale Aktivierungsfreigabe darf ihn nie ersetzen.
 
 Keine synthetische Partner-Mail senden. Ein echter Versandsmoke braucht eine neue, eindeutige Sascha-Freigabe an einen realen aktuellen Fall und sofortigen Gmail-SENT-Read-back; andernfalls bei Draft/No-send bleiben.
 
@@ -196,14 +222,15 @@ Quarantäne, Activation und Kill-Switch werden unmittelbar vor **jedem einzelnen
 
 ## Rollback
 
-Rollback pinnt die zuletzt attestierte Release, nicht einen beliebigen Checkout:
+Rollback akzeptiert bewusst keine vom Aufrufer behauptete SHA-/Tree-Identität. Er setzt den Worker dormant und erzwingt anschließend den attestierten Neuinstallationspfad:
 
-1. Timer/Service stoppen und Arm-Marker entfernen.
-2. Aktuellen State unverändert sichern – Outbox-/Uncertain-Daten nie verwerfen.
-3. Mit `rollback / <PREVIOUS_EXACT_SHA>` den vorhandenen attestierten Release dormant pinnen; Activation und Arm-Marker bleiben entfernt, die Quarantäne bleibt aktiv.
-4. Datenbank nur mit `rollback-state /` aus dem gehashten Migrations-Receipt zurückrollen. Ohne kompatibles Receipt Code vorwärts reparieren.
-5. `health`, Identity, Schema und read-only Reconciliation ausführen.
-6. neue No-Catch-up-Baseline und zwei Shadows; kein Catch-up.
+1. Timer deaktivieren/stoppen und Service stoppen; Befehlsfehler sind fatal, die Quarantäne wird trotzdem gesetzt und bleibt erhalten.
+2. Quarantäne setzen, Arm-Marker entfernen und mit zwei stabilen realen systemd-Reads den dormanten Zustand verifizieren. Vor erfolgreicher Verifikation bleibt jede Activation-/Receipt-/SHA-/Tree-Datei unverändert.
+3. Aktuellen State unverändert sichern – Outbox-/Uncertain-Daten nie verwerfen.
+4. Mit `rollback /` atomar einen fail-closed Rollback-Tombstone veröffentlichen und erst danach Activation, Pending-Smoke-Ergebnis, Smoke-, Arm- und Timer-Receipts, Arm-Marker sowie beide lokalen SHA-/Tree-Attestierungen entfernen; die Quarantäne und der Tombstone bleiben aktiv. Derselbe Ablauf ist nach jeder Aktivierungsstufe zulässig. Anschließend ausschließlich mit `install-bundle / <PREVIOUS_EXACT_SHA> <PREVIOUS_EXACT_TREE>` aus dem attestierten Release neu installieren; erst dieser Pfad entfernt den Tombstone und publiziert wieder das verifizierte Paar.
+5. Datenbank nur mit `rollback-state /` aus dem gehashten Migrations-Receipt zurückrollen. Ohne kompatibles Receipt Code vorwärts reparieren.
+6. `health`, Identity, Schema und read-only Reconciliation ausführen.
+7. neue No-Catch-up-Baseline und zwei Shadows; kein Catch-up.
 
 ## `SEND_UNCERTAIN`-Recovery
 

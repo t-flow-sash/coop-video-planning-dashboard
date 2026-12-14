@@ -2,8 +2,12 @@
 set -eu
 root=${DIALOG_INSTALL_ROOT:-${1:-}}
 case "$root" in (/) root=;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
 base="$root/etc/coop-vikunja-dialog"
-sha=$(tr -d '[:space:]' < "$base/source-sha")
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+sha=$("$evidence" verify-text "$base" source-sha sha)
 case "$sha" in (*[!0-9a-f]*|'') exit 1;; esac
 test ${#sha} -eq 40
 for item in runtime.env bindings.json gmail-authorized-user.json; do

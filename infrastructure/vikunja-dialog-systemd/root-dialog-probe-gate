@@ -295,7 +295,7 @@ def _run_exact_probe(
             },
         )
         if (
-            "DIALOG_LIFECYCLE_INSTALL_MIGRATE_ROLLBACK_DORMANT_PASS"
+            "DIALOG_STAGED_LIFECYCLE_REGISTER_SMOKE_ARM_TIMER_ROLLBACK_DORMANT_PASS"
             not in result.stdout
         ):
             raise RuntimeError("lifecycle_evidence_invalid")
@@ -321,6 +321,10 @@ def _run_exact_probe(
             "negative_matrix": "24/24",
             "install": "PASS",
             "migration": "PASS",
+            "register_activation_generation": "PASS",
+            "activation_smoke_zero_write": "PASS",
+            "arm_without_timer": "PASS",
+            "enable_timer_no_catch_up": "PASS",
             "rollback": "PASS",
             "dormant": True,
             "unit_pair": unit_pair,

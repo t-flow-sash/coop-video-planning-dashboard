@@ -7,10 +7,13 @@ import json
 import os
 import re
 import sqlite3
-import stat
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from app.vikunja_agent_bridge.secure_snapshot import secure_bundle, secure_read
 
 ACTIVATION_KEYS = {
     "schema",
@@ -28,6 +31,8 @@ ACTIVATION_KEYS = {
     "max_external_writes_per_generation",
     "max_partner_sends_per_generation",
 }
+STAGED_ACTIVATION_KEYS = ACTIVATION_KEYS | {"source_tree", "approval"}
+APPROVAL_KEYS = {"schema", "stage", "platform", "message_id", "text", "text_sha256"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 CEREMONY = re.compile(r"^[A-Za-z0-9_.:-]{16,120}$")
@@ -39,6 +44,7 @@ RECEIPT_NAMES = (
     "review-b-pass.json",
     "health-receipt.json",
 )
+_SECURE_READ_RACE_HOOK: Callable[[Path, str], None] | None = None
 SHADOW_RECEIPT_KEYS = {
     "schema",
     "outcome",
@@ -63,6 +69,11 @@ SHADOW_RECEIPT_KEYS = {
     "submitted",
     "writes",
     "outbox",
+    "provider_mutations",
+    "calendar_writes",
+    "vikunja_writes",
+    "hermes_writes",
+    "gmail_business_writes",
 }
 SHADOW_ZERO_FIELDS = (
     "comments",
@@ -77,6 +88,11 @@ SHADOW_ZERO_FIELDS = (
     "submitted",
     "writes",
     "outbox",
+    "provider_mutations",
+    "calendar_writes",
+    "vikunja_writes",
+    "hermes_writes",
+    "gmail_business_writes",
 )
 
 
@@ -168,27 +184,120 @@ def _shadow_context(database: Path, activation: dict[str, Any]) -> dict[str, obj
 
 
 def _secure_bytes(
-    path: Path, *, expected_uid: int = 0, expected_gid: int = 0, expected_mode: int = 0o600
+    path: Path,
+    *,
+    expected_uid: int = 0,
+    expected_gid: int = 0,
+    expected_mode: int = 0o600,
+    maximum: int = 1_048_576,
 ) -> bytes:
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError as error:
+        return secure_read(
+            path,
+            expected_uid=expected_uid,
+            expected_gid=expected_gid,
+            expected_mode=expected_mode,
+            maximum=maximum,
+            hook=_SECURE_READ_RACE_HOOK,
+        ).payload
+    except (OSError, PermissionError, ValueError) as error:
+        if "rebound" in str(error):
+            raise ValueError("activation_changed_during_read") from error
         raise ValueError("activation_invalid") from error
+
+
+def validate_stage_approval(
+    path: Path,
+    *,
+    expected_stage: str,
+    expected_uid: int = 0,
+    expected_gid: int = 0,
+    expected_mode: int = 0o600,
+) -> dict[str, object]:
+    """Load one immutable, canonical, stage-specific user approval."""
     try:
-        metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != expected_uid
-            or metadata.st_gid != expected_gid
-            or metadata.st_nlink != 1
-            or stat.S_IMODE(metadata.st_mode) != expected_mode
-            or metadata.st_size > 1_048_576
-        ):
-            raise ValueError("activation_invalid")
-        with os.fdopen(os.dup(descriptor), "rb") as source:
-            return source.read()
-    finally:
-        os.close(descriptor)
+        raw = _secure_bytes(
+            path,
+            expected_uid=expected_uid,
+            expected_gid=expected_gid,
+            expected_mode=expected_mode,
+        )
+        value = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("approval_invalid") from error
+    canonical = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if not isinstance(value, dict) or set(value) != APPROVAL_KEYS or raw != canonical:
+        raise ValueError("approval_invalid")
+    text = value.get("text")
+    if (
+        value.get("schema") != 1
+        or value.get("stage") != expected_stage
+        or value.get("platform") != "discord"
+        or not re.fullmatch(r"[1-9][0-9]{5,119}", str(value.get("message_id", "")))
+        or not isinstance(text, str)
+        or not 1 <= len(text.encode()) <= 1000
+        or not HEX64.fullmatch(str(value.get("text_sha256", "")))
+        or _sha256(text.encode()) != value["text_sha256"]
+    ):
+        raise ValueError("approval_invalid")
+    return value
+
+
+def validate_timer_enable_receipt(
+    raw: bytes,
+    activation: dict[str, Any],
+    activation_sha: str,
+    arm_raw: bytes,
+) -> dict[str, Any]:
+    """Validate the separate, immutable timer authorization."""
+    try:
+        value = json.loads(raw)
+        arm = json.loads(arm_raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("timer_receipt_invalid") from error
+    keys = {
+        "schema",
+        "stage",
+        "source_sha",
+        "source_tree",
+        "generation",
+        "ceremony_id",
+        "activation_sha256",
+        "arm_receipt_sha256",
+        "approval",
+        "persistent",
+        "catch_up",
+    }
+    approval = value.get("approval") if isinstance(value, dict) else None
+    arm_approval = arm.get("approval") if isinstance(arm, dict) else None
+    canonical = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if (
+        not isinstance(value, dict)
+        or set(value) != keys
+        or raw != canonical
+        or value.get("schema") != 1
+        or value.get("stage") != "enable-timer"
+        or value.get("source_sha") != activation["source_sha"]
+        or value.get("source_tree") != activation["source_tree"]
+        or value.get("generation") != activation["generation"]
+        or value.get("ceremony_id") != activation["ceremony_id"]
+        or value.get("activation_sha256") != activation_sha
+        or value.get("arm_receipt_sha256") != _sha256(arm_raw)
+        or value.get("persistent") is not False
+        or value.get("catch_up") is not False
+        or not isinstance(approval, dict)
+        or set(approval) != APPROVAL_KEYS
+        or approval.get("schema") != 1
+        or approval.get("stage") != "enable-timer"
+        or approval.get("platform") != "discord"
+        or not re.fullmatch(r"[1-9][0-9]{5,119}", str(approval.get("message_id", "")))
+        or not isinstance(approval.get("text"), str)
+        or _sha256(str(approval.get("text", "")).encode()) != approval.get("text_sha256")
+        or not isinstance(arm_approval, dict)
+        or int(str(approval["message_id"])) <= int(str(arm_approval.get("message_id", "0")))
+    ):
+        raise ValueError("timer_receipt_invalid")
+    return value
 
 
 def receipt_bundle_digest(
@@ -200,55 +309,22 @@ def receipt_bundle_digest(
     shadow_context: dict[str, object] | None = None,
 ) -> str:
     try:
-        directory_fd = os.open(
-            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        payloads = secure_bundle(
+            directory,
+            RECEIPT_NAMES,
+            expected_uid=expected_uid,
+            expected_gid=expected_gid,
+            expected_mode=expected_mode,
+            maximum=1_048_576,
+            directory_modes={0o700, 0o750},
+            hook=_SECURE_READ_RACE_HOOK,
         )
-    except OSError as error:
+    except (OSError, PermissionError, ValueError) as error:
+        if "rebound" in str(error):
+            raise ValueError("receipt_bundle_changed") from error
         raise ValueError("receipt_bundle_invalid") from error
     try:
-        metadata = os.fstat(directory_fd)
-        if (
-            not stat.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != expected_uid
-            or metadata.st_gid != expected_gid
-            or stat.S_IMODE(metadata.st_mode) not in {0o700, 0o750}
-        ):
-            raise ValueError("receipt_bundle_invalid")
-        hashes: dict[str, str] = {}
-        payloads: dict[str, bytes] = {}
-        for name in RECEIPT_NAMES:
-            try:
-                descriptor = os.open(
-                    name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd
-                )
-            except OSError as error:
-                raise ValueError("receipt_bundle_invalid") from error
-            try:
-                item = os.fstat(descriptor)
-                if (
-                    not stat.S_ISREG(item.st_mode)
-                    or item.st_uid != expected_uid
-                    or item.st_gid != expected_gid
-                    or item.st_nlink != 1
-                    or stat.S_IMODE(item.st_mode) != expected_mode
-                    or not 1 <= item.st_size <= 1_048_576
-                ):
-                    raise ValueError("receipt_bundle_invalid")
-                payload = b""
-                while chunk := os.read(descriptor, 65536):
-                    payload += chunk
-                after = os.fstat(descriptor)
-                if (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != (
-                    after.st_dev,
-                    after.st_ino,
-                    after.st_size,
-                    after.st_mtime_ns,
-                ):
-                    raise ValueError("receipt_bundle_changed")
-                hashes[name] = _sha256(payload)
-                payloads[name] = payload
-            finally:
-                os.close(descriptor)
+        hashes = {name: _sha256(payload) for name, payload in payloads.items()}
         try:
             shadow, _shadow_digest = validate_shadow_pair(
                 payloads["shadow-a.json"], payloads["shadow-b.json"]
@@ -260,17 +336,45 @@ def receipt_bundle_digest(
         except ValueError as error:
             raise ValueError("receipt_bundle_invalid") from error
         return _sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode())
-    finally:
-        os.close(directory_fd)
+    except (OSError, PermissionError) as error:
+        raise ValueError("receipt_bundle_invalid") from error
 
 
-def binding_digest(path: Path) -> str:
+def load_binding_inventory(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_gid: int | None = None,
+    expected_mode: int | None = None,
+) -> list[Any]:
+    """Read the immutable binding evidence through its current directory entry."""
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    gid = os.getegid() if expected_gid is None else expected_gid
+    if expected_mode is None:
+        try:
+            mode = int(os.environ.get("DIALOG_EVIDENCE_MODE", "600"), 8)
+        except ValueError as error:
+            raise ValueError("binding_inventory_invalid") from error
+    else:
+        mode = expected_mode
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        payload = json.loads(
+            _secure_bytes(
+                path,
+                expected_uid=uid,
+                expected_gid=gid,
+                expected_mode=mode,
+            )
+        )
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("binding_inventory_invalid") from error
     if not isinstance(payload, list):
         raise ValueError("binding_inventory_invalid")
+    return payload
+
+
+def binding_digest(path: Path) -> str:
+    payload = load_binding_inventory(path)
     return _sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
 
@@ -298,7 +402,16 @@ def _runtime_url(values: dict[str, str], key: str) -> str:
     return raw.rstrip("/")
 
 
-def _gmail_credential_identity(values: dict[str, str]) -> str:
+@dataclass(frozen=True)
+class GmailCredentialSnapshot:
+    canonical: bytes
+    digest: str
+    client_id: str
+    client_secret: str
+    refresh_token: str
+
+
+def gmail_credential_snapshot(values: dict[str, str]) -> GmailCredentialSnapshot:
     raw_path = values.get("GMAIL_AUTHORIZED_USER_PATH", "")
     mode_raw = values.get("DIALOG_CREDENTIAL_MODE", values.get("DIALOG_EVIDENCE_MODE", "600"))
     try:
@@ -308,33 +421,15 @@ def _gmail_credential_identity(values: dict[str, str]) -> str:
     if expected_mode not in {0o400, 0o600} or not raw_path:
         raise ValueError("credential_fingerprint_invalid")
     try:
-        descriptor = os.open(raw_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError as error:
+        payload = _secure_bytes(
+            Path(raw_path),
+            expected_uid=os.geteuid(),
+            expected_gid=os.getegid(),
+            expected_mode=expected_mode,
+            maximum=131_072,
+        )
+    except ValueError as error:
         raise ValueError("credential_fingerprint_invalid") from error
-    try:
-        before = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_uid != os.geteuid()
-            or before.st_gid != os.getegid()
-            or before.st_nlink != 1
-            or stat.S_IMODE(before.st_mode) != expected_mode
-            or not 1 <= before.st_size <= 131_072
-        ):
-            raise ValueError("credential_fingerprint_invalid")
-        payload = b""
-        while chunk := os.read(descriptor, 65536):
-            payload += chunk
-        after = os.fstat(descriptor)
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-        ):
-            raise ValueError("credential_fingerprint_invalid")
-    finally:
-        os.close(descriptor)
     try:
         loaded = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -354,10 +449,20 @@ def _gmail_credential_identity(values: dict[str, str]) -> str:
         ).encode()
     except (TypeError, ValueError) as error:
         raise ValueError("credential_fingerprint_invalid") from error
-    return _sha256(canonical)
+    return GmailCredentialSnapshot(
+        canonical=canonical,
+        digest=_sha256(canonical),
+        client_id=loaded["client_id"],
+        client_secret=loaded["client_secret"],
+        refresh_token=loaded["refresh_token"],
+    )
 
 
-def credential_fingerprint(environment: dict[str, str] | None = None) -> str:
+def credential_fingerprint(
+    environment: dict[str, str] | None = None,
+    *,
+    gmail_snapshot: GmailCredentialSnapshot | None = None,
+) -> str:
     values = dict(os.environ if environment is None else environment)
     required_strings = (
         "VIKUNJA_TOKEN",
@@ -379,7 +484,9 @@ def credential_fingerprint(environment: dict[str, str] | None = None) -> str:
         },
         "gmail": {
             "account_sha256": account,
-            "authorized_user_credential_sha256": _gmail_credential_identity(values),
+            "authorized_user_credential_sha256": (
+                gmail_snapshot or gmail_credential_snapshot(values)
+            ).digest,
             "source_id": source_id,
         },
         "google": {"calendar_id": values["GOOGLE_CALENDAR_ID"]},
@@ -420,7 +527,8 @@ def parse_activation(raw: bytes) -> dict[str, Any]:
         value = json.loads(raw)
     except json.JSONDecodeError as error:
         raise ValueError("activation_invalid") from error
-    if not isinstance(value, dict) or set(value) != ACTIVATION_KEYS:
+    valid_keys = {frozenset(ACTIVATION_KEYS), frozenset(STAGED_ACTIVATION_KEYS)}
+    if not isinstance(value, dict) or frozenset(value) not in valid_keys:
         raise ValueError("activation_invalid")
     integer_fields = (
         "generation",
@@ -432,8 +540,9 @@ def parse_activation(raw: bytes) -> dict[str, Any]:
         isinstance(value[key], bool) or not isinstance(value[key], int) for key in integer_fields
     ):
         raise ValueError("activation_invalid")
+    staged = value["schema"] == 3
     if (
-        value["schema"] != 2
+        value["schema"] not in {2, 3}
         or not SHA40.fullmatch(str(value["source_sha"]))
         or int(value["generation"]) < 1
         or int(value["baseline_generation"]) < 1
@@ -449,14 +558,32 @@ def parse_activation(raw: bytes) -> dict[str, Any]:
         )
         or not isinstance(value["baseline_instance_key"], str)
         or not value["baseline_instance_key"]
-        or value["armed"] is not True
-        or value["kill_switch"] is not False
+        or (not staged and value["armed"] is not True)
+        or (not staged and value["kill_switch"] is not False)
+        or (staged and value["armed"] is not False)
+        or (staged and value["kill_switch"] is not True)
         or not 1 <= int(value["max_external_writes_per_generation"]) <= 20
         or not 1 <= int(value["max_partner_sends_per_generation"]) <= 3
     ):
-        if value.get("kill_switch") is True:
+        if not staged and value.get("kill_switch") is True:
             raise ValueError("kill_switch_active")
-        raise ValueError("runtime_not_armed")
+        raise ValueError("activation_invalid" if staged else "runtime_not_armed")
+    if staged:
+        approval = value.get("approval")
+        if (
+            not SHA40.fullmatch(str(value.get("source_tree", "")))
+            or not isinstance(approval, dict)
+            or set(approval) != APPROVAL_KEYS
+            or approval.get("schema") != 1
+            or approval.get("stage") != "register-activation-generation"
+            or approval.get("platform") != "discord"
+            or not re.fullmatch(r"[1-9][0-9]{5,119}", str(approval.get("message_id", "")))
+            or not isinstance(approval.get("text"), str)
+            or not 1 <= len(str(approval["text"]).encode()) <= 1000
+            or not HEX64.fullmatch(str(approval.get("text_sha256", "")))
+            or _sha256(str(approval["text"]).encode()) != approval["text_sha256"]
+        ):
+            raise ValueError("activation_invalid")
     return value
 
 
@@ -494,13 +621,42 @@ def register_activation(
     ):
         raise ValueError("activation_binding_drift")
     generation = int(activation["generation"])
+    activation_sha = _sha256(raw)
+    expected_row = (
+        activation["ceremony_id"],
+        activation["source_sha"],
+        activation_sha,
+        activation["receipt_bundle_sha256"],
+        activation["state_digest"],
+        activation["binding_digest"],
+        activation["credential_fingerprint"],
+        activation["baseline_instance_key"],
+        activation["baseline_generation"],
+        activation["max_external_writes_per_generation"],
+        activation["max_partner_sends_per_generation"],
+    )
     with sqlite3.connect(database, isolation_level="IMMEDIATE") as connection:
         connection.execute("BEGIN IMMEDIATE")
         previous = connection.execute(
             "SELECT MAX(generation) FROM activation_generation"
         ).fetchone()
         previous_generation = 0 if previous is None or previous[0] is None else int(previous[0])
-        if generation <= previous_generation:
+        if generation == previous_generation:
+            existing = connection.execute(
+                "SELECT ceremony_id,source_sha,activation_sha256,receipt_bundle_sha256,"
+                "state_digest,binding_digest,credential_fingerprint,baseline_instance_key,"
+                "baseline_generation,max_external_writes,max_partner_sends "
+                "FROM activation_generation WHERE generation=?",
+                (generation,),
+            ).fetchone()
+            execution = connection.execute(
+                "SELECT COUNT(*) FROM runtime_execution WHERE generation=? AND state='OPEN'",
+                (generation,),
+            ).fetchone()
+            if existing == expected_row and execution == (1,):
+                return
+            raise ValueError("activation_generation_replay_mismatch")
+        if generation < previous_generation:
             raise ValueError("activation_generation_not_monotone")
         baseline = connection.execute(
             "SELECT state FROM baseline_generation WHERE instance_key=? AND generation=?",
@@ -508,7 +664,6 @@ def register_activation(
         ).fetchone()
         if baseline != ("SEALED",):
             raise ValueError("baseline_not_sealed")
-        activation_sha = _sha256(raw)
         connection.execute(
             "INSERT INTO activation_generation(generation,ceremony_id,source_sha,"
             "activation_sha256,receipt_bundle_sha256,state_digest,binding_digest,"
@@ -550,6 +705,8 @@ class RuntimeGate:
         activation_owner_gid: int = 0,
         receipt_directory: str | Path | None = None,
         evidence_mode: int = 0o600,
+        source_tree: str | None = None,
+        gmail_snapshot: GmailCredentialSnapshot | None = None,
     ) -> None:
         self.database = Path(database)
         self.activation_path = Path(activation_path)
@@ -560,15 +717,20 @@ class RuntimeGate:
         self.activation_owner_uid = activation_owner_uid
         self.activation_owner_gid = activation_owner_gid
         self.evidence_mode = evidence_mode
+        self.source_tree = source_tree or (environment or {}).get("DIALOG_SOURCE_TREE", "")
+        self.gmail_snapshot = gmail_snapshot
         self.receipt_directory = (
             Path(receipt_directory)
             if receipt_directory is not None
             else self.activation_path.parent
         )
+        self.smoke_receipt_path = self.activation_path.parent / "activation-smoke-receipt.json"
+        self.arm_receipt_path = self.activation_path.parent / "arm-receipt.json"
+        self.timer_receipt_path = self.activation_path.parent / "timer-enable-receipt.json"
+        self.armed_marker_path = self.activation_path.parent / "armed"
+        self.mutation_attempts: dict[str, int] = {}
 
-    def _activation(self) -> tuple[dict[str, Any], str]:
-        if os.path.lexists(self.quarantine_path):
-            raise ValueError("restore_quarantine_active")
+    def _registered_activation(self) -> tuple[dict[str, Any], str]:
         raw = _secure_bytes(
             self.activation_path,
             expected_uid=self.activation_owner_uid,
@@ -593,7 +755,7 @@ class RuntimeGate:
             raise ValueError("activation_binding_drift")
         if self.environment is not None and value[
             "credential_fingerprint"
-        ] != credential_fingerprint(self.environment):
+        ] != credential_fingerprint(self.environment, gmail_snapshot=self.gmail_snapshot):
             raise ValueError("activation_binding_drift")
         if value["state_digest"] != control_state_digest(self.database):
             raise ValueError("activation_state_drift")
@@ -628,7 +790,100 @@ class RuntimeGate:
                 raise ValueError("runtime_execution_invalid")
         return value, activation_sha
 
+    def assert_registered_quarantined(self) -> dict[str, object]:
+        """Attest a staged registration while retaining the write-blocking quarantine."""
+        if not os.path.lexists(self.quarantine_path):
+            raise ValueError("restore_quarantine_missing")
+        value, activation_sha = self._registered_activation()
+        if value["schema"] != 3 or value["armed"] is not False or value["kill_switch"] is not True:
+            raise ValueError("staged_activation_required")
+        return {
+            "generation": value["generation"],
+            "source_sha": value["source_sha"],
+            "source_tree": value["source_tree"],
+            "ceremony_id": value["ceremony_id"],
+            "activation_sha256": activation_sha,
+        }
+
+    def _activation(self) -> tuple[dict[str, Any], str]:
+        if os.path.lexists(self.quarantine_path):
+            raise ValueError("restore_quarantine_active")
+        value, activation_sha = self._registered_activation()
+        if value["schema"] == 3:
+            if self.source_tree != value["source_tree"]:
+                raise ValueError("release_tree_mismatch")
+            smoke_raw = _secure_bytes(
+                self.smoke_receipt_path,
+                expected_uid=self.activation_owner_uid,
+                expected_gid=self.activation_owner_gid,
+                expected_mode=self.evidence_mode,
+            )
+            arm_raw = _secure_bytes(
+                self.arm_receipt_path,
+                expected_uid=self.activation_owner_uid,
+                expected_gid=self.activation_owner_gid,
+                expected_mode=self.evidence_mode,
+            )
+            marker = _secure_bytes(
+                self.armed_marker_path,
+                expected_uid=self.activation_owner_uid,
+                expected_gid=self.activation_owner_gid,
+                expected_mode=self.evidence_mode,
+            )
+            timer_raw = _secure_bytes(
+                self.timer_receipt_path,
+                expected_uid=self.activation_owner_uid,
+                expected_gid=self.activation_owner_gid,
+                expected_mode=self.evidence_mode,
+            )
+            try:
+                smoke = json.loads(smoke_raw)
+                arm = json.loads(arm_raw)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValueError("arm_receipt_invalid") from error
+            approval = arm.get("approval") if isinstance(arm, dict) else None
+            if (
+                marker != b"armed\n"
+                or not isinstance(smoke, dict)
+                or not isinstance(arm, dict)
+                or arm_raw
+                != (json.dumps(arm, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                or set(arm)
+                != {
+                    "schema",
+                    "stage",
+                    "source_sha",
+                    "source_tree",
+                    "generation",
+                    "ceremony_id",
+                    "activation_sha256",
+                    "smoke_receipt_sha256",
+                    "approval",
+                }
+                or arm.get("schema") != 1
+                or arm.get("stage") != "arm"
+                or arm.get("source_sha") != value["source_sha"]
+                or arm.get("source_tree") != value["source_tree"]
+                or arm.get("generation") != value["generation"]
+                or arm.get("ceremony_id") != value["ceremony_id"]
+                or arm.get("activation_sha256") != activation_sha
+                or arm.get("smoke_receipt_sha256") != _sha256(smoke_raw)
+                or not isinstance(approval, dict)
+                or set(approval) != APPROVAL_KEYS
+                or approval.get("stage") != "arm"
+                or approval.get("platform") != "discord"
+                or not re.fullmatch(r"[1-9][0-9]{5,119}", str(approval.get("message_id", "")))
+                or int(str(approval["message_id"])) <= int(str(value["approval"]["message_id"]))
+                or _sha256(str(approval.get("text", "")).encode()) != approval.get("text_sha256")
+                or smoke.get("activation_sha256") != activation_sha
+                or smoke.get("generation") != value["generation"]
+            ):
+                raise ValueError("arm_receipt_invalid")
+            validate_timer_enable_receipt(timer_raw, value, activation_sha, arm_raw)
+        return value, activation_sha
+
     def assert_writable(self, action: str) -> None:
+        self.mutation_attempts[action] = self.mutation_attempts.get(action, 0) + 1
         activation, activation_sha = self._activation()
         generation = int(activation["generation"])
         send = action == "gmail_send"
@@ -723,4 +978,8 @@ class RuntimeGate:
 
     def status(self) -> dict[str, Any]:
         activation, _activation_sha = self._activation()
-        return dict(activation)
+        status = dict(activation)
+        if status["schema"] == 3:
+            status["armed"] = True
+            status["kill_switch"] = False
+        return status

@@ -1,0 +1,114 @@
+#!/bin/sh
+set -eu
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX PYTHONUSERBASE
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+root=${DIALOG_INSTALL_ROOT:-${1:-}}
+case "$root" in (/) root=;; (/*|'') :;; (*) exit 2;; esac
+lock_root=${DIALOG_LIFECYCLE_LOCK_ROOT:-${root:-/}}
+test "$lock_root" = "${root:-/}" || exit 1
+export DIALOG_INSTALL_ROOT="$root" DIALOG_LIFECYCLE_LOCK_ROOT="$lock_root"
+base="$root/etc/coop-vikunja-dialog"
+evidence="$root/usr/local/libexec/coop-vikunja-dialog/evidence-file"
+lock="$root/usr/local/libexec/coop-vikunja-dialog/lifecycle-lock"
+if [ "${DIALOG_LIFECYCLE_LOCK_FD:-}" != 198 ]; then exec "$lock" acquire "$lock_root" "$0" "$@"; fi
+"$lock" assert "$lock_root"
+"$evidence" absent "$base" rollback-tombstone
+clear_pending_if_present() {
+  name=$1
+  payload=$2
+  if "$evidence" absent "$base" "$name" 2>/dev/null; then return 0; fi
+  "$evidence" remove "$base" "$name" "$payload"
+}
+clear_result_if_present() {
+  if "$evidence" absent "$base" activation-smoke-result.pending 2>/dev/null; then return 0; fi
+  receipt_json=$("$evidence" verify-json "$base" activation-smoke-receipt.json smoke-receipt)
+  digest=$(/usr/bin/python3 -I -B - "$receipt_json" <<'PY'
+import hashlib,json,sys
+value=json.loads(sys.argv[1]); value.pop("execution_id",None); value.pop("supervised",None)
+print(hashlib.sha256((json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode()).hexdigest())
+PY
+)
+  "$evidence" remove-digest "$base" activation-smoke-result.pending "$digest"
+}
+failpoint() {
+  test -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" || return 0
+  test "${DIALOG_STAGED_TEST_FAIL_AT}" = "$1" || exit 2
+  test "$root" != "/" && test -n "$root"
+  marker="$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1"
+  test -f "$marker" && test ! -L "$marker"
+  test "$(stat -c '%u:%g:%a:%h' "$marker")" = "0:0:600:1"
+  test "$(cat "$marker")" = staged-helper-failpoints-v1
+  exit 86
+}
+case "${DIALOG_STAGED_TEST_FAIL_AT:-}" in (''|smoke-after-execution) :;; (*) exit 2;; esac
+if [ -n "${DIALOG_STAGED_TEST_FAIL_AT:-}" ]; then
+  test "$root" != "/" && test -n "$root"
+  test "$(stat -c '%u:%g:%a:%h' "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = "0:0:600:1"
+  test "$(cat "$root/var/lib/coop-vikunja-dialog/.staged-helper-failpoints-v1")" = staged-helper-failpoints-v1
+fi
+DIALOG_INSTALL_ROOT="$root" "$root/usr/local/libexec/coop-vikunja-dialog/verify-quarantine"
+"$evidence" absent "$base" armed
+"$evidence" absent "$base" arm-receipt.json
+"$evidence" absent "$base" timer-enable-receipt.json
+if ! "$evidence" absent "$base" activation-smoke-receipt.json 2>/dev/null; then
+  receipt_json=$("$evidence" verify-json "$base" activation-smoke-receipt.json smoke-receipt)
+  activation_json=$("$evidence" verify-json "$base" activation.json activation)
+  /usr/bin/python3 -I -B - "$activation_json" "$receipt_json" <<'PY'
+import hashlib,json,sys
+activation=(sys.argv[1]+"\n").encode(); raw=(sys.argv[2]+"\n").encode(); receipt=json.loads(raw)
+if raw!=(json.dumps(receipt,sort_keys=True,separators=(",",":"))+"\n").encode(): raise SystemExit("smoke receipt noncanonical")
+if receipt.get("activation_sha256")!=hashlib.sha256(activation).hexdigest() or receipt.get("command")!="activation-smoke" or receipt.get("execution_id")!=f'{receipt.get("ceremony_id")}:{receipt.get("generation")}:activation-smoke:1': raise SystemExit("smoke replay mismatch")
+zero=("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes")
+if any(receipt.get(key)!=0 or isinstance(receipt.get(key),bool) for key in zero): raise SystemExit("smoke replay mismatch")
+PY
+  clear_pending_if_present activation-smoke.pending pending
+  clear_result_if_present
+  echo "activation smoke already passed exactly once; zero-write receipt unchanged"
+  exit 0
+fi
+if ! "$evidence" absent "$base" activation-smoke.pending 2>/dev/null && \
+  "$evidence" absent "$base" activation-smoke-result.pending; then
+  echo "activation smoke execution uncertain; rollback and register a new generation" >&2
+  exit 1
+fi
+if "$evidence" absent "$base" activation-smoke.pending; then
+  "$evidence" absent "$base" activation-smoke-result.pending
+  "$evidence" ensure "$base" activation-smoke.pending pending
+  output=$(DIALOG_INSTALL_ROOT="$root" DIALOG_STATE_DB="$root/var/lib/coop-vikunja-dialog/bridge.db" \
+    "$root/usr/local/libexec/coop-vikunja-dialog/run" activation-smoke)
+  printf '%s\n' "$output" | "$evidence" publish-stdin "$base" activation-smoke-result.pending
+else
+  "$evidence" verify "$base" activation-smoke.pending pending
+fi
+failpoint smoke-after-execution
+result_json=$("$evidence" verify-json "$base" activation-smoke-result.pending smoke-result)
+activation_json=$("$evidence" verify-json "$base" activation.json activation)
+/usr/bin/python3 -I -B - "$base" "$result_json" "$activation_json" <<'PY'
+import hashlib,json,os,pathlib,re,sys
+base=pathlib.Path(sys.argv[1]); result=json.loads(sys.argv[2])
+required={"schema","outcome","command","ceremony_id","generation","source_sha","source_tree","activation_sha256","outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"}
+if not isinstance(result,dict) or set(result)!=required or result["schema"]!=1 or result["outcome"]!="ok" or result["command"]!="activation-smoke":
+    raise SystemExit("smoke result invalid")
+for key in ("outbox","send_ready","send_uncertain","writes","provider_mutations","calendar_writes","vikunja_writes","hermes_writes","gmail_business_writes"):
+    if isinstance(result[key],bool) or not isinstance(result[key],int) or result[key]!=0: raise SystemExit("smoke attempted write")
+if not re.fullmatch(r"[0-9a-f]{40}",str(result["source_sha"])) or not re.fullmatch(r"[0-9a-f]{40}",str(result["source_tree"])) or not re.fullmatch(r"[0-9a-f]{64}",str(result["activation_sha256"])):
+    raise SystemExit("smoke identity invalid")
+activation=(sys.argv[3]+"\n").encode()
+if hashlib.sha256(activation).hexdigest()!=result["activation_sha256"]: raise SystemExit("smoke activation mismatch")
+result["execution_id"]=f'{result["ceremony_id"]}:{result["generation"]}:activation-smoke:1'
+result["supervised"]=True
+payload=(json.dumps(result,sort_keys=True,separators=(",",":"))+"\n").encode()
+target=base/"activation-smoke-receipt.json"
+if os.path.lexists(target): raise SystemExit("smoke receipt appeared during publication")
+tmp=base/f".activation-smoke-receipt.json.{os.getpid()}"
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+try: os.write(fd,payload); os.fsync(fd); os.fchmod(fd,0o600)
+finally: os.close(fd)
+os.replace(tmp,target)
+d=os.open(base,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+PY
+clear_pending_if_present activation-smoke.pending pending
+clear_result_if_present
+"$evidence" verify "$base" restore-quarantine quarantine
+"$evidence" absent "$base" armed
+echo "activation smoke passed; zero writes; quarantine retained; timer disabled"

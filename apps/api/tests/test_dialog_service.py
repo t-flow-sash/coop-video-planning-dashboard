@@ -53,6 +53,7 @@ def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch
     migrate(database)
     bindings = tmp_path / "bindings.json"
     bindings.write_text("[]")
+    bindings.chmod(0o600)
     credential = tmp_path / "gmail-authorized-user.json"
     credential.write_text(
         json.dumps({"client_id": "client", "client_secret": "secret", "refresh_token": "refresh"})
@@ -109,6 +110,11 @@ def test_shadow_reads_live_dependencies_without_submission(tmp_path, monkeypatch
                     "submitted",
                     "writes",
                     "outbox",
+                    "provider_mutations",
+                    "calendar_writes",
+                    "vikunja_writes",
+                    "hermes_writes",
+                    "gmail_business_writes",
                 )
             }
 
