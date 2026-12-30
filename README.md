@@ -52,19 +52,24 @@ uv run --project apps/api alembic check
 
 Der kontrollierte CLI-Import für den fachlichen Stand **19.10.2026** ist in
 [`docs/manual-coop-import.md`](docs/manual-coop-import.md) beschrieben. Dieser CLI-Pfad
-aktiviert keinen Scheduler. Der separate Gmail-Delta-Scheduler ist im aktuellen
-GitOps-Aktivierungskandidaten bewaffnet und deklarativ aktiv, jedoch ohne Merge oder
-Live-Aktivierung noch nicht produktiv. Siehe [`docs/gmail-import-operations.md`](docs/gmail-import-operations.md).
+aktiviert keinen Scheduler. Der separate Gmail-Delta-Scheduler und der semantische Coop-App-Worker sind im aktuellen
+GitOps-Manifest aktiv; ihr Kubernetes-Livezustand ist ohne Cluster-Read-back nicht bestätigt.
+Sie sind keine automatische Gmail→Vikunja-Route. Siehe [`docs/gmail-import-operations.md`](docs/gmail-import-operations.md)
+und die [Cutover-Inventur](docs/influencer-gmail-first-cutover.md).
 
-## Coop Manager in Vikunja
+## Influencer-Management: Gmail-first (neuer Vertrag, noch nicht live)
 
-Für den Vikunja-zentrierten Kooperationen-Ablauf:
+[Neuer Gmail-first-Betriebsvertrag und geprüfte Abschalt-Inventur](docs/influencer-gmail-first-cutover.md): Das tägliche read-only Briefing soll Gmail IN/SENT und Calendar statt Vikunja nutzen. Die alte Vikunja-Automation bleibt quarantänisiert; der Plattform-Owner übernimmt den Cron-/Profil-Ersatz. Keine Partner-Mail ohne einzelne aktuelle Freigabe und keinen automatischen Catch-up.
+
+## Historischer Coop Manager in Vikunja (nicht erneut aktivieren)
+
+Die folgenden Dokumente beschreiben den bisherigen, durch den neuen Vertrag abgelösten Vikunja-zentrierten Ablauf:
 
 - [Verständliche Bedienung und Use Cases](docs/coop-manager-bedienung.md)
 - [Operator-Runbook für Baseline, Shadow, Aktivierung, Kill-Switch und Rollback](docs/coop-manager-operator-runbook.md)
 - [Discord-Control-Plane-Cutover (separat freizugeben)](docs/discord-coop-cutover-runbook.md)
 
-Vikunja ist die Arbeits-, Entscheidungs- und Freigabeoberfläche; Gmail bleibt Evidence und Transport. Die systemd-/Container-Artefakte sind standardmäßig dormant und dürfen erst nach grünem Exact-SHA-CI und unabhängiger Abnahme produktiv aktiviert werden.
+**Nur historischer Vertrag:** Vikunja war die Arbeits-, Entscheidungs- und Freigabeoberfläche. Die systemd-/Container-Artefakte sind dormant/quarantänisiert und dürfen für Influencer-Management nicht ohne neue Entscheidung aktiviert werden. Historische Aufgaben und Evidence bleiben erhalten.
 
 ## Statusmodell
 
