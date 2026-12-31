@@ -1,5 +1,7 @@
 # Coop Manager – Operator-Runbook (systemd/Container)
 
+> **Historischer Aktivierungspfad, für Influencer-Management nicht ausführen.** Der [Gmail-first-Ersatzvertrag](influencer-gmail-first-cutover.md) hält Vikunja-Worker quarantänisiert und lässt bestehende Evidence unberührt.
+
 Dieses Runbook liefert Artefakte und Prüfschritte. Es aktiviert keinen produktiven Versand. Merge, Installation, Baseline, Shadow, Arm und Discord-Cutover sind getrennte Freigabestufen.
 
 ## Sicherheitsgrenze

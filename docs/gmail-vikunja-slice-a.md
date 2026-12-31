@@ -1,5 +1,7 @@
 # Gmail → Vikunja Slice A
 
+> **Ablösekandidat: nicht aktivieren.** [Gmail-first-Influencer-Betrieb](influencer-gmail-first-cutover.md) ersetzt diesen automatischen Vikunja-Sink; Ledger und historische Aufgaben bleiben bestehen.
+
 ## Scope und Sicherheitsgrenze
 
 Slice A übernimmt ausschließlich bereits persistierte Gmail-Evidence und die deterministischen semantischen Entscheidungen `CREATED`, `UPDATED`, `UNCHANGED` und `REVIEW` in Vikunja. Der Worker besitzt keinen Gmail-, Calendar-, Discord-, Hermes-, Draft- oder Send-Client. `SENT`- und `DRAFT`-Nachrichten werden verworfen; nur echte `IN`-Events dürfen in `gmail_vikunja_event` persistiert werden.

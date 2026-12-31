@@ -1,5 +1,7 @@
 # Vikunja ↔ Coop-Agent: Dialogkanal
 
+> **Historischer Kanal: nicht für Influencer-Management aktivieren.** Siehe [Gmail-first-Cutover](influencer-gmail-first-cutover.md); Evidence und Rollback unverändert erhalten.
+
 ## Sicherheits- und Fachvertrag
 
 Vikunja ist der natürliche, taskgebundene Gesprächskanal zum Coop-Agenten. Ein Kommentar des verifizierten menschlichen Actors (ID 1) ist eine echte neue Message in genau einer fortlaufenden, zufällig gebundenen Hermes-API-Session. Der Vikunja-Servicebot (ID 2) darf Antworten in denselben Task schreiben, ist aber niemals Freigabe-Actor. Gmail bleibt Kommunikations-SoT.
