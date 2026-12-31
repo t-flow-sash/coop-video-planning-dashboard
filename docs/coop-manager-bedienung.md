@@ -1,7 +1,5 @@
 # Coop Manager – Bedienung in Vikunja
 
-> **Historische Bedienung – nicht mehr der Influencer-Zielprozess.** Neuer Gmail-first-Vertrag: [Influencer-Management ohne Vikunja-Abhängigkeit](influencer-gmail-first-cutover.md). Bestehende Aufgaben und Belege bleiben erhalten; diese Anleitung ist keine Erlaubnis zur Reaktivierung.
-
 > **Oberflächenvertrag:** Vikunja ist die einzige Arbeits-, Entscheidungs- und Freigabeoberfläche. Gmail belegt Empfang und Versand. Discord ist nach dem separat freigegebenen Cutover nur Archiv und Kanal für Ausnahmealarme. Ein Vikunja-Status allein beweist niemals einen Versand.
 
 ## Die sieben Arbeitsstände
